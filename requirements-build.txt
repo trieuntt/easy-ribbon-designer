@@ -1,0 +1,12 @@
+# Build / asset tooling (NOT needed to run the app):
+#   nuitka + zstandard -> build.py (EXE),  PyQt5 -> make_icon.py (only if assets/app.ico is missing)
+#
+# PIN BEFORE USE: these versions were NOT reviewed (not installed on the dev machine; no
+# release-age / advisory check done). Choose exact versions that are >= 7 days old, check
+# advisories, replace the lines below with `name==x.y.z`, then:
+#   py -m pip install -r requirements-build.txt
+#
+# nuitka==
+# zstandard==
+# PyQt5==
+-r requirements.txt

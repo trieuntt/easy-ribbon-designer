@@ -1,0 +1,929 @@
+"""
+pywin32 & Microsoft Office COM integration engine for reading VBA modules
+and extracting available Sub/Function procedures directly from Office files.
+
+Designed cleanly so future direct VBA injection/editing via VBProject COM
+can build directly on top of these COM lifecycle and parsing helpers.
+"""
+
+from dataclasses import dataclass, field
+import os
+import re
+
+from .work_copy import is_work_copy_path, set_hidden
+
+VBA_MODULE_TYPE_NAMES = {
+    1: "Standard Module",
+    2: "Class Module",
+    3: "UserForm",
+    11: "ActiveX Designer",
+    100: "Document",
+}
+
+_OFFICE_HOST_BY_EXT = {
+    ".xlsm": ("excel", "Excel.Application"),
+    ".xlam": ("excel", "Excel.Application"),
+    ".xlsb": ("excel", "Excel.Application"),
+    ".xltm": ("excel", "Excel.Application"),
+    ".xls": ("excel", "Excel.Application"),
+    ".docm": ("word", "Word.Application"),
+    ".dotm": ("word", "Word.Application"),
+    ".doc": ("word", "Word.Application"),
+    ".pptm": ("powerpoint", "PowerPoint.Application"),
+    ".ppam": ("powerpoint", "PowerPoint.Application"),
+    ".potm": ("powerpoint", "PowerPoint.Application"),
+    ".ppt": ("powerpoint", "PowerPoint.Application"),
+}
+
+_NON_MACRO_XML_EXTS = {".xlsx", ".xltx", ".docx", ".dotx", ".pptx", ".potx"}
+
+_RE_PROC_DECL = re.compile(
+    r"^\s*(?:(Public|Private|Friend)\s+)?(?:Static\s+)?(Sub|Function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    re.IGNORECASE,
+)
+_RE_DECLARE_API = re.compile(
+    r"^\s*(?:(?:Public|Private|Friend)\s+)?Declare\s+(?:PtrSafe\s+)?(?:Sub|Function)\b",
+    re.IGNORECASE,
+)
+_RE_PROC_END = re.compile(r"^\s*End\s+(Sub|Function)\b", re.IGNORECASE)
+
+
+class VbaComError(Exception):
+    """Base error raised when interacting with Office COM / VBProject."""
+
+
+class UnsupportedOfficeFormatError(VbaComError):
+    """Raised when the selected file format cannot contain a VBA Project."""
+
+
+class VbaTrustAccessError(VbaComError):
+    """Raised when 'Trust access to the VBA project object model' is disabled in Office."""
+
+
+class VbaProtectedError(VbaComError):
+    """Raised when the Office VBA Project is locked with a password."""
+
+
+_CONTROL_PARAM_CLAUSES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "checkBox": ("control As IRibbonControl, pressed As Boolean", ("iribboncontrol", "boolean")),
+    "toggleButton": ("control As IRibbonControl, pressed As Boolean", ("iribboncontrol", "boolean")),
+    "editBox": ("control As IRibbonControl, text As String", ("iribboncontrol", "string")),
+    "dropDown": (
+        "control As IRibbonControl, id As String, index As Integer",
+        ("iribboncontrol", "string", "integer|long"),
+    ),
+    "gallery": (
+        "control As IRibbonControl, id As String, index As Integer",
+        ("iribboncontrol", "string", "integer|long"),
+    ),
+}
+
+
+def _split_vba_params(params: str) -> list[str]:
+    """Split VBA parameter declaration list on commas outside quotes/nested parentheses."""
+    text = params.strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_str = False
+    for ch in text:
+        if ch == '"':
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    parts.append(part)
+                buf.clear()
+                continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _params_match_control_type(params: str, control_type: str) -> bool:
+    """Return True when `params` matches the Office RibbonX signature for `control_type`."""
+    parts = _split_vba_params(params)
+    spec = _CONTROL_PARAM_CLAUSES.get(control_type)
+    if spec is None:
+        return len(parts) == 1 and "iribboncontrol" in parts[0].lower()
+
+    expected_types = spec[1]
+    if len(parts) != len(expected_types):
+        return False
+    for part, type_spec in zip(parts, expected_types):
+        low = part.lower()
+        if not any(tok in low for tok in type_spec.split("|")):
+            return False
+    return True
+
+
+def _extract_decl_trailing_comment(line: str) -> str:
+    """Return trailing VBA comment after the closing parenthesis of a Sub declaration, if any."""
+    in_str = False
+    last_close = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_str = not in_str
+        elif not in_str and ch == ")":
+            last_close = i
+        elif not in_str and ch == "'":
+            if last_close >= 0 and i > last_close:
+                return " " + line[i:].rstrip()
+            return ""
+    return ""
+
+
+@dataclass
+class VbaProcedureInfo:
+    """Metadata and source preview of a parsed VBA Sub or Function."""
+
+    name: str
+    module_name: str
+    module_type: int
+    kind: str  # "Sub" | "Function"
+    visibility: str  # "Public" | "Private" | "Friend"
+    params: str
+    start_line: int
+    end_line: int
+    code_snippet: str = ""
+    decl_end_line: int = 0
+
+    @property
+    def is_standard_module(self) -> bool:
+        return self.module_type == 1
+
+    @property
+    def is_ribbon_callback(self) -> bool:
+        return "iribboncontrol" in self.params.lower()
+
+    @property
+    def is_assignable(self) -> bool:
+        """Can be a Ribbon callback: a Sub in a standard module (Private is made Public on assign)."""
+        return self.is_standard_module and self.kind.lower() == "sub"
+
+    @property
+    def signature(self) -> str:
+        return f"{self.kind} {self.name}({self.params})"
+
+    def assignment_name(
+        self, duplicate_names: set[str] | None = None, force_module_prefix: bool = False
+    ) -> str:
+        """Return clean macro identifier (`SubName` or `ModuleName.SubName` if ambiguous)."""
+        is_dup = duplicate_names is not None and self.name.lower() in duplicate_names
+        if force_module_prefix or is_dup:
+            return f"{self.module_name}.{self.name}"
+        return self.name
+
+
+@dataclass
+class VbaModuleInfo:
+    """Represents a VBComponent inside an Office document's VBProject."""
+
+    name: str
+    module_type: int
+    source_code: str = ""
+    procedures: list[VbaProcedureInfo] = field(default_factory=list)
+
+    @property
+    def type_label(self) -> str:
+        return VBA_MODULE_TYPE_NAMES.get(self.module_type, f"Type {self.module_type}")
+
+
+@dataclass
+class VbaProjectSnapshot:
+    """Snapshot of all VBA modules and procedures extracted from an Office file."""
+
+    file_path: str
+    host_app: str
+    modules: list[VbaModuleInfo] = field(default_factory=list)
+    opened_from_active: bool = False
+
+    @property
+    def all_procedures(self) -> list[VbaProcedureInfo]:
+        procs: list[VbaProcedureInfo] = []
+        for mod in self.modules:
+            procs.extend(mod.procedures)
+        return procs
+
+    @property
+    def duplicate_procedure_names(self) -> set[str]:
+        """Return lowercase procedure names appearing in multiple callable modules."""
+        counts: dict[str, int] = {}
+        for proc in self.all_procedures:
+            if proc.is_standard_module and proc.visibility.lower() != "private":
+                key = proc.name.lower()
+                counts[key] = counts.get(key, 0) + 1
+        return {k for k, cnt in counts.items() if cnt > 1}
+
+
+@dataclass(frozen=True)
+class CallbackLinkReport:
+    """Cross-check summary between Ribbon XML callbacks and scanned COM VBA procedures."""
+
+    total: int
+    linked: int
+    ready: int
+    missing: tuple[str, ...] = ()
+    incompatible: tuple[str, ...] = ()
+
+
+def analyze_callback_links(
+    callbacks: list[tuple[str, str, str]],
+    snapshot: VbaProjectSnapshot | None,
+) -> CallbackLinkReport:
+    """Match Ribbon `(macro_name, label, control_type)` callbacks against scanned VBA procedures."""
+    if not callbacks or snapshot is None:
+        return CallbackLinkReport(total=len(callbacks), linked=0, ready=0)
+
+    procs = snapshot.all_procedures
+    linked = 0
+    ready = 0
+    missing: list[str] = []
+    incompatible: list[str] = []
+
+    for macro_name, _label, control_type in callbacks:
+        clean = macro_name.strip()
+        if not clean:
+            continue
+        if "." in clean:
+            mod_name, proc_name = clean.rsplit(".", 1)
+            candidates = [
+                p
+                for p in procs
+                if p.module_name.lower() == mod_name.lower() and p.name.lower() == proc_name.lower()
+            ]
+        else:
+            candidates = [p for p in procs if p.name.lower() == clean.lower()]
+
+        if not candidates:
+            missing.append(clean)
+            continue
+
+        linked += 1
+        candidates.sort(
+            key=lambda p: (
+                not p.is_standard_module,
+                p.visibility.lower() == "private",
+                p.kind.lower() != "sub",
+                not _params_match_control_type(p.params, control_type),
+            )
+        )
+        best = candidates[0]
+        if (
+            best.is_standard_module
+            and best.visibility.lower() != "private"
+            and best.kind.lower() == "sub"
+            and _params_match_control_type(best.params, control_type)
+        ):
+            ready += 1
+        else:
+            incompatible.append(clean)
+
+    return CallbackLinkReport(
+        total=len(callbacks),
+        linked=linked,
+        ready=ready,
+        missing=tuple(missing),
+        incompatible=tuple(incompatible),
+    )
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Strip VBA `'` comments outside string literals."""
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '"':
+            in_str = not in_str
+        elif ch == "'" and not in_str:
+            return line[:i]
+        i += 1
+    return line
+
+
+def _collapse_logical_lines(raw_lines: list[str]) -> list[tuple[int, str]]:
+    """Collapse VBA `_` line continuations, preserving original 1-based start line index."""
+    logical: list[tuple[int, str]] = []
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        start_line = idx + 1
+        buf = raw_lines[idx].rstrip()
+        while buf.endswith(" _") and (idx + 1) < total:
+            idx += 1
+            buf = buf[:-1] + " " + raw_lines[idx].strip()
+        logical.append((start_line, buf))
+        idx += 1
+    return logical
+
+
+def _extract_paren_content(text: str, open_paren_pos: int) -> str:
+    """Extract parameter string inside balanced parentheses starting at `open_paren_pos`."""
+    depth = 0
+    in_str = False
+    chars: list[str] = []
+    for pos in range(open_paren_pos, len(text)):
+        ch = text[pos]
+        if ch == '"':
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+                if depth == 1:
+                    continue
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return "".join(chars).strip()
+        if depth >= 1:
+            chars.append(ch)
+    return "".join(chars).strip()
+
+
+def parse_vba_procedures(
+    source_code: str, module_name: str, module_type: int = 1
+) -> list[VbaProcedureInfo]:
+    """Parse Sub and Function declarations and code blocks from VBA source text."""
+    if not source_code or not source_code.strip():
+        return []
+
+    raw_lines = source_code.splitlines()
+    logical_lines = _collapse_logical_lines(raw_lines)
+    procedures: list[VbaProcedureInfo] = []
+
+    active_proc: dict | None = None
+
+    for l_idx, (line_no, line_text) in enumerate(logical_lines):
+        clean_line = _strip_inline_comment(line_text).strip()
+        if not clean_line or clean_line.lower().startswith("rem "):
+            continue
+
+        if active_proc is None:
+            if _RE_DECLARE_API.match(clean_line):
+                continue
+            match = _RE_PROC_DECL.match(clean_line)
+            if match:
+                visibility = (match.group(1) or "Public").capitalize()
+                kind = "Sub" if match.group(2).lower() == "sub" else "Function"
+                name = match.group(3)
+                open_paren = clean_line.find("(", match.start(3))
+                params = _extract_paren_content(clean_line, open_paren) if open_paren >= 0 else ""
+
+                # Determine original end line covering multi-line declaration
+                next_start = (
+                    logical_lines[l_idx + 1][0] - 1
+                    if (l_idx + 1) < len(logical_lines)
+                    else len(raw_lines)
+                )
+                active_proc = {
+                    "visibility": visibility,
+                    "kind": kind,
+                    "name": name,
+                    "params": params,
+                    "start_line": line_no,
+                    "decl_end_line": next_start,
+                }
+        else:
+            end_match = _RE_PROC_END.match(clean_line)
+            if end_match and end_match.group(1).lower() == active_proc["kind"].lower():
+                end_line = (
+                    logical_lines[l_idx + 1][0] - 1
+                    if (l_idx + 1) < len(logical_lines)
+                    else len(raw_lines)
+                )
+                snippet = "\n".join(raw_lines[active_proc["start_line"] - 1 : end_line])
+                procedures.append(
+                    VbaProcedureInfo(
+                        name=active_proc["name"],
+                        module_name=module_name,
+                        module_type=module_type,
+                        kind=active_proc["kind"],
+                        visibility=active_proc["visibility"],
+                        params=active_proc["params"],
+                        start_line=active_proc["start_line"],
+                        end_line=end_line,
+                        code_snippet=snippet,
+                        decl_end_line=active_proc["decl_end_line"],
+                    )
+                )
+                active_proc = None
+
+    # Handle truncated declaration cleanly if missing End Sub
+    if active_proc is not None:
+        end_line = len(raw_lines)
+        snippet = "\n".join(raw_lines[active_proc["start_line"] - 1 : end_line])
+        procedures.append(
+            VbaProcedureInfo(
+                name=active_proc["name"],
+                module_name=module_name,
+                module_type=module_type,
+                kind=active_proc["kind"],
+                visibility=active_proc["visibility"],
+                params=active_proc["params"],
+                start_line=active_proc["start_line"],
+                end_line=end_line,
+                code_snippet=snippet,
+                decl_end_line=active_proc["decl_end_line"],
+            )
+        )
+
+    return procedures
+
+
+def _resolve_office_host(file_path: str) -> tuple[str, str]:
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext in _NON_MACRO_XML_EXTS:
+        raise UnsupportedOfficeFormatError(
+            f"File format '{ext}' is a macro-free XML document and cannot contain a VBA Project.\n"
+            "Please use a macro-enabled Office file (.xlsm, .xlam, .docm, .pptm, ...)."
+        )
+    host = _OFFICE_HOST_BY_EXT.get(ext)
+    if not host:
+        raise UnsupportedOfficeFormatError(
+            f"Unsupported Office extension '{ext}' for COM VBA inspection.\n"
+            "Supported formats: .xlsm, .xlam, .xlsb, .xls, .docm, .dotm, .doc, .pptm, .ppam, .ppt"
+        )
+    return host
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _find_open_document(win32_client, host_app: str, prog_id: str, abs_path: str):
+    """Look for an already-open document in a running Office instance matching `abs_path`."""
+    target_norm = _norm_path(abs_path)
+    try:
+        app = win32_client.GetActiveObject(prog_id)
+    except Exception:
+        return None, None
+
+    try:
+        if host_app == "excel":
+            collection = app.Workbooks
+        elif host_app == "word":
+            collection = app.Documents
+        else:
+            collection = app.Presentations
+
+        for doc in collection:
+            try:
+                doc_path = getattr(doc, "FullName", "")
+                if doc_path and _norm_path(doc_path) == target_norm:
+                    return app, doc
+            except Exception:
+                continue
+    except Exception:
+        return None, None
+    return None, None
+
+
+@dataclass
+class VbaSignatureUpdatePlan:
+    """Dry-run analysis & diff preview before modifying a VBA Sub signature via COM."""
+
+    can_update: bool
+    already_compatible: bool
+    reason: str
+    module_name: str
+    procedure_name: str
+    control_type: str
+    start_line: int
+    decl_end_line: int
+    old_declaration: str
+    new_declaration: str
+    has_custom_params_warning: bool = False
+    visibility_changed: bool = False
+
+
+@dataclass
+class VbaSignatureUpdateResult:
+    """
+    Outcome of a COM VBA Sub signature update applied to the studio working copy
+    (the original Office file is never modified).
+    """
+
+    snapshot: VbaProjectSnapshot
+    module_name: str
+    procedure_name: str
+    old_declaration: str
+    new_declaration: str
+    saved_to_disk: bool  # True when the declaration was changed and saved into the working copy
+
+
+def plan_vba_signature_update(
+    proc: VbaProcedureInfo, control_type: str = "button", source_code: str = ""
+) -> VbaSignatureUpdatePlan:
+    """
+    Evaluate safety and compute the exact Before/After declaration diff to turn `proc`
+    into a valid Office RibbonX callback for `control_type`.
+    """
+    eff_start = max(1, proc.start_line)
+    eff_end = proc.decl_end_line if proc.decl_end_line >= eff_start else eff_start
+
+    raw_lines = source_code.splitlines() if source_code else proc.code_snippet.splitlines()
+    if source_code and len(raw_lines) >= eff_end:
+        decl_lines = raw_lines[eff_start - 1 : eff_end]
+    elif raw_lines:
+        span = max(1, eff_end - eff_start + 1)
+        decl_lines = raw_lines[:span]
+    else:
+        decl_lines = [proc.signature]
+
+    old_declaration = "\n".join(decl_lines)
+    first_line = decl_lines[0] if decl_lines else ""
+    indent = first_line[: len(first_line) - len(first_line.lstrip(" \t"))]
+    trailing = _extract_decl_trailing_comment(decl_lines[-1] if decl_lines else "")
+
+    if proc.kind.lower() != "sub":
+        return VbaSignatureUpdatePlan(
+            can_update=False,
+            already_compatible=False,
+            reason="Only VBA 'Sub' procedures can be updated into Ribbon callbacks (Functions cannot be used).",
+            module_name=proc.module_name,
+            procedure_name=proc.name,
+            control_type=control_type,
+            start_line=eff_start,
+            decl_end_line=eff_end,
+            old_declaration=old_declaration,
+            new_declaration=old_declaration,
+        )
+
+    if not proc.is_standard_module:
+        mod_kind = VBA_MODULE_TYPE_NAMES.get(proc.module_type, f"Type {proc.module_type}")
+        return VbaSignatureUpdatePlan(
+            can_update=False,
+            already_compatible=False,
+            reason=(
+                f"Ribbon callbacks must live in a Standard Module.\n"
+                f"'{proc.name}' is inside '{proc.module_name}' ({mod_kind})."
+            ),
+            module_name=proc.module_name,
+            procedure_name=proc.name,
+            control_type=control_type,
+            start_line=eff_start,
+            decl_end_line=eff_end,
+            old_declaration=old_declaration,
+            new_declaration=old_declaration,
+        )
+
+    visibility_changed = proc.visibility.lower() == "private"
+    params_match = _params_match_control_type(proc.params, control_type)
+
+    if params_match and not visibility_changed:
+        return VbaSignatureUpdatePlan(
+            can_update=True,
+            already_compatible=True,
+            reason=f"'{proc.name}' already has a compatible Ribbon signature for <{control_type}>.",
+            module_name=proc.module_name,
+            procedure_name=proc.name,
+            control_type=control_type,
+            start_line=eff_start,
+            decl_end_line=eff_end,
+            old_declaration=old_declaration,
+            new_declaration=old_declaration,
+        )
+
+    if params_match:
+        param_clause = proc.params.strip()
+        has_custom_warning = False
+    else:
+        spec = _CONTROL_PARAM_CLAUSES.get(control_type)
+        if spec is not None:
+            param_clause = spec[0]
+        elif not proc.params.strip():
+            # Keep `Call Macro()` / Sheet button callers working cleanly without errors
+            param_clause = "Optional control As IRibbonControl"
+        else:
+            param_clause = "control As IRibbonControl"
+        has_custom_warning = bool(proc.params.strip()) and not proc.is_ribbon_callback
+
+    new_declaration = f"{indent}Public Sub {proc.name}({param_clause}){trailing}"
+    return VbaSignatureUpdatePlan(
+        can_update=True,
+        already_compatible=False,
+        reason="Ready to update Sub declaration to match RibbonX callback specification.",
+        module_name=proc.module_name,
+        procedure_name=proc.name,
+        control_type=control_type,
+        start_line=eff_start,
+        decl_end_line=eff_end,
+        old_declaration=old_declaration,
+        new_declaration=new_declaration,
+        has_custom_params_warning=has_custom_warning,
+        visibility_changed=visibility_changed,
+    )
+
+
+def _open_hidden_document(
+    win32_client, host_app: str, prog_id: str, abs_path: str, read_only: bool = True
+):
+    """Spawn an isolated hidden Office COM instance and open `abs_path` safely."""
+    app = win32_client.DispatchEx(prog_id)
+    try:
+        # msoAutomationSecurityForceDisable = 3 prevents Auto_Open / Workbook_Open popups
+        app.AutomationSecurity = 3
+    except Exception:
+        pass
+
+    if host_app == "excel":
+        app.Visible = False
+        app.DisplayAlerts = False
+        app.EnableEvents = False
+        doc = app.Workbooks.Open(abs_path, UpdateLinks=0, ReadOnly=read_only)
+    elif host_app == "word":
+        app.Visible = False
+        try:
+            app.DisplayAlerts = 0
+        except Exception:
+            pass
+        doc = app.Documents.Open(FileName=abs_path, ReadOnly=read_only, Visible=False)
+    else:
+        # Note: PowerPoint forbids setting app.Visible = False; use WithWindow=False instead
+        try:
+            app.DisplayAlerts = 1
+        except Exception:
+            pass
+        doc = app.Presentations.Open(abs_path, ReadOnly=read_only, Untitled=False, WithWindow=False)
+
+    return app, doc
+
+
+def _translate_vbproject_error(exc: Exception) -> VbaComError:
+    msg = str(exc)
+    low = msg.lower()
+    if (
+        "not trusted" in low
+        or "programmatic access" in low
+        or "-2146827284" in msg
+        or "-2146822220" in msg
+    ):
+        return VbaTrustAccessError(
+            "Office blocked programmatic access to the VBA Project.\n\n"
+            "To allow reading VBA macros via COM:\n"
+            "1. Open Excel / Word / PowerPoint\n"
+            "2. Go to File -> Options -> Trust Center -> Trust Center Settings...\n"
+            "3. Select 'Macro Settings'\n"
+            "4. Check 'Trust access to the VBA project object model' -> OK."
+        )
+    if "password" in low or "locked" in low or "protected" in low:
+        return VbaProtectedError(
+            "The VBA Project in this document is protected with a password and cannot be read."
+        )
+    return VbaComError(f"Failed to access Office VBA Project:\n{msg}")
+
+
+def _get_unlocked_vb_components(doc):
+    try:
+        vb_project = doc.VBProject
+        protection = getattr(vb_project, "Protection", 0)
+        if protection == 1:
+            raise VbaProtectedError(
+                "The VBA Project in this document is password-protected (locked)."
+            )
+        return vb_project.VBComponents
+    except VbaProtectedError:
+        raise
+    except Exception as exc:
+        raise _translate_vbproject_error(exc) from exc
+
+
+def _extract_snapshot_from_doc(
+    doc, abs_path: str, host_app: str, opened_from_active: bool
+) -> VbaProjectSnapshot:
+    components = _get_unlocked_vb_components(doc)
+    comp_count = int(components.Count)
+    modules: list[VbaModuleInfo] = []
+    for idx in range(1, comp_count + 1):
+        comp = components.Item(idx)
+        mod_name = str(comp.Name)
+        mod_type = int(comp.Type)
+
+        code_mod = comp.CodeModule
+        line_count = int(code_mod.CountOfLines)
+        src = str(code_mod.Lines(1, line_count)) if line_count > 0 else ""
+
+        procs = parse_vba_procedures(src, module_name=mod_name, module_type=mod_type)
+        modules.append(
+            VbaModuleInfo(
+                name=mod_name,
+                module_type=mod_type,
+                source_code=src,
+                procedures=procs,
+            )
+        )
+
+    return VbaProjectSnapshot(
+        file_path=abs_path,
+        host_app=host_app,
+        modules=modules,
+        opened_from_active=opened_from_active,
+    )
+
+
+def _close_office_doc_safely(app, doc, host_app: str) -> None:
+    if doc is not None:
+        try:
+            if host_app == "excel":
+                doc.Close(SaveChanges=False)
+            elif host_app == "word":
+                doc.Close(SaveChanges=0)
+            else:
+                doc.Close()
+        except Exception:
+            pass
+    if app is not None:
+        try:
+            app.Quit()
+        except Exception:
+            pass
+
+
+def read_vba_project_com(file_path: str) -> VbaProjectSnapshot:
+    """
+    Connect to Microsoft Office via pywin32 COM, inspect `VBProject.VBComponents`,
+    and extract all VBA modules and parsed procedures from `file_path`.
+    """
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"Office file not found:\n{file_path}")
+
+    abs_path = os.path.abspath(file_path)
+    host_app, prog_id = _resolve_office_host(abs_path)
+
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as exc:
+        raise VbaComError(
+            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
+        ) from exc
+
+    pythoncom.CoInitialize()
+    app = None
+    doc = None
+    opened_by_us = False
+
+    try:
+        app, doc = _find_open_document(win32com.client, host_app, prog_id, abs_path)
+        if doc is None:
+            app, doc = _open_hidden_document(
+                win32com.client, host_app, prog_id, abs_path, read_only=True
+            )
+            opened_by_us = True
+
+        return _extract_snapshot_from_doc(
+            doc, abs_path, host_app, opened_from_active=not opened_by_us
+        )
+    except VbaComError:
+        raise
+    except Exception as exc:
+        raise VbaComError(f"COM error reading Office document:\n{str(exc)}") from exc
+    finally:
+        if opened_by_us:
+            _close_office_doc_safely(app, doc, host_app)
+        doc = None
+        app = None
+        pythoncom.CoUninitialize()
+
+
+def office_doc_has_unsaved_changes(file_path: str) -> bool:
+    """
+    Best-effort: True when `file_path` is open in a running Office instance with unsaved
+    changes. Returns False when pywin32 / Office is unavailable or the file is not open.
+    """
+    try:
+        host_app, prog_id = _resolve_office_host(file_path)
+        import pythoncom
+        import win32com.client
+    except (VbaComError, ImportError):
+        return False
+
+    pythoncom.CoInitialize()
+    try:
+        _app, doc = _find_open_document(
+            win32com.client, host_app, prog_id, os.path.abspath(file_path)
+        )
+        return doc is not None and not getattr(doc, "Saved", True)
+    except Exception:
+        return False
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def update_vba_procedure_signature_com(
+    file_path: str,
+    module_name: str,
+    procedure_name: str,
+    control_type: str = "button",
+) -> VbaSignatureUpdateResult:
+    """
+    Update a VBA Sub's declaration IN PLACE inside the studio working copy (`.~erd_<name>`)
+    so its signature satisfies RibbonX callbacks. The edit runs in an isolated hidden Office
+    instance and is saved into the working copy; the original document is never opened here.
+    """
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"Office file not found:\n{file_path}")
+    if not is_work_copy_path(file_path):
+        raise ValueError(
+            "VBA edits only run on the studio working copy - the original file is never modified."
+        )
+
+    abs_path = os.path.abspath(file_path)
+    host_app, prog_id = _resolve_office_host(abs_path)
+
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as exc:
+        raise VbaComError(
+            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
+        ) from exc
+
+    pythoncom.CoInitialize()
+    # Office may refuse to save over a hidden file: unhide during the edit, re-hide afterwards.
+    set_hidden(abs_path, False)
+    app = None
+    doc = None
+    try:
+        app, doc = _open_hidden_document(
+            win32com.client, host_app, prog_id, abs_path, read_only=False
+        )
+
+        if getattr(doc, "ReadOnly", False):
+            raise VbaComError(
+                "Cannot update VBA code because the working copy opened Read-Only.\n"
+                "Please check write access to the document folder."
+            )
+
+        components = _get_unlocked_vb_components(doc)
+        target_comp = None
+        mod_key = module_name.strip().lower()
+        for idx in range(1, int(components.Count) + 1):
+            comp = components.Item(idx)
+            if str(comp.Name).lower() == mod_key:
+                target_comp = comp
+                break
+
+        if target_comp is None:
+            raise VbaComError(f"VBA module '{module_name}' was not found in the document.")
+
+        code_mod = target_comp.CodeModule
+        line_count = int(code_mod.CountOfLines)
+        live_src = str(code_mod.Lines(1, line_count)) if line_count > 0 else ""
+        live_procs = parse_vba_procedures(
+            live_src, module_name=str(target_comp.Name), module_type=int(target_comp.Type)
+        )
+
+        proc_key = procedure_name.strip().lower()
+        live_proc = next((p for p in live_procs if p.name.lower() == proc_key), None)
+        if live_proc is None:
+            raise VbaComError(
+                f"Sub '{procedure_name}' was not found in module '{target_comp.Name}'."
+            )
+
+        plan = plan_vba_signature_update(
+            live_proc, control_type=control_type, source_code=live_src
+        )
+        if not plan.can_update:
+            raise VbaComError(plan.reason)
+
+        saved_to_disk = False
+        if not plan.already_compatible:
+            line_span = max(1, plan.decl_end_line - plan.start_line + 1)
+            if line_span == 1:
+                code_mod.ReplaceLine(plan.start_line, plan.new_declaration)
+            else:
+                code_mod.DeleteLines(plan.start_line, line_span)
+                code_mod.InsertLines(plan.start_line, plan.new_declaration)
+            doc.Save()
+            saved_to_disk = True
+
+        snapshot = _extract_snapshot_from_doc(doc, abs_path, host_app, opened_from_active=False)
+        return VbaSignatureUpdateResult(
+            snapshot=snapshot,
+            module_name=plan.module_name,
+            procedure_name=plan.procedure_name,
+            old_declaration=plan.old_declaration,
+            new_declaration=plan.new_declaration,
+            saved_to_disk=saved_to_disk,
+        )
+    except VbaComError:
+        raise
+    except Exception as exc:
+        raise VbaComError(f"COM error updating Office VBA procedure:\n{str(exc)}") from exc
+    finally:
+        _close_office_doc_safely(app, doc, host_app)
+        doc = None
+        app = None
+        set_hidden(abs_path, True)
+        pythoncom.CoUninitialize()
