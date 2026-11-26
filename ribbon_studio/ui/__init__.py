@@ -7,13 +7,11 @@ from .code_panes import (
     build_code_editor_surface,
 )
 from .dialogs import (
-    AssignMacroDialog,
     CustomIconManagerDialog,
     DropdownItemsDialog,
     IconPickerDialog,
     NewNodeAnswer,
     NewNodeDialog,
-    SmartMacroFlyout,
     prompt_label_id_dialog,
     prompt_text_dialog,
     show_vba_stub_dialog,
@@ -22,8 +20,10 @@ from .icons import UIIconVault
 from .macro_manager import MacroManagerDialog
 from .main_window import RibbonDesignerStudio
 from .preview_pane import LivePreviewDialog, LivePreviewPane
+from .properties_inspector import PropertiesInspector
 from .widgets import (
     FlatDropdownMenu,
+    FlatSelector,
     SmartHoverTooltip,
     attach_tooltip,
     bind_flat_combobox,
@@ -33,10 +33,10 @@ from .widgets import (
 )
 
 __all__ = [
-    "AssignMacroDialog",
     "CustomIconManagerDialog",
     "DropdownItemsDialog",
     "FlatDropdownMenu",
+    "FlatSelector",
     "IconPickerDialog",
     "LineNumberGutter",
     "LivePreviewDialog",
@@ -44,9 +44,9 @@ __all__ = [
     "MacroManagerDialog",
     "NewNodeAnswer",
     "NewNodeDialog",
+    "PropertiesInspector",
     "RibbonDesignerStudio",
     "SmartHoverTooltip",
-    "SmartMacroFlyout",
     "SyntaxHighlighter",
     "UIIconVault",
     "XmlEditorPane",

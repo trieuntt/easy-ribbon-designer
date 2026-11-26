@@ -23,29 +23,35 @@ from ..config import (
     C_TEXT_PRIMARY,
     C_TREE_SEL_BG,
     C_TREE_SEL_FG,
-    C_WARNING,
+    FONT_UI_BODY,
+    FONT_UI_BODY_BOLD,
+    FONT_UI_HEADING,
+    FONT_UI_TITLE,
+    FONT_UI_TREE,
 )
 from ..constants import COMMON_ICONS
 from ..core.vba_com import (
     UnsupportedOfficeFormatError,
     VbaComError,
-    VbaModuleInfo,
-    VbaProcedureInfo,
     VbaProtectedError,
-    VbaSignatureUpdatePlan,
     VbaTrustAccessError,
-    plan_vba_signature_update,
 )
 from ..models.ribbon_node import (
     RE_NODE_ID,
     RibbonNode,
     derive_node_id,
-    macro_attr_key,
     node_title,
     safe_xml_id,
 )
 from .icons import UIIconVault
-from .widgets import bind_flat_combobox, center_modal, create_studio_button
+from .widgets import (
+    FlatSelector,
+    bind_flat_entry_box,
+    bind_flat_listbox_container,
+    center_modal,
+    create_studio_button,
+    set_flat_box_error,
+)
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -67,6 +73,7 @@ def _collect_tree_ids(node: RibbonNode) -> set[str]:
 def prompt_text_dialog(parent, title: str, prompt: str, initial_val: str = "") -> str | None:
     """Sleek modal dialog for rapid inline text editing with DPI-safe text wrapping."""
     top = tk.Toplevel(parent)
+    top.withdraw()
     top.title(title)
     top.configure(bg=C_BG_WINDOW)
 
@@ -108,6 +115,7 @@ def prompt_text_dialog(parent, title: str, prompt: str, initial_val: str = "") -
         font=("Segoe UI", 10),
         bg=C_BG_CARD,
         fg=C_TEXT_PRIMARY,
+        insertbackground=C_TEXT_PRIMARY,
         selectbackground=C_SEL_BG,
         selectforeground=C_SEL_FG,
         relief="flat",
@@ -115,9 +123,10 @@ def prompt_text_dialog(parent, title: str, prompt: str, initial_val: str = "") -
         highlightthickness=0,
     )
     entry.pack(fill="both", expand=True)
+    bind_flat_entry_box(entry_card, entry)
     entry.insert(0, initial_val)
     entry.select_range(0, tk.END)
-    entry.focus_set()
+    entry_card.configure(highlightbackground=C_BORDER_FOCUS)
 
     def on_confirm():
         result[0] = entry.get().strip()
@@ -134,6 +143,7 @@ def prompt_text_dialog(parent, title: str, prompt: str, initial_val: str = "") -
         btn_row,
         "OK",
         on_confirm,
+        primary=True,
     )
     btn_ok.pack(side="right")
 
@@ -144,6 +154,7 @@ def prompt_text_dialog(parent, title: str, prompt: str, initial_val: str = "") -
     dlg_w = max(440, min(580, top.winfo_reqwidth() + 12))
     dlg_h = max(165, top.winfo_reqheight() + 8)
     center_modal(top, dlg_w, dlg_h)
+    entry.focus_set()
 
     parent.wait_window(top)
     return result[0]
@@ -192,6 +203,7 @@ class NewNodeDialog(tk.Toplevel):
         builtin_tabs: list[tuple[str, str, list[tuple[str, str]]]] | None = None,
     ):
         super().__init__(master)
+        self.withdraw()
         self.title(title)
         self.configure(bg=C_BG_WINDOW)
         self.result: NewNodeAnswer | None = None
@@ -209,7 +221,7 @@ class NewNodeDialog(tk.Toplevel):
         card.pack(fill="both", expand=True, padx=10, pady=10)
         self._card = card
 
-        self.cbo_tab: ttk.Combobox | None = None
+        self.cbo_tab: FlatSelector | None = None
         if self._tabs:
             self.cbo_tab = self._combo("Built-in Tab:", [f"{label}  ({tab_id})" for tab_id, label, _g in self._tabs])
             self.cbo_tab.current(0)
@@ -220,7 +232,7 @@ class NewNodeDialog(tk.Toplevel):
         ent_id = self._entry(f"{self._kind} XML ID:")
         self._entries = (ent_label, ent_id)
 
-        self.cbo_position: ttk.Combobox | None = None
+        self.cbo_position: FlatSelector | None = None
         if self._positions:
             caption = "Tab Position:" if node_type == "tab" else f"{self._kind} Position in Tab:"
             self.cbo_position = self._combo(caption, [text for text, _v in self._positions])
@@ -236,7 +248,7 @@ class NewNodeDialog(tk.Toplevel):
         create_studio_button(btn_row, "Cancel", self.destroy).pack(
             side="right", padx=(6, 0)
         )
-        self._ok = create_studio_button(btn_row, "OK", self._on_confirm)
+        self._ok = create_studio_button(btn_row, "OK", self._on_confirm, primary=True)
         self._ok.pack(side="right")
 
         ent_label.bind("<KeyRelease>", self._on_label_change)
@@ -245,7 +257,7 @@ class NewNodeDialog(tk.Toplevel):
             entry.bind("<Return>", self._on_confirm)
             entry.bind("<Escape>", lambda _e: self.destroy())
         self._check()
-        ent_label.focus_set()
+        ent_label.master.configure(highlightbackground=C_BORDER_FOCUS)
 
         self.update_idletasks()
         center_modal(
@@ -253,6 +265,7 @@ class NewNodeDialog(tk.Toplevel):
             max(460, min(620, self.winfo_reqwidth() + 12)),
             max(230, self.winfo_reqheight() + 8),
         )
+        ent_label.focus_set()
 
     def _field_caption(self, caption: str) -> None:
         self.captions.append(caption)
@@ -269,19 +282,18 @@ class NewNodeDialog(tk.Toplevel):
         )
         box.pack(side="top", fill="x", pady=(0, 8))
         entry = tk.Entry(
-            box, font=("Segoe UI", 10), bg=C_BG_CARD, fg=C_TEXT_PRIMARY, selectbackground=C_SEL_BG,
+            box, font=("Segoe UI", 10), bg=C_BG_CARD, fg=C_TEXT_PRIMARY,
+            insertbackground=C_TEXT_PRIMARY, selectbackground=C_SEL_BG,
             selectforeground=C_SEL_FG, relief="flat", bd=0, highlightthickness=0,
         )
         entry.pack(fill="both", expand=True)
+        bind_flat_entry_box(box, entry)
         return entry
 
-    def _combo(self, caption: str, values: list[str]) -> ttk.Combobox:
+    def _combo(self, caption: str, values: list[str]) -> FlatSelector:
         self._field_caption(caption)
-        combo = ttk.Combobox(
-            self._card, values=values, font=("Segoe UI", 10), state="readonly", style="TCombobox"
-        )
-        combo.pack(side="top", fill="x", pady=(0, 8), ipady=1)
-        bind_flat_combobox(combo)
+        combo = FlatSelector(self._card, values=values, font=("Segoe UI", 10))
+        combo.pack(side="top", fill="x", pady=(0, 8), ipady=2)
         return combo
 
     def _on_tab_changed(self) -> None:
@@ -356,10 +368,11 @@ class CustomIconManagerDialog(tk.Toplevel):
 
     def __init__(self, master):
         super().__init__(master)
+        self.withdraw()
         self.studio = master
         self.title("Manage Custom Icons")
         self.configure(bg=C_BG_WINDOW)
-        center_modal(self, 540, 480)
+        self.minsize(440, 360)
 
         card = tk.Frame(
             self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=14, pady=12
@@ -396,14 +409,14 @@ class CustomIconManagerDialog(tk.Toplevel):
             selectforeground=C_TREE_SEL_FG,
             relief="flat",
             bd=0,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
+            highlightthickness=0,
             activestyle="none",
         )
         sb = ttk.Scrollbar(
             list_frame, orient="vertical", command=self.listbox.yview, style="Vertical.TScrollbar"
         )
         self.listbox.configure(yscrollcommand=sb.set)
+        bind_flat_listbox_container(list_frame, self.listbox)
 
         self.listbox.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -416,6 +429,7 @@ class CustomIconManagerDialog(tk.Toplevel):
             btn_bar,
             "Import PNG...",
             self.on_add_png,
+            primary=True,
         )
         btn_add.pack(side="left", padx=(0, 6))
 
@@ -426,6 +440,11 @@ class CustomIconManagerDialog(tk.Toplevel):
         )
         btn_del.pack(side="left")
 
+        self._lbl_status = tk.Label(
+            btn_bar, text="", font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_SUCCESS, anchor="w"
+        )
+        self._lbl_status.pack(side="left", fill="x", expand=True, padx=(10, 6))
+
         btn_close = create_studio_button(
             btn_bar,
             "Close",
@@ -434,6 +453,8 @@ class CustomIconManagerDialog(tk.Toplevel):
         btn_close.pack(side="right")
 
         self.refresh_list()
+        self.update_idletasks()
+        center_modal(self, 540, 480, resizable=True)
 
     def refresh_list(self):
         self.listbox.delete(0, tk.END)
@@ -459,6 +480,17 @@ class CustomIconManagerDialog(tk.Toplevel):
             return
 
         icon_id = safe_xml_id(icon_id)
+        if icon_id in self.studio.custom_icons:
+            replace = messagebox.askyesno(
+                "Duplicate Icon ID",
+                f"A custom icon with ID '{icon_id}' already exists.\n\n"
+                "Do you want to overwrite it with the new PNG image?",
+                icon="warning",
+                default="no",
+                parent=self,
+            )
+            if not replace:
+                return
         with open(p, "rb") as f:
             data = f.read()
         if not data.startswith(_PNG_SIGNATURE):
@@ -472,7 +504,7 @@ class CustomIconManagerDialog(tk.Toplevel):
 
         self.studio.register_custom_icon(icon_id, data)
         self.refresh_list()
-        messagebox.showinfo("Imported", f"Successfully registered custom icon: '{icon_id}'!")
+        self._lbl_status.config(text=f"Imported '{icon_id}'", fg=C_SUCCESS)
 
     def on_delete_icon(self):
         sel = self.listbox.curselection()
@@ -492,11 +524,12 @@ class DropdownItemsDialog(tk.Toplevel):
 
     def __init__(self, master, dropdown_node: RibbonNode, on_update=None):
         super().__init__(master)
+        self.withdraw()
         self.node = dropdown_node
         self.on_update = on_update
         self.title(f"Manage Dropdown Items: {self.node.label or self.node.node_id}")
         self.configure(bg=C_BG_WINDOW)
-        center_modal(self, 420, 420)
+        self.minsize(360, 320)
 
         card = tk.Frame(
             self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=14, pady=12
@@ -523,14 +556,14 @@ class DropdownItemsDialog(tk.Toplevel):
             selectforeground=C_TREE_SEL_FG,
             relief="flat",
             bd=0,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
+            highlightthickness=0,
             activestyle="none",
         )
         sb = ttk.Scrollbar(
             list_frame, orient="vertical", command=self.listbox.yview, style="Vertical.TScrollbar"
         )
         self.listbox.configure(yscrollcommand=sb.set)
+        bind_flat_listbox_container(list_frame, self.listbox)
 
         self.listbox.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -543,6 +576,7 @@ class DropdownItemsDialog(tk.Toplevel):
             btn_row,
             "Add Item...",
             self.on_add_item,
+            primary=True,
         )
         btn_add.pack(side="left", padx=(0, 6))
 
@@ -561,6 +595,8 @@ class DropdownItemsDialog(tk.Toplevel):
         btn_close.pack(side="right")
 
         self.refresh_list()
+        self.update_idletasks()
+        center_modal(self, 420, 420, resizable=True)
 
     def refresh_list(self):
         self.listbox.delete(0, tk.END)
@@ -602,6 +638,7 @@ class IconPickerDialog(tk.Toplevel):
 
     def __init__(self, master, current_icon: str = "", on_select=None):
         super().__init__(master)
+        self.withdraw()
         self.title("Select or Enter Office Icon (imageMso)")
         self.configure(bg=C_BG_WINDOW)
         self.selected_icon = current_icon
@@ -624,24 +661,43 @@ class IconPickerDialog(tk.Toplevel):
         ).pack(side="top", anchor="w", fill="x", pady=(0, 6))
 
         search_card = tk.Frame(
-            card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=6, pady=4
+            card,
+            bg=C_BG_CARD,
+            highlightbackground=C_BORDER,
+            highlightcolor=C_BORDER_FOCUS,
+            highlightthickness=1,
+            padx=6,
+            pady=4,
         )
-        search_card.pack(side="top", fill="x", pady=(0, 8))
+        search_card.pack(side="top", fill="x", pady=(0, 4))
+        self._search_card = search_card
+
+        self._search_icon = UIIconVault.get_photos(16)["search"]
+        tk.Label(search_card, image=self._search_icon, bg=C_BG_CARD).pack(
+            side="left", padx=(0, 6)
+        )
 
         self.ent_search = tk.Entry(
             search_card,
-            font=("Segoe UI", 10),
+            font=FONT_UI_TREE,
             bg=C_BG_CARD,
             fg=C_TEXT_PRIMARY,
+            insertbackground=C_TEXT_PRIMARY,
             selectbackground=C_SEL_BG,
             selectforeground=C_SEL_FG,
             relief="flat",
             bd=0,
             highlightthickness=0,
         )
-        self.ent_search.pack(fill="both", expand=True)
+        self.ent_search.pack(side="left", fill="both", expand=True)
+        bind_flat_entry_box(search_card, self.ent_search)
         self.ent_search.bind("<KeyRelease>", self._on_filter)
         self.ent_search.bind("<Return>", lambda e: self._on_ok())
+
+        self._lbl_err = tk.Label(
+            card, text="", font=FONT_UI_BODY, bg=C_BG_CARD, fg=C_DANGER, anchor="w"
+        )
+        self._lbl_err.pack(side="top", anchor="w", fill="x", pady=(0, 4))
 
         # Fixed bottom button bar packed before list so list shrinks cleanly
         btn_row = tk.Frame(card, bg=C_BG_CARD)
@@ -658,6 +714,7 @@ class IconPickerDialog(tk.Toplevel):
             btn_row,
             "Select Icon",
             self._on_ok,
+            primary=True,
         )
         btn_select.pack(side="right")
 
@@ -673,14 +730,14 @@ class IconPickerDialog(tk.Toplevel):
             selectforeground=C_TREE_SEL_FG,
             relief="flat",
             bd=0,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
+            highlightthickness=0,
             activestyle="none",
         )
         sb = ttk.Scrollbar(
             list_frame, orient="vertical", command=self.listbox.yview, style="Vertical.TScrollbar"
         )
         self.listbox.configure(yscrollcommand=sb.set)
+        bind_flat_listbox_container(list_frame, self.listbox)
 
         self.listbox.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -697,8 +754,11 @@ class IconPickerDialog(tk.Toplevel):
             self._on_filter()
 
         self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
         center_modal(self, 430, 480, resizable=True)
+        self.ent_search.focus_set()
         self.minsize(360, 340)
+        search_card.configure(highlightbackground=C_BORDER_FOCUS)
         self.ent_search.focus_set()
 
     def _populate_list(self, items):
@@ -707,6 +767,8 @@ class IconPickerDialog(tk.Toplevel):
             self.listbox.insert(tk.END, item)
 
     def _on_filter(self, event=None):
+        set_flat_box_error(self._search_card, False)
+        self._lbl_err.config(text="")
         query = self.ent_search.get().strip().lower()
         if not query:
             self._populate_list(COMMON_ICONS)
@@ -719,7 +781,13 @@ class IconPickerDialog(tk.Toplevel):
             chosen = self.listbox.get(sel[0])
         else:
             typed = self.ent_search.get().strip()
-            if not typed or " " in typed or any(ch in typed for ch in ('"', "'", "<", ">", "&")):
+            if not typed:
+                set_flat_box_error(self._search_card, True)
+                self._lbl_err.config(text="Select a preset icon or type an imageMso name.")
+                return
+            if " " in typed or any(ch in typed for ch in ('"', "'", "<", ">", "&")):
+                set_flat_box_error(self._search_card, True)
+                self._lbl_err.config(text='imageMso name cannot contain spaces or < > & " \' characters.')
                 return
             chosen = typed
 
@@ -785,14 +853,22 @@ def run_vba_scan_async(widget, target_path: str, scan_fn, on_success, on_error) 
 
 
 def show_vba_stub_dialog(
-    parent, stub_code: str, title: str = "VBA Callback Stub", node_label: str = ""
+    parent,
+    stub_code: str,
+    title: str = "VBA Callback Stub",
+    node_label: str = "",
+    on_open_macro_manager=None,
 ) -> None:
-    """Popup modal dialog displaying a generated VBA callback stub for copying."""
+    """Popup modal dialog displaying generated VBA callback stub(s) with copy & Macro Manager access."""
+    from .code_panes import build_code_editor_surface
+
     top = tk.Toplevel(parent)
+    top.withdraw()
     top.title(title)
     top.configure(bg=C_BG_WINDOW)
     top.transient(parent)
     top.resizable(True, True)
+    top.minsize(640, 400)
 
     card = tk.Frame(
         top, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=16, pady=12
@@ -801,7 +877,7 @@ def show_vba_stub_dialog(
 
     header_lbl = tk.Label(
         card,
-        text=f"VBA Callback Stub: {node_label}" if node_label else "VBA Callback Stub",
+        text=f"VBA Callback Stub: {node_label}" if node_label else title,
         font=("Segoe UI", 11, "bold"),
         bg=C_BG_CARD,
         fg=C_TEXT_PRIMARY,
@@ -811,7 +887,7 @@ def show_vba_stub_dialog(
 
     hint_lbl = tk.Label(
         card,
-        text="Copy and paste this procedure into a Standard Module in your Office VBA Editor (Alt+F11).",
+        text="Copy and paste into a Standard Module in your Office VBA Editor (Alt+F11).",
         font=("Segoe UI", 9),
         bg=C_BG_CARD,
         fg=C_TEXT_MUTED,
@@ -822,26 +898,21 @@ def show_vba_stub_dialog(
     txt_frame = tk.Frame(card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1)
     txt_frame.pack(fill="both", expand=True, pady=(0, 12))
 
-    txt_code = tk.Text(
-        txt_frame,
-        font=("Consolas", 10),
-        bg="#f8fafc",
-        fg=C_TEXT_PRIMARY,
-        bd=0,
-        padx=10,
-        pady=8,
-        wrap="none",
+    txt_code, code_gutter, highlighter = build_code_editor_surface(
+        txt_frame, language="vba", readonly=True, height=18
     )
+    txt_code.config(state="normal")
     txt_code.insert("1.0", stub_code)
+    highlighter.highlight()
     txt_code.config(state="disabled")
-    txt_code.pack(fill="both", expand=True)
+    code_gutter.schedule_redraw()
 
     btn_row = tk.Frame(card, bg=C_BG_CARD)
     btn_row.pack(fill="x", side="bottom")
 
     status_var = tk.StringVar(value="")
     status_lbl = tk.Label(
-        btn_row, textvariable=status_var, font=("Segoe UI", 9, "bold"), fg="#15803d", bg=C_BG_CARD
+        btn_row, textvariable=status_var, font=("Segoe UI", 9, "bold"), fg=C_SUCCESS, bg=C_BG_CARD
     )
     status_lbl.pack(side="left")
 
@@ -853,660 +924,22 @@ def show_vba_stub_dialog(
     btn_close = create_studio_button(btn_row, "Close", top.destroy)
     btn_close.pack(side="right", padx=(6, 0))
 
-    btn_copy = create_studio_button(btn_row, "Copy to Clipboard", on_copy)
+    btn_copy = create_studio_button(btn_row, "Copy to Clipboard", on_copy, primary=True)
     btn_copy.pack(side="right")
+
+    open_mgr = on_open_macro_manager
+    if open_mgr is None and callable(getattr(parent, "open_macro_manager", None)):
+        open_mgr = parent.open_macro_manager
+    if open_mgr is not None:
+        def _on_macro_manager() -> None:
+            top.destroy()
+            open_mgr()
+
+        btn_macro_mgr = create_studio_button(btn_row, "Macro Manager...", _on_macro_manager)
+        btn_macro_mgr.pack(side="right", padx=(0, 6))
 
     top.bind("<Escape>", lambda _e: top.destroy())
     top.update_idletasks()
-    center_modal(top, 580, 360)
+    center_modal(top, 760, 520, resizable=True)
     parent.wait_window(top)
-
-
-class AssignMacroDialog(tk.Toplevel):
-    """
-    Compact popup dialog to select and assign a VBA callback Sub to a control.
-    Features:
-    - 1 dropdown to choose the VBA Standard Module.
-    - Compact scrollable list of Subs in that module with status badges.
-    - 1-click 'Assign' button (or Enter / double-click) handling signature validation.
-    """
-
-    def __init__(self, master, node: RibbonNode, snapshot):
-        super().__init__(master)
-        self.studio = master
-        self.node = node
-        self.snapshot = snapshot
-        self.title(f"Assign Macro: {node.label or node.node_id}")
-        self.configure(bg=C_BG_WINDOW)
-        self.transient(master)
-        self.resizable(False, False)
-
-        self._attr_key = macro_attr_key(node.node_type)
-        self._cur_macro = node.attributes.get(self._attr_key, "").strip()
-
-        # Filter standard modules
-        self._modules = [m for m in snapshot.modules if m.module_type == 1]
-        self._module_map = {m.name: m for m in self._modules}
-        self._current_procs: list[tuple[VbaProcedureInfo, VbaSignatureUpdatePlan]] = []
-
-        card = tk.Frame(
-            self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=14, pady=12
-        )
-        card.pack(fill="both", expand=True, padx=10, pady=10)
-
-        # Header info
-        hdr_frame = tk.Frame(card, bg=C_BG_CARD)
-        hdr_frame.pack(fill="x", pady=(0, 8))
-
-        lbl_title = tk.Label(
-            hdr_frame,
-            text=f"{node_title(node.node_type)}: {node.label or node.node_id}",
-            font=("Segoe UI", 10, "bold"),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-            anchor="w",
-        )
-        lbl_title.pack(side="left")
-
-        cur_text = f"Current: {self._cur_macro}" if self._cur_macro else "Current: (None)"
-        lbl_cur = tk.Label(
-            hdr_frame,
-            text=cur_text,
-            font=("Segoe UI", 9, "italic"),
-            bg=C_BG_CARD,
-            fg=C_SUCCESS if self._cur_macro else C_TEXT_MUTED,
-            anchor="e",
-        )
-        lbl_cur.pack(side="right")
-
-        # Row 1: Module Dropdown
-        mod_row = tk.Frame(card, bg=C_BG_CARD)
-        mod_row.pack(fill="x", pady=(0, 6))
-
-        tk.Label(
-            mod_row,
-            text="Module:",
-            font=("Segoe UI", 9, "bold"),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-            width=8,
-            anchor="w",
-        ).pack(side="left")
-
-        mod_names = list(self._module_map.keys())
-        self.cbo_module = ttk.Combobox(
-            mod_row,
-            values=mod_names,
-            state="readonly",
-            font=("Segoe UI", 9),
-            style="TCombobox",
-        )
-        self.cbo_module.pack(side="left", fill="x", expand=True)
-        bind_flat_combobox(self.cbo_module)
-        self.cbo_module.bind("<<ComboboxSelected>>", self._on_module_selected)
-
-        # Row 2: Sub listbox with scrollbar
-        list_container = tk.Frame(
-            card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1
-        )
-        list_container.pack(fill="both", expand=True, pady=(0, 6))
-
-        self.scrollbar = ttk.Scrollbar(list_container, orient="vertical")
-        self.lst_subs = tk.Listbox(
-            list_container,
-            font=("Segoe UI", 10),
-            bd=0,
-            highlightthickness=0,
-            activestyle="none",
-            selectbackground=C_SEL_BG,
-            selectforeground=C_SEL_FG,
-            yscrollcommand=self.scrollbar.set,
-            height=8,
-        )
-        self.scrollbar.config(command=self.lst_subs.yview)
-        self.scrollbar.pack(side="right", fill="y")
-        self.lst_subs.pack(side="left", fill="both", expand=True)
-
-        self.lst_subs.bind("<<ListboxSelect>>", self._on_sub_selected)
-        self.lst_subs.bind("<Double-Button-1>", lambda _e: self._on_assign())
-        self.lst_subs.bind("<Return>", lambda _e: self._on_assign())
-
-        # Row 3: Status / Signature hint bar
-        self.lbl_sig_hint = tk.Label(
-            card,
-            text="Select a Sub to review its signature compatibility.",
-            font=("Segoe UI", 9),
-            bg=C_BG_CARD,
-            fg=C_TEXT_MUTED,
-            anchor="w",
-        )
-        self.lbl_sig_hint.pack(fill="x", pady=(0, 10))
-
-        # Row 4: Buttons
-        btn_row = tk.Frame(card, bg=C_BG_CARD)
-        btn_row.pack(fill="x", side="bottom")
-
-        btn_cancel = create_studio_button(btn_row, "Cancel", self.destroy)
-        btn_cancel.pack(side="right", padx=(6, 0))
-
-        self.btn_assign = create_studio_button(btn_row, "Assign", self._on_assign)
-        self.btn_assign.pack(side="right")
-        self.btn_assign.config(state="disabled")
-
-        self.bind("<Escape>", lambda _e: self.destroy())
-
-        init_mod_idx = 0
-        init_sub_idx = -1
-        if self._cur_macro:
-            for m_idx, mod in enumerate(self._modules):
-                for s_idx, proc in enumerate(mod.procedures):
-                    if (
-                        proc.kind == "Sub"
-                        and not proc.name.startswith("_")
-                        and (
-                            self._cur_macro.lower() == proc.name.lower()
-                            or self._cur_macro.lower() == f"{mod.name}.{proc.name}".lower()
-                        )
-                    ):
-                        init_mod_idx = m_idx
-                        init_sub_idx = s_idx
-                        break
-
-        if mod_names:
-            self.cbo_module.current(init_mod_idx)
-            self._populate_subs(mod_names[init_mod_idx], select_sub_idx=init_sub_idx)
-        else:
-            self.lst_subs.insert(tk.END, "(No standard VBA modules found)")
-            self.lbl_sig_hint.config(text="No standard modules found in VBA Project.", fg=C_DANGER)
-
-        self.update_idletasks()
-        center_modal(self, 460, 340)
-
-    def _populate_subs(self, module_name: str, select_sub_idx: int = -1) -> None:
-        self.lst_subs.delete(0, tk.END)
-        self._current_procs.clear()
-        mod = self._module_map.get(module_name)
-        if not mod:
-            self.btn_assign.config(state="disabled")
-            return
-
-        subs = [p for p in mod.procedures if p.kind == "Sub" and not p.name.startswith("_")]
-        if not subs:
-            self.lst_subs.insert(tk.END, "(No Subs in this module)")
-            self.lst_subs.itemconfig(0, fg=C_TEXT_MUTED)
-            self.btn_assign.config(state="disabled")
-            self.lbl_sig_hint.config(text="No valid Sub procedures found in this module.", fg=C_TEXT_MUTED)
-            return
-
-        match_idx = -1
-        for i, proc in enumerate(subs):
-            plan = plan_vba_signature_update(proc, self.node.node_type, mod.source_code)
-            self._current_procs.append((proc, plan))
-            is_assigned = (
-                self._cur_macro.lower() == proc.name.lower()
-                or self._cur_macro.lower() == f"{mod.name}.{proc.name}".lower()
-            )
-            if is_assigned:
-                display = f"✔  {proc.name} (currently assigned)"
-                match_idx = i
-            elif plan.already_compatible:
-                display = f"   {proc.name}"
-            elif plan.can_update:
-                display = f"⚠  {proc.name} (needs signature update)"
-            else:
-                display = f"✕  {proc.name} (incompatible)"
-
-            self.lst_subs.insert(tk.END, display)
-            if is_assigned:
-                self.lst_subs.itemconfig(i, fg=C_SUCCESS)
-            elif plan.already_compatible:
-                self.lst_subs.itemconfig(i, fg=C_TEXT_PRIMARY)
-            elif plan.can_update:
-                self.lst_subs.itemconfig(i, fg=C_WARNING)
-            else:
-                self.lst_subs.itemconfig(i, fg=C_DANGER)
-
-        target_idx = (
-            select_sub_idx
-            if 0 <= select_sub_idx < len(subs)
-            else (match_idx if match_idx >= 0 else 0)
-        )
-        self.lst_subs.selection_set(target_idx)
-        self.lst_subs.activate(target_idx)
-        self.lst_subs.see(target_idx)
-        self._on_sub_selected()
-
-    def _on_module_selected(self, _event=None) -> None:
-        mod_name = self.cbo_module.get()
-        self._populate_subs(mod_name)
-
-    def _on_sub_selected(self, _event=None) -> None:
-        sel = self.lst_subs.curselection()
-        if not sel or not self._current_procs or sel[0] >= len(self._current_procs):
-            self.btn_assign.config(state="disabled")
-            return
-        proc, plan = self._current_procs[sel[0]]
-        if plan.already_compatible:
-            self.lbl_sig_hint.config(
-                text=f"✓ Signature compatible: Sub {proc.name}({proc.params})",
-                fg=C_SUCCESS,
-            )
-            self.btn_assign.config(state="normal")
-        elif plan.can_update:
-            self.lbl_sig_hint.config(
-                text="⚠ Declaration needs Ribbon parameters. Assign will offer to update it in VBA.",
-                fg=C_WARNING,
-            )
-            self.btn_assign.config(state="normal")
-        else:
-            self.lbl_sig_hint.config(
-                text=f"✕ Incompatible: {plan.reason}",
-                fg=C_DANGER,
-            )
-            self.btn_assign.config(state="disabled")
-
-    def _on_assign(self) -> None:
-        sel = self.lst_subs.curselection()
-        if not sel or not self._current_procs or sel[0] >= len(self._current_procs):
-            return
-        proc, plan = self._current_procs[sel[0]]
-        mod_name = self.cbo_module.get()
-        mod = self._module_map.get(mod_name)
-        if not mod:
-            return
-        self.destroy()
-        self.studio.on_assign_vba_proc(self.node, proc, mod, plan)
-
-
-class SmartMacroFlyout(tk.Toplevel):
-    """
-    Inline Smart Macro Linker flyout positioned right beside the clicked tree control.
-    Features:
-    - Control context header (Name, ID, Type, Current Macro).
-    - Instant live search bar filtering across all VBA modules in real time.
-    - Status-coded procedure list with 16px/24px vector icons from UIIconVault.
-    - 1-step automatic VBA signature updater & assigner.
-    - Fast unlink action.
-    - Spacious doubled dimensions (780x520) with resizable support.
-    """
-
-    def __init__(self, master, item_id: str, node: RibbonNode):
-        super().__init__(master)
-        self.studio = master
-        self.item_id = item_id
-        self.node = node
-        self.title("Smart Macro Linker")
-        self.configure(bg=C_BG_WINDOW)
-        self.transient(master)
-        self.resizable(True, True)
-        self.minsize(640, 420)
-
-        self._attr_key = macro_attr_key(node.node_type)
-        self._cur_macro = node.attributes.get(self._attr_key, "").strip()
-        self._flyout_width = 780
-        self._flyout_height = 520
-        self._all_procedures: list[tuple[VbaProcedureInfo, VbaModuleInfo, VbaSignatureUpdatePlan]] = []
-        self._filtered: list[tuple[VbaProcedureInfo, VbaModuleInfo, VbaSignatureUpdatePlan]] = []
-        self._iid_to_proc: dict[str, tuple[VbaProcedureInfo, VbaModuleInfo, VbaSignatureUpdatePlan]] = {}
-
-        # System standard vector icons (16px default, 24px available)
-        self._icons = UIIconVault.get_photos(16)
-        self._icons_24 = UIIconVault.get_photos(24)
-
-        card = tk.Frame(
-            self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=16, pady=14
-        )
-        card.pack(fill="both", expand=True, padx=10, pady=10)
-
-        # 1. Header Frame
-        hdr = tk.Frame(card, bg=C_BG_CARD)
-        hdr.pack(fill="x", pady=(0, 6))
-
-        title_txt = f"Link Macro: {node.label or node.node_id}"
-        tk.Label(
-            hdr,
-            text=title_txt,
-            font=("Segoe UI", 11, "bold"),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-            anchor="w",
-        ).pack(side="left")
-
-        # Sub-header info
-        info_txt = f"ID: {node.node_id}   •   Control: {node_title(node.node_type)}   •   Attribute: {self._attr_key}"
-        if self._cur_macro:
-            info_txt += f"   •   Currently Assigned: {self._cur_macro}"
-        tk.Label(
-            card, text=info_txt, font=("Segoe UI", 9), bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w"
-        ).pack(fill="x", pady=(0, 10))
-
-        # 2. Search Box (Instant Live Filter)
-        search_frame = tk.Frame(card, bg=C_BG_CARD)
-        search_frame.pack(fill="x", pady=(0, 8))
-
-        tk.Label(
-            search_frame, text="🔍", font=("Segoe UI", 10), bg=C_BG_CARD, fg=C_TEXT_MUTED
-        ).pack(side="left", padx=(0, 6))
-        self.var_search = tk.StringVar()
-        self.ent_search = tk.Entry(
-            search_frame,
-            textvariable=self.var_search,
-            font=("Segoe UI", 10),
-            bg="#f8fafc",
-            fg=C_TEXT_PRIMARY,
-            bd=1,
-            relief="solid",
-            highlightthickness=1,
-            highlightcolor="#0ea5e9",
-        )
-        self.ent_search.pack(side="left", fill="x", expand=True, ipady=4)
-        self.ent_search.bind("<KeyRelease>", lambda _e: self._filter_procedures())
-        self.ent_search.bind("<Down>", lambda _e: self._focus_first_procedure())
-        self.ent_search.bind("<Return>", lambda _e: self._on_assign_selected())
-
-        # 3. Procedure Table Container (ttk.Treeview with 16px/24px icons and columns)
-        table_container = tk.Frame(card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1)
-        table_container.pack(fill="both", expand=True, pady=(0, 8))
-
-        style = ttk.Style(self)
-        style.configure(
-            "FlyoutTree.Treeview",
-            background=C_BG_CARD,
-            fieldbackground=C_BG_CARD,
-            foreground=C_TEXT_PRIMARY,
-            font=("Segoe UI", 9),
-            rowheight=26,
-            bd=0,
-        )
-        style.configure(
-            "FlyoutTree.Treeview.Heading",
-            font=("Segoe UI", 9, "bold"),
-            background="#f1f5f9",
-            foreground=C_TEXT_PRIMARY,
-        )
-        style.map(
-            "FlyoutTree.Treeview",
-            background=[("selected", C_SEL_BG)],
-            foreground=[("selected", C_SEL_FG)],
-        )
-
-        self.scrollbar = ttk.Scrollbar(table_container, orient="vertical")
-        self.tree_procs = ttk.Treeview(
-            table_container,
-            columns=("module", "signature", "status"),
-            show="tree headings",
-            selectmode="browse",
-            style="FlyoutTree.Treeview",
-            yscrollcommand=self.scrollbar.set,
-        )
-        self.scrollbar.config(command=self.tree_procs.yview)
-        self.scrollbar.pack(side="right", fill="y")
-        self.tree_procs.pack(side="left", fill="both", expand=True)
-
-        self.tree_procs.heading("#0", text="Procedure (Sub Name)", anchor="w")
-        self.tree_procs.heading("module", text="Module", anchor="w")
-        self.tree_procs.heading("signature", text="VBA Signature Preview", anchor="w")
-        self.tree_procs.heading("status", text="Status", anchor="center")
-
-        self.tree_procs.column("#0", width=250, minwidth=180, stretch=True)
-        self.tree_procs.column("module", width=120, minwidth=90, stretch=False)
-        self.tree_procs.column("signature", width=240, minwidth=180, stretch=True)
-        self.tree_procs.column("status", width=130, minwidth=110, stretch=False, anchor="center")
-
-        self.tree_procs.tag_configure("assigned", font=("Segoe UI", 9, "bold"))
-        self.tree_procs.tag_configure("compatible", font=("Segoe UI", 9))
-        self.tree_procs.tag_configure("warning", font=("Segoe UI", 9))
-        self.tree_procs.tag_configure("incompatible", font=("Segoe UI", 9), foreground="#94a3b8")
-
-        self.tree_procs.bind("<<TreeviewSelect>>", self._on_proc_select)
-        self.tree_procs.bind("<Double-Button-1>", lambda _e: self._on_assign_selected())
-        self.tree_procs.bind("<Return>", lambda _e: self._on_assign_selected())
-
-        # Backwards compatibility alias
-        self.lst_procs = self.tree_procs
-
-        # 4. Live Signature Status Card
-        hint_card = tk.Frame(
-            card, bg="#f8fafc", highlightbackground=C_BORDER, highlightthickness=1, padx=10, pady=8
-        )
-        hint_card.pack(fill="x", pady=(0, 10))
-
-        self.lbl_hint = tk.Label(
-            hint_card,
-            text="Select a Sub to inspect callback signature compatibility.",
-            font=("Segoe UI", 9),
-            bg="#f8fafc",
-            fg=C_TEXT_MUTED,
-            anchor="w",
-            justify="left",
-        )
-        self.lbl_hint.pack(fill="x")
-
-        # 5. Action Toolbar (Bottom)
-        btn_bar = tk.Frame(card, bg=C_BG_CARD)
-        btn_bar.pack(fill="x", side="bottom")
-
-        if self._cur_macro:
-            btn_clear = tk.Button(
-                btn_bar,
-                text="Unlink Macro",
-                font=("Segoe UI", 9),
-                bd=0,
-                bg=C_BG_CARD,
-                fg=C_DANGER,
-                cursor="hand2",
-                command=self._on_clear_macro,
-            )
-            btn_clear.pack(side="left")
-
-        self.lbl_count = tk.Label(
-            btn_bar, text="", font=("Segoe UI", 8), bg=C_BG_CARD, fg=C_TEXT_MUTED
-        )
-        self.lbl_count.pack(side="left", padx=(12, 0))
-
-        # Right CTA buttons
-        self.btn_assign = create_studio_button(btn_bar, "Link Macro", self._on_assign_selected)
-        self.btn_assign.pack(side="right")
-        self.btn_assign.config(state="disabled")
-
-        btn_cancel = create_studio_button(btn_bar, "Cancel", self.destroy)
-        btn_cancel.pack(side="right", padx=(8, 0))
-
-        self.bind("<Escape>", lambda _e: self.destroy())
-
-        # Populate procedures from snapshot
-        self._load_snapshot_procedures()
-
-        # Position flyout centered / spacious
-        self._position_flyout()
-
-        self.ent_search.focus_set()
-
-    def _focus_first_procedure(self) -> None:
-        children = self.tree_procs.get_children()
-        if children:
-            self.tree_procs.focus_set()
-            self.tree_procs.selection_set(children[0])
-            self.tree_procs.focus(children[0])
-
-    def _load_snapshot_procedures(self) -> None:
-        snap = self.studio._get_cached_vba_snapshot_for_active_file()
-        self._all_procedures.clear()
-        if snap is None or not snap.modules:
-            self.tree_procs.insert(
-                "",
-                "end",
-                image=self._icons["macro_pending"],
-                text="VBA Subs not loaded from file",
-                values=("", "", "Use Tools > Macro Manager"),
-            )
-            self.lbl_hint.config(
-                text="VBA project not scanned. Open Tools > Macro Manager... and click Scan VBA Project.",
-                fg=C_TEXT_MUTED,
-            )
-            self.btn_assign.config(state="disabled")
-            return
-
-        for mod in snap.modules:
-            if mod.module_type == 1:  # Standard modules
-                for proc in mod.procedures:
-                    if proc.kind == "Sub" and not proc.name.startswith("_"):
-                        plan = plan_vba_signature_update(proc, self.node.node_type, mod.source_code)
-                        self._all_procedures.append((proc, mod, plan))
-
-        self._filter_procedures()
-
-    def _filter_procedures(self) -> None:
-        query = self.var_search.get().strip().lower()
-        for iid in self.tree_procs.get_children():
-            self.tree_procs.delete(iid)
-        self._filtered.clear()
-        self._iid_to_proc.clear()
-
-        if not self._all_procedures:
-            return
-
-        match_iid = None
-        for idx, (proc, mod, plan) in enumerate(self._all_procedures):
-            full_name = f"{mod.name}.{proc.name}"
-            if query and (query not in proc.name.lower() and query not in mod.name.lower()):
-                continue
-
-            self._filtered.append((proc, mod, plan))
-            is_assigned = (
-                self._cur_macro.lower() == proc.name.lower()
-                or self._cur_macro.lower() == full_name.lower()
-            )
-
-            if is_assigned:
-                ico = self._icons["macro_ok"]
-                status_txt = "Currently Assigned"
-                tag = "assigned"
-            elif plan.already_compatible:
-                ico = self._icons["macro_link"]
-                status_txt = "Compatible"
-                tag = "compatible"
-            elif plan.can_update:
-                ico = self._icons["macro_warn"]
-                status_txt = "Needs Update"
-                tag = "warning"
-            else:
-                ico = self._icons["macro_err"]
-                status_txt = "Incompatible"
-                tag = "incompatible"
-
-            iid = f"sub_{len(self._filtered)}"
-            self.tree_procs.insert(
-                "",
-                "end",
-                iid=iid,
-                image=ico,
-                text=proc.name,
-                values=(mod.name, proc.params or "(no parameters)", status_txt),
-                tags=(tag,),
-            )
-            self._iid_to_proc[iid] = (proc, mod, plan)
-
-            if is_assigned and match_iid is None:
-                match_iid = iid
-
-        total_cnt = len(self._all_procedures)
-        filt_cnt = len(self._filtered)
-        self.lbl_count.config(text=f"Showing {filt_cnt} of {total_cnt} procedure(s)")
-
-        children = self.tree_procs.get_children()
-        if children:
-            sel_target = match_iid if match_iid in children else children[0]
-            self.tree_procs.selection_set(sel_target)
-            self.tree_procs.focus(sel_target)
-            self.tree_procs.see(sel_target)
-            self._on_proc_select()
-        else:
-            self.tree_procs.insert(
-                "",
-                "end",
-                text="No matching Subs found...",
-                values=("", "", "Try different keywords"),
-            )
-            self.btn_assign.config(state="disabled")
-            self.lbl_hint.config(
-                text="No matching procedures found in standard VBA modules. Try a different search term.",
-                fg=C_TEXT_MUTED,
-            )
-
-    def _get_selected_proc_item(self) -> tuple[VbaProcedureInfo, VbaModuleInfo, VbaSignatureUpdatePlan] | None:
-        sel = self.tree_procs.selection()
-        if not sel:
-            return None
-        return self._iid_to_proc.get(sel[0])
-
-    def _on_proc_select(self, _event=None) -> None:
-        item = self._get_selected_proc_item()
-        if not item:
-            self.btn_assign.config(state="disabled")
-            return
-        proc, mod, plan = item
-        full_name = f"{mod.name}.{proc.name}"
-        is_assigned = (
-            self._cur_macro.lower() == proc.name.lower()
-            or self._cur_macro.lower() == full_name.lower()
-        )
-        if is_assigned:
-            self.lbl_hint.config(
-                text=f"✔ Currently Assigned: Sub {proc.name}({proc.params or ''}) in {mod.name}",
-                fg=C_SUCCESS,
-            )
-            self.btn_assign.config(state="normal")
-        elif plan.already_compatible:
-            self.lbl_hint.config(
-                text=f"✓ Signature is compatible: Sub {proc.name}({proc.params or ''}) in {mod.name}",
-                fg=C_SUCCESS,
-            )
-            self.btn_assign.config(state="normal")
-        elif plan.can_update:
-            self.lbl_hint.config(
-                text=f"⚠ Declaration needs Ribbon parameters. Clicking 'Link Macro' will update Sub {proc.name} in VBA automatically.",
-                fg=C_WARNING,
-            )
-            self.btn_assign.config(state="normal")
-        else:
-            self.lbl_hint.config(
-                text=f"✕ Incompatible: {plan.reason}",
-                fg=C_DANGER,
-            )
-            self.btn_assign.config(state="disabled")
-
-    def _on_assign_selected(self) -> None:
-        item = self._get_selected_proc_item()
-        if not item:
-            return
-        proc, mod, plan = item
-        self.destroy()
-        self.studio.on_assign_vba_proc(self.node, proc, mod, plan)
-
-    def _on_clear_macro(self) -> None:
-        self.destroy()
-        self.studio.on_ctx_clear_macro()
-
-    def _position_flyout(self) -> None:
-        self.update_idletasks()
-        w, h = getattr(self, "_flyout_width", 780), getattr(self, "_flyout_height", 520)
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-
-        master_x = self.studio.winfo_rootx()
-        master_y = self.studio.winfo_rooty()
-        master_w = self.studio.winfo_width()
-        master_h = self.studio.winfo_height()
-
-        tx = master_x + (master_w - w) // 2
-        ty = master_y + (master_h - h) // 2
-
-        tx = max(10, min(tx, sw - w - 20))
-        ty = max(10, min(ty, sh - h - 40))
-
-        self.geometry(f"{w}x{h}+{tx}+{ty}")
-        self.grab_set()
-
-
 

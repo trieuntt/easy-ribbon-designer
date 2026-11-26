@@ -10,16 +10,25 @@ import tkinter as tk
 from tkinter import font as tkfont, ttk
 
 from ..config import (
+    C_ACCENT,
     C_BG_CARD,
     C_BORDER,
+    C_BORDER_FOCUS,
     C_CODE_FOCUS_BG,
+    C_DANGER,
+    C_EDITOR_BG,
+    C_ERROR_BG,
     C_GUTTER_ACTIVE_BG,
     C_GUTTER_ACTIVE_FG,
     C_GUTTER_BG,
     C_GUTTER_FG,
+    C_SEARCH_ACTIVE_BG,
+    C_SEARCH_MATCH_BG,
     C_SEL_BG,
     C_SEL_FG,
+    C_TEXT_MUTED,
     C_TEXT_PRIMARY,
+    C_TEXT_SECONDARY,
     C_VBA_COMMENT,
     C_VBA_KEYWORD,
     C_VBA_NUMBER,
@@ -31,8 +40,14 @@ from ..config import (
     C_XML_COMMENT,
     C_XML_STRING,
     C_XML_TAG,
+    FONT_CODE,
+    FONT_CODE_SM,
+    FONT_UI_BODY,
+    FONT_UI_TREE,
 )
 from ..models.ribbon_node import RibbonNode
+from .icons import UIIconVault
+from .widgets import SmartHoverTooltip, bind_flat_entry_box, create_studio_button
 
 _XML_TOKEN_RE = re.compile(
     r"(?P<COMMENT><!--[\s\S]*?-->)"
@@ -123,7 +138,7 @@ class SyntaxHighlighter:
     def _configure_tags(self) -> None:
         tw = self.text_widget
         if self.language == "xml":
-            tw.tag_configure("xml_tag", foreground=C_XML_TAG, font=(self.font_family, 10, "bold"))
+            tw.tag_configure("xml_tag", foreground=C_XML_TAG)
             tw.tag_configure("xml_attr", foreground=C_XML_ATTR)
             tw.tag_configure("xml_string", foreground=C_XML_STRING)
             tw.tag_configure("xml_comment", foreground=C_XML_COMMENT, font=(self.font_family, 10, "italic"))
@@ -144,6 +159,13 @@ class SyntaxHighlighter:
         if "xml_active_node" in tw.tag_names():
             tw.tag_lower("xml_active_node")
             tw.tag_raise("sel", "xml_active_node")
+        if "xml_error_line" in tw.tag_names():
+            tw.tag_lower("xml_error_line")
+            tw.tag_raise("sel", "xml_error_line")
+        if "xml_search_match" in tw.tag_names():
+            tw.tag_raise("xml_search_match", "xml_active_node")
+        if "xml_search_current" in tw.tag_names():
+            tw.tag_raise("xml_search_current", "xml_search_match")
         for tag in self._active_tags():
             tw.tag_raise(tag, "sel")
 
@@ -238,12 +260,13 @@ class LineNumberGutter(tk.Canvas):
         self._current_width: int = 42
         self._drag_anchor_line: int | None = None
         self._last_text_height: int = 0
+        self.error_lines: dict[int, str] = {}
 
         try:
             self._char_width = max(6, tkfont.Font(text_widget, font=font).measure("0"))
         except Exception:
             self._char_width = 7
-        self._active_font = (font[0], font[1], "bold")
+        self._active_font = (font[0], font[1])
 
         for seq in (
             "<KeyPress>",
@@ -260,8 +283,12 @@ class LineNumberGutter(tk.Canvas):
         self.bind("<Button-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag_anchor_line", None))
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
         self.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<Destroy>", self._on_destroy)
+        self._error_tip = SmartHoverTooltip(self)
+        self._tip_line: int | None = None
 
     def _on_text_configure(self, event) -> None:
         if event.height != self._last_text_height or str(self.text_widget.cget("wrap")) != "none":
@@ -283,6 +310,11 @@ class LineNumberGutter(tk.Canvas):
     def on_text_yscroll(self, first: str, last: str) -> None:
         if self._yscroll_target is not None:
             self._yscroll_target.set(first, last)
+        self.schedule_redraw()
+
+    def set_error_lines(self, error_lines: dict[int, str] | None) -> None:
+        """Update 1-based line numbers with validation/syntax errors and redraw."""
+        self.error_lines = dict(error_lines or {})
         self.schedule_redraw()
 
     def schedule_redraw(self) -> None:
@@ -329,7 +361,20 @@ class LineNumberGutter(tk.Canvas):
                 break
 
             is_active = line_num == active_line
-            if is_active:
+            is_error = line_num in self.error_lines
+            if is_error:
+                self.create_rectangle(
+                    0,
+                    y_top,
+                    target_width - 1,
+                    y_top + line_h,
+                    fill="#fecaca" if is_active else C_ERROR_BG,
+                    outline="",
+                )
+                self.create_rectangle(
+                    0, y_top, 3, y_top + line_h, fill=C_DANGER, outline=""
+                )
+            elif is_active:
                 self.create_rectangle(
                     0, y_top, target_width - 1, y_top + line_h, fill=self.active_bg, outline=""
                 )
@@ -339,12 +384,33 @@ class LineNumberGutter(tk.Canvas):
                 y_top + (line_h // 2),
                 anchor="e",
                 text=str(line_num),
-                fill=self.active_fg if is_active else self.fg,
-                font=self._active_font if is_active else self.font,
+                fill=C_DANGER if is_error else (self.active_fg if is_active else self.fg),
+                font=self._active_font if (is_active or is_error) else self.font,
             )
             line_num += 1
 
         self.create_line(target_width - 1, 0, target_width - 1, canvas_h, fill=self.border_color)
+
+    def _on_motion(self, event) -> None:
+        if not self.error_lines:
+            if self._tip_line is not None:
+                self._tip_line = None
+                self._error_tip.hide()
+            return
+        line_num = self._line_from_y(event.y)
+        msg = self.error_lines.get(line_num, "")
+        if not msg:
+            if self._tip_line is not None:
+                self._tip_line = None
+                self._error_tip.hide()
+            return
+        if self._tip_line != line_num:
+            self._tip_line = line_num
+            self._error_tip.schedule(f"Line {line_num}: {msg}", x=event.x_root, y=event.y_root, delay_ms=250)
+
+    def _on_leave(self, _event=None) -> None:
+        self._tip_line = None
+        self._error_tip.hide()
 
     def _on_press(self, event) -> None:
         line_num = self._line_from_y(event.y)
@@ -387,10 +453,10 @@ def build_code_editor_surface(
 ) -> tuple[tk.Text, LineNumberGutter, SyntaxHighlighter]:
     """Build a synchronized `LineNumberGutter` + `tk.Text` + Scrollbars + `SyntaxHighlighter` grid."""
     text_opts: dict = {
-        "font": ("Consolas", 10),
-        "bg": "#fbfcfe",
-        "fg": "#0f172a",
-        "insertbackground": "#0f172a",
+        "font": FONT_CODE,
+        "bg": C_EDITOR_BG,
+        "fg": C_TEXT_PRIMARY,
+        "insertbackground": C_TEXT_PRIMARY,
         "selectbackground": C_SEL_BG,
         "selectforeground": C_SEL_FG,
         "relief": "flat",
@@ -431,24 +497,531 @@ def build_code_editor_surface(
 
 
 class XmlEditorPane(tk.Frame):
-    """XML Editor view with line numbers, WCAG syntax tags, and active-node focus."""
+    """XML Editor view with line numbers, WCAG syntax tags, Find/Replace, Go to Line, and active-node focus."""
 
     def __init__(self, master):
         super().__init__(master, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1)
         self._studio = None
+        self.error_lines: dict[int, str] = {}
+        self._search_matches: list[tuple[str, str]] = []
+        self._search_index: int = -1
+        self._find_bar_visible: bool = False
+        self._find_mode: str = "find"
         self._build()
 
     def _build(self) -> None:
+        self._build_find_bar()
+
+        self.editor_container = tk.Frame(self, bg=C_BG_CARD, highlightthickness=0)
+        self.editor_container.pack(fill="both", expand=True)
+
         self.txt_xml, self.line_gutter, self.highlighter = build_code_editor_surface(
-            self, language="xml", undo=True
+            self.editor_container, language="xml", undo=True
         )
         self.txt_xml.tag_configure("xml_active_node", background=C_CODE_FOCUS_BG)
+        self.txt_xml.tag_configure("xml_error_line", background=C_ERROR_BG)
+        self.txt_xml.tag_configure("xml_search_match", background=C_SEARCH_MATCH_BG)
+        self.txt_xml.tag_configure("xml_search_current", background=C_SEARCH_ACTIVE_BG)
         self.txt_xml.tag_lower("xml_active_node")
+        self.txt_xml.tag_lower("xml_error_line")
         self.txt_xml.tag_raise("sel", "xml_active_node")
+        self.txt_xml.tag_raise("sel", "xml_error_line")
 
         self.txt_xml.bind("<Button-3>", self._show_context_menu)
         self.txt_xml.bind("<Shift-F10>", self._show_context_menu_from_kbd)
         self.txt_xml.bind("<Menu>", self._show_context_menu_from_kbd)
+        self.txt_xml.bind("<Control-f>", lambda _e: self.open_find_bar(replace=False) or "break")
+        self.txt_xml.bind("<Control-F>", lambda _e: self.open_find_bar(replace=False) or "break")
+        self.txt_xml.bind("<Control-h>", lambda _e: self.open_find_bar(replace=True) or "break")
+        self.txt_xml.bind("<Control-H>", lambda _e: self.open_find_bar(replace=True) or "break")
+        self.txt_xml.bind("<Control-g>", lambda _e: self.open_goto_bar() or "break")
+        self.txt_xml.bind("<Control-G>", lambda _e: self.open_goto_bar() or "break")
+        self.txt_xml.bind(
+            "<Escape>",
+            lambda _e: (self.close_find_bar() or "break") if self._find_bar_visible else None,
+        )
+
+    def _build_find_bar(self) -> None:
+        self.find_bar = tk.Frame(
+            self,
+            bg=C_GUTTER_BG,
+            highlightbackground=C_BORDER,
+            highlightthickness=0,
+            padx=10,
+            pady=6,
+        )
+        self.var_find = tk.StringVar()
+        self.var_replace = tk.StringVar()
+        self.var_match_case = tk.BooleanVar(value=False)
+        self.var_goto_line = tk.StringVar()
+        self._bar_icons = UIIconVault.get_photos(16)
+
+        # Find row
+        self.find_row = tk.Frame(self.find_bar, bg=C_GUTTER_BG)
+        tk.Label(
+            self.find_row,
+            text="Find:",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_SECONDARY,
+            width=9,
+            anchor="w",
+        ).pack(side="left")
+        self.find_entry_box = tk.Frame(
+            self.find_row,
+            bg=C_BG_CARD,
+            padx=6,
+            pady=3,
+        )
+        self.find_entry_box.pack(side="left", padx=(0, 6))
+        self.ent_find = tk.Entry(
+            self.find_entry_box,
+            textvariable=self.var_find,
+            font=("Consolas", 9),
+            width=24,
+            bg=C_BG_CARD,
+            fg=C_TEXT_PRIMARY,
+            insertbackground=C_TEXT_PRIMARY,
+            selectbackground=C_SEL_BG,
+            selectforeground=C_SEL_FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.ent_find.pack(fill="both", expand=True)
+        bind_flat_entry_box(self.find_entry_box, self.ent_find)
+        self.ent_find.bind("<Return>", lambda _e: self.find_next())
+        self.ent_find.bind("<Shift-Return>", lambda _e: self.find_prev())
+        self.ent_find.bind("<Escape>", lambda _e: self.close_find_bar())
+        self.ent_find.bind("<KeyRelease>", self._on_find_entry_changed)
+
+        self.btn_find_prev = create_studio_button(
+            self.find_row,
+            "Prev",
+            self.find_prev,
+        )
+        self.btn_find_prev.pack(side="left", padx=(0, 4))
+        self.btn_find_next = create_studio_button(
+            self.find_row,
+            "Next",
+            self.find_next,
+            primary=True,
+        )
+        self.btn_find_next.pack(side="left", padx=(0, 6))
+
+        self.chk_match_case = tk.Checkbutton(
+            self.find_row,
+            text=" Match case",
+            variable=self.var_match_case,
+            command=self._update_search_matches,
+            image=self._bar_icons["check_off"],
+            selectimage=self._bar_icons["check_on"],
+            indicatoron=False,
+            compound="left",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_SECONDARY,
+            activebackground=C_GUTTER_BG,
+            activeforeground=C_TEXT_PRIMARY,
+            selectcolor=C_GUTTER_BG,
+            relief="flat",
+            overrelief="flat",
+            offrelief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=4,
+            pady=2,
+            cursor="hand2",
+        )
+        self.chk_match_case.pack(side="left", padx=(0, 8))
+
+        self.lbl_find_count = tk.Label(
+            self.find_row,
+            text="",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_MUTED,
+        )
+        self.lbl_find_count.pack(side="left", padx=(0, 6))
+
+        self.btn_close_find = create_studio_button(
+            self.find_row, "Close", self.close_find_bar
+        )
+        self.btn_close_find.pack(side="right")
+
+        # Replace row
+        self.replace_row = tk.Frame(self.find_bar, bg=C_GUTTER_BG)
+        tk.Label(
+            self.replace_row,
+            text="Replace:",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_SECONDARY,
+            width=9,
+            anchor="w",
+        ).pack(side="left")
+        self.replace_entry_box = tk.Frame(
+            self.replace_row,
+            bg=C_BG_CARD,
+            padx=6,
+            pady=3,
+        )
+        self.replace_entry_box.pack(side="left", padx=(0, 6))
+        self.ent_replace = tk.Entry(
+            self.replace_entry_box,
+            textvariable=self.var_replace,
+            font=("Consolas", 9),
+            width=24,
+            bg=C_BG_CARD,
+            fg=C_TEXT_PRIMARY,
+            insertbackground=C_TEXT_PRIMARY,
+            selectbackground=C_SEL_BG,
+            selectforeground=C_SEL_FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.ent_replace.pack(fill="both", expand=True)
+        bind_flat_entry_box(self.replace_entry_box, self.ent_replace)
+        self.ent_replace.bind("<Return>", lambda _e: self.replace_one())
+        self.ent_replace.bind("<Escape>", lambda _e: self.close_find_bar())
+
+        self.btn_replace_one = create_studio_button(
+            self.replace_row,
+            "Replace",
+            self.replace_one,
+        )
+        self.btn_replace_one.pack(side="left", padx=(0, 4))
+        self.btn_replace_all = create_studio_button(
+            self.replace_row,
+            "Replace All",
+            self.replace_all,
+        )
+        self.btn_replace_all.pack(side="left", padx=(0, 6))
+
+        # Go to Line row
+        self.goto_row = tk.Frame(self.find_bar, bg=C_GUTTER_BG)
+        tk.Label(
+            self.goto_row,
+            text="Go to Line:",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_SECONDARY,
+            width=9,
+            anchor="w",
+        ).pack(side="left")
+        self.goto_entry_box = tk.Frame(
+            self.goto_row,
+            bg=C_BG_CARD,
+            padx=6,
+            pady=3,
+        )
+        self.goto_entry_box.pack(side="left", padx=(0, 6))
+        self.ent_goto = tk.Entry(
+            self.goto_entry_box,
+            textvariable=self.var_goto_line,
+            font=("Consolas", 9),
+            width=10,
+            bg=C_BG_CARD,
+            fg=C_TEXT_PRIMARY,
+            insertbackground=C_TEXT_PRIMARY,
+            selectbackground=C_SEL_BG,
+            selectforeground=C_SEL_FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.ent_goto.pack(fill="both", expand=True)
+        bind_flat_entry_box(self.goto_entry_box, self.ent_goto)
+        self.ent_goto.bind("<Return>", lambda _e: self._on_goto_submit())
+        self.ent_goto.bind("<Escape>", lambda _e: self.close_find_bar())
+
+        self.btn_goto_go = create_studio_button(
+            self.goto_row,
+            "Go",
+            self._on_goto_submit,
+            primary=True,
+        )
+        self.btn_goto_go.pack(side="left", padx=(0, 8))
+
+        self.lbl_goto_info = tk.Label(
+            self.goto_row,
+            text="",
+            font=("Segoe UI", 9),
+            bg=C_GUTTER_BG,
+            fg=C_TEXT_MUTED,
+        )
+        self.lbl_goto_info.pack(side="left")
+
+        self.btn_close_goto = create_studio_button(
+            self.goto_row, "Close", self.close_find_bar
+        )
+        self.btn_close_goto.pack(side="right")
+
+        self.find_bar_divider = tk.Frame(self, bg=C_BORDER, height=1)
+
+    def total_lines(self) -> int:
+        """Return total number of lines in the XML editor."""
+        return max(1, int(str(self.txt_xml.index("end-1c")).split(".")[0]))
+
+    def open_find_bar(self, replace: bool = False) -> None:
+        """Open the inline Find (or Find & Replace) bar at the top of the XML editor."""
+        self._find_mode = "replace" if replace else "find"
+        self.goto_row.pack_forget()
+        self.find_row.pack(fill="x", pady=(0, 4 if replace else 0))
+        if replace:
+            self.replace_row.pack(fill="x")
+        else:
+            self.replace_row.pack_forget()
+
+        if not self._find_bar_visible:
+            self.find_bar.pack(side="top", fill="x", before=self.editor_container)
+            self.find_bar_divider.pack(side="top", fill="x", before=self.editor_container)
+            self._find_bar_visible = True
+
+        if self.txt_xml.tag_ranges("sel"):
+            sel_text = self.txt_xml.get("sel.first", "sel.last")
+            if sel_text and "\n" not in sel_text:
+                self.var_find.set(sel_text)
+
+        self._update_search_matches()
+        self.replace_entry_box.configure(highlightbackground=C_BORDER)
+        self.find_entry_box.configure(highlightbackground=C_BORDER_FOCUS)
+        self.ent_find.focus_set()
+        self.ent_find.selection_range(0, tk.END)
+
+    def open_replace_bar(self) -> None:
+        """Open the inline Find & Replace bar."""
+        self.open_find_bar(replace=True)
+
+    def open_goto_bar(self) -> None:
+        """Open the inline Go to Line bar."""
+        self._find_mode = "goto"
+        self.find_row.pack_forget()
+        self.replace_row.pack_forget()
+        self.goto_row.pack(fill="x")
+
+        if not self._find_bar_visible:
+            self.find_bar.pack(side="top", fill="x", before=self.editor_container)
+            self.find_bar_divider.pack(side="top", fill="x", before=self.editor_container)
+            self._find_bar_visible = True
+
+        cur_line = str(self.txt_xml.index("insert")).split(".")[0]
+        self.var_goto_line.set(cur_line)
+        self.lbl_goto_info.configure(text=f"Line 1 - {self.total_lines()}", fg=C_TEXT_MUTED)
+        self.goto_entry_box.configure(highlightbackground=C_BORDER_FOCUS)
+        self.ent_goto.focus_set()
+        self.ent_goto.selection_range(0, tk.END)
+
+    def close_find_bar(self) -> None:
+        """Hide the Find/Replace/Go-to-Line bar and clear search highlights."""
+        if self._find_bar_visible:
+            self.find_bar.pack_forget()
+            self.find_bar_divider.pack_forget()
+            self._find_bar_visible = False
+        for box in (self.find_entry_box, self.replace_entry_box, self.goto_entry_box):
+            box.configure(highlightbackground=C_BORDER)
+        self.txt_xml.tag_remove("xml_search_match", "1.0", tk.END)
+        self.txt_xml.tag_remove("xml_search_current", "1.0", tk.END)
+        self._search_matches.clear()
+        self._search_index = -1
+        self.txt_xml.focus_set()
+
+    def _on_find_entry_changed(self, event) -> None:
+        if event.keysym in ("Return", "Escape", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return
+        self._update_search_matches()
+
+    def _update_search_matches(self, preserve_index: bool = False) -> list[tuple[str, str]]:
+        """Locate all occurrences of `var_find` in `txt_xml` and highlight them."""
+        self.txt_xml.tag_remove("xml_search_match", "1.0", tk.END)
+        self.txt_xml.tag_remove("xml_search_current", "1.0", tk.END)
+        self._search_matches.clear()
+
+        query = self.var_find.get()
+        if not query:
+            self._search_index = -1
+            self.lbl_find_count.configure(text="", fg=C_TEXT_MUTED)
+            return []
+
+        nocase = not self.var_match_case.get()
+        start = "1.0"
+        count_var = tk.IntVar()
+        while True:
+            pos = self.txt_xml.search(query, start, stopindex="end-1c", nocase=nocase, count=count_var)
+            if not pos:
+                break
+            match_len = max(1, count_var.get() or len(query))
+            end_pos = f"{pos}+{match_len}c"
+            self._search_matches.append((pos, end_pos))
+            self.txt_xml.tag_add("xml_search_match", pos, end_pos)
+            start = end_pos
+
+        total = len(self._search_matches)
+        if total == 0:
+            self._search_index = -1
+            self.lbl_find_count.configure(text="0 results", fg=C_DANGER)
+            return []
+
+        if not preserve_index or self._search_index < 0 or self._search_index >= total:
+            self._search_index = 0
+        self._highlight_current_search_match(select_text=False)
+        self.highlighter._ensure_tag_priority()
+        return self._search_matches
+
+    def _highlight_current_search_match(self, select_text: bool = True) -> None:
+        self.txt_xml.tag_remove("xml_search_current", "1.0", tk.END)
+        if not self._search_matches or not (0 <= self._search_index < len(self._search_matches)):
+            return
+        start_pos, end_pos = self._search_matches[self._search_index]
+        self.txt_xml.tag_add("xml_search_current", start_pos, end_pos)
+        if select_text:
+            self.txt_xml.tag_remove("sel", "1.0", tk.END)
+            self.txt_xml.tag_add("sel", start_pos, end_pos)
+            self.txt_xml.mark_set("insert", end_pos)
+        self.txt_xml.see(start_pos)
+        self.lbl_find_count.configure(
+            text=f"{self._search_index + 1} of {len(self._search_matches)}",
+            fg=C_TEXT_SECONDARY,
+        )
+        self.line_gutter.schedule_redraw()
+
+    def find_next(self, query: str | None = None, *, match_case: bool | None = None) -> int:
+        """Advance to the next search match in `txt_xml` and return total match count."""
+        if query is not None:
+            self.var_find.set(query)
+        if match_case is not None:
+            self.var_match_case.set(match_case)
+        if not self._search_matches or query is not None or match_case is not None:
+            self._update_search_matches()
+            if self._search_matches:
+                self._highlight_current_search_match(select_text=True)
+            return len(self._search_matches)
+
+        self._search_index = (self._search_index + 1) % len(self._search_matches)
+        self._highlight_current_search_match(select_text=True)
+        return len(self._search_matches)
+
+    def find_prev(self) -> int:
+        """Move to the previous search match in `txt_xml` and return total match count."""
+        if not self._search_matches:
+            self._update_search_matches()
+            if self._search_matches:
+                self._highlight_current_search_match(select_text=True)
+            return len(self._search_matches)
+
+        self._search_index = (self._search_index - 1) % len(self._search_matches)
+        self._highlight_current_search_match(select_text=True)
+        return len(self._search_matches)
+
+    def _notify_xml_modified(self) -> None:
+        self.highlight_syntax()
+        self.line_gutter.schedule_redraw()
+        st = getattr(self, "_studio", None)
+        if st is not None and hasattr(st, "_on_xml_edited"):
+            st._on_xml_edited()
+
+    def replace_one(self, find_text: str | None = None, replace_text: str | None = None) -> bool:
+        """Replace the active search match (or first match) and advance to the next."""
+        if find_text is not None:
+            self.var_find.set(find_text)
+        if replace_text is not None:
+            self.var_replace.set(replace_text)
+
+        if not self._search_matches or find_text is not None:
+            self._update_search_matches()
+        if not self._search_matches:
+            return False
+
+        if not (0 <= self._search_index < len(self._search_matches)):
+            self._search_index = 0
+        start_pos, end_pos = self._search_matches[self._search_index]
+        replacement = self.var_replace.get()
+
+        self.txt_xml.edit_separator()
+        self.txt_xml.delete(start_pos, end_pos)
+        self.txt_xml.insert(start_pos, replacement)
+        self.txt_xml.edit_separator()
+
+        self._notify_xml_modified()
+        self._update_search_matches(preserve_index=True)
+        if self._search_matches:
+            self._highlight_current_search_match(select_text=True)
+        return True
+
+    def replace_all(self, find_text: str | None = None, replace_text: str | None = None) -> int:
+        """Replace all occurrences of the search query in `txt_xml` and return replacement count."""
+        if find_text is not None:
+            self.var_find.set(find_text)
+        if replace_text is not None:
+            self.var_replace.set(replace_text)
+
+        self._update_search_matches()
+        if not self._search_matches:
+            return 0
+
+        replacement = self.var_replace.get()
+        count = len(self._search_matches)
+        self.txt_xml.edit_separator()
+        for start_pos, end_pos in reversed(self._search_matches):
+            self.txt_xml.delete(start_pos, end_pos)
+            self.txt_xml.insert(start_pos, replacement)
+        self.txt_xml.edit_separator()
+
+        self._notify_xml_modified()
+        self._update_search_matches()
+        self.lbl_find_count.configure(text=f"Replaced {count}", fg=C_ACCENT)
+        return count
+
+    def _on_goto_submit(self) -> None:
+        raw = self.var_goto_line.get().strip()
+        try:
+            line_no = int(raw)
+        except ValueError:
+            self.lbl_goto_info.configure(text="Enter a valid line number", fg=C_DANGER)
+            return
+        target = self.go_to_line(line_no)
+        self.lbl_goto_info.configure(text=f"Line {target} of {self.total_lines()}", fg=C_ACCENT)
+
+    def go_to_line(self, line_number: int) -> int:
+        """Jump cursor and active line highlight to 1-based `line_number` (clamped)."""
+        total = self.total_lines()
+        target = max(1, min(int(line_number), total))
+        self.txt_xml.tag_remove("sel", "1.0", tk.END)
+        self.txt_xml.tag_remove("xml_active_node", "1.0", tk.END)
+        self.txt_xml.mark_set("insert", f"{target}.0")
+        self.txt_xml.tag_add("xml_active_node", f"{target}.0", f"{target}.end")
+        self.txt_xml.tag_lower("xml_active_node")
+        self.txt_xml.see(f"{target}.0")
+        self.line_gutter.schedule_redraw()
+        self.txt_xml.focus_set()
+        return target
+
+    def set_error_lines(self, error_lines: dict[int, str] | None) -> None:
+        """Highlight 1-based error lines in the editor and line-number gutter."""
+        self.error_lines = dict(error_lines or {})
+        self.txt_xml.tag_remove("xml_error_line", "1.0", tk.END)
+        total = self.total_lines()
+        for line_no in self.error_lines:
+            if 1 <= line_no <= total:
+                self.txt_xml.tag_add("xml_error_line", f"{line_no}.0", f"{line_no}.end + 1c")
+        self.txt_xml.tag_lower("xml_error_line")
+        self.line_gutter.set_error_lines(self.error_lines)
+
+    def jump_to_first_error(self) -> bool:
+        """Scroll to and focus the first validation/syntax error line in `txt_xml`."""
+        if not self.error_lines:
+            return False
+        first_line = min(self.error_lines)
+        total = self.total_lines()
+        if not (1 <= first_line <= total):
+            return False
+        pos = f"{first_line}.0"
+        self.txt_xml.mark_set("insert", pos)
+        self.txt_xml.see(pos)
+        self.txt_xml.focus_set()
+        self.line_gutter.schedule_redraw()
+        return True
 
     def _show_context_menu(self, event) -> None:
         """Display right-click context menu for XML Editor."""
@@ -507,6 +1080,14 @@ class XmlEditorPane(tk.Frame):
         menu.add_command(label="Delete", state="normal" if has_sel else "disabled", command=cmd_delete)
         menu.add_separator()
         menu.add_command(label="Select All", accelerator="Ctrl+A", command=cmd_select_all)
+        menu.add_separator()
+        menu.add_command(
+            label="Find...", accelerator="Ctrl+F", command=lambda: self.open_find_bar(replace=False)
+        )
+        menu.add_command(
+            label="Replace...", accelerator="Ctrl+H", command=lambda: self.open_find_bar(replace=True)
+        )
+        menu.add_command(label="Go to Line...", accelerator="Ctrl+G", command=self.open_goto_bar)
 
         st = getattr(self, "_studio", None)
         if st is not None:

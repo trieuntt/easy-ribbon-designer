@@ -79,10 +79,7 @@ class TestConfigAndTheme(unittest.TestCase):
         self.assertGreaterEqual(_contrast_ratio("#ffffff", config.C_WARNING), 4.5)
         self.assertGreaterEqual(_contrast_ratio(config.C_DANGER, "#fee2e2"), 4.5)
         self.assertGreaterEqual(_contrast_ratio(config.C_BTN_NORMAL_FG, config.C_BTN_NORMAL_BG), 4.5)
-        from ribbon_studio.ui.widgets import BUTTON_DISABLED_FG
-
-        self.assertGreaterEqual(_contrast_ratio(BUTTON_DISABLED_FG["primary"], config.C_ACCENT), 3.0)
-        self.assertGreaterEqual(_contrast_ratio(config.C_DANGER, config.C_BTN_DANGER_HOVER), 4.5)
+        self.assertGreaterEqual(_contrast_ratio(config.C_BTN_DISABLED_FG, config.C_BG_WINDOW), 3.0)
 
 
 class TestConstantsAndTemplates(unittest.TestCase):

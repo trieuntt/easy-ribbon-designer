@@ -10,7 +10,7 @@ and the Before/After preview of a signature update before it is written.
 
 import os
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 from ..config import (
     C_ACCENT,
@@ -19,11 +19,19 @@ from ..config import (
     C_BORDER,
     C_CODE_FOCUS_BG,
     C_DANGER,
+    C_ERROR_BG,
     C_SUCCESS,
+    C_SUCCESS_BG,
     C_TEXT_MUTED,
     C_TEXT_PRIMARY,
     C_WARNING,
+    C_WARNING_BG,
     C_XML_STRING,
+    FONT_CODE_SM_BOLD,
+    FONT_UI_BODY,
+    FONT_UI_BODY_BOLD,
+    FONT_UI_CAPTION_BOLD,
+    FONT_UI_TITLE,
 )
 from ..constants import RE_MACRO_VALID
 from ..core.vba_com import (
@@ -38,7 +46,7 @@ from ..models.ribbon_node import RibbonNode
 from .code_panes import build_code_editor_surface
 from .dialogs import run_vba_scan_async, show_vba_scan_error
 from .icons import UIIconVault
-from .widgets import bind_flat_combobox, create_studio_button
+from .widgets import FlatSelector, create_studio_button
 
 # Control types that call a VBA macro (onAction; onChange for editBox). Not menu / splitButton:
 # RibbonX gives them no onAction - their inner buttons carry the macros.
@@ -70,6 +78,7 @@ class MacroManagerDialog(tk.Toplevel):
 
     def __init__(self, studio, node: RibbonNode | None = None, update_sig_fn=None):
         super().__init__(studio)
+        self.withdraw()
         self.studio = studio
         self._update_sig_fn = update_sig_fn or update_vba_procedure_signature_com
         self._controls: list[RibbonNode] = []
@@ -94,6 +103,8 @@ class MacroManagerDialog(tk.Toplevel):
         y = max(0, (self.winfo_screenheight() - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.minsize(640, 460)
+        self.deiconify()
+        self.lift()
 
         self.bind("<Escape>", lambda _e: self._request_close())
         self.protocol("WM_DELETE_WINDOW", self._request_close)
@@ -122,7 +133,7 @@ class MacroManagerDialog(tk.Toplevel):
             "<Configure>", lambda e: self.lbl_status.config(wraplength=max(200, e.width - 4))
         )
 
-        # Header: document + VBA scan state + Scan VBA Project
+        # Header: document + VBA scan state + Scan VBA
         header = tk.Frame(card, bg=C_BG_CARD)
         header.pack(side="top", fill="x", pady=(0, 8))
         info = tk.Frame(header, bg=C_BG_CARD)
@@ -137,9 +148,8 @@ class MacroManagerDialog(tk.Toplevel):
         self.lbl_vba.pack(anchor="w", fill="x")
         self.btn_scan = create_studio_button(
             header,
-            "Scan VBA Project",
+            "Scan VBA",
             self._on_rescan,
-            tooltip="Scan VBA Project via Office COM\nRead the standard modules and Subs of the open file.",
         )
         self.btn_scan.pack(side="right", padx=(8, 0))
 
@@ -162,21 +172,18 @@ class MacroManagerDialog(tk.Toplevel):
         self.cbo_control = _combobox(assign, state="readonly")
         self.cbo_control.grid(row=1, column=0, sticky="ew", ipady=2)
         self.cbo_control.bind("<<ComboboxSelected>>", self._on_control_selected)
-        self._dropdown = bind_flat_combobox(self.cbo_control)
+        self._dropdown = self.cbo_control.ensure_dropdown()
         _bind_type_ahead(self.cbo_control)
 
         # Pure dropdown: only Subs read from the file VBA can be picked (type a letter to jump).
         self.cbo_sub = _combobox(assign, state="readonly")
         self.cbo_sub.grid(row=1, column=1, sticky="ew", ipady=2, padx=(8, 0))
-        bind_flat_combobox(self.cbo_sub)
         _bind_type_ahead(self.cbo_sub)
         self.cbo_sub.bind("<Return>", lambda _e: (self._on_assign(), "break")[1])
         self.cbo_sub.bind("<<ComboboxSelected>>", lambda _e: self._show_code())
 
         self.btn_assign = create_studio_button(
-            assign, "Assign", self._on_assign,
-            tooltip="Link the Sub to the control (Enter). When its declaration does not fit the "
-            "control,\nthe signature update is previewed below and applied with the assignment.",
+            assign, "Assign", self._on_assign
         )
         self.btn_assign.grid(row=1, column=2, sticky="ew", padx=(8, 0))
 
@@ -210,10 +217,19 @@ class MacroManagerDialog(tk.Toplevel):
         self.lbl_macro_name.pack(side="left", fill="x", expand=True)
 
         self.btn_clear = create_studio_button(
-            assign, "Clear Macro", self._on_clear,
-            tooltip="Remove the macro from the control.",
+            assign, "Clear Macro", self._on_clear
         )
         self.btn_clear.grid(row=2, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        # Keep Scan VBA the same rendered width as Assign and Clear Macro.
+        target_w = max(b.winfo_reqwidth() for b in (self.btn_scan, self.btn_assign, self.btn_clear))
+        overhead = 2 * (
+            int(str(self.btn_scan.cget("padx")))
+            + int(str(self.btn_scan.cget("highlightthickness")))
+            + int(str(self.btn_scan.cget("bd")))
+        )
+        self.btn_scan.configure(width=max(0, target_w - overhead))
+        assign.columnconfigure(2, minsize=target_w)
 
         # Block 2: VBA code (read-only) + signature preview bar
         code_head = tk.Frame(card, bg=C_BG_CARD)
@@ -231,18 +247,18 @@ class MacroManagerDialog(tk.Toplevel):
         self.lbl_badge.pack(side="right", padx=(8, 0))
 
         self.preview_bar = tk.Frame(
-            card, bg="#fffbeb", highlightbackground=C_WARNING, highlightthickness=1, padx=8, pady=6
+            card, bg=C_WARNING_BG, highlightbackground=C_WARNING, highlightthickness=1, padx=8, pady=6
         )
         self.btn_preview_cancel = create_studio_button(
             self.preview_bar, "Cancel", self._on_preview_cancel
         )
         self.btn_preview_cancel.pack(side="right", padx=(6, 0))
         self.btn_preview_apply = create_studio_button(
-            self.preview_bar, "Update & Assign", self._on_preview_apply,
+            self.preview_bar, "Update & Assign", self._on_preview_apply, primary=True,
         )
         self.btn_preview_apply.pack(side="right")
         self.lbl_preview = tk.Label(
-            self.preview_bar, text="", font=("Segoe UI", 9), bg="#fffbeb", fg=C_TEXT_PRIMARY,
+            self.preview_bar, text="", font=FONT_UI_BODY, bg=C_WARNING_BG, fg=C_TEXT_PRIMARY,
             anchor="w", justify="left", wraplength=560,
         )
         self.lbl_preview.pack(side="left", fill="x", expand=True)
@@ -255,7 +271,7 @@ class MacroManagerDialog(tk.Toplevel):
             self.code_card, language="vba", readonly=True, height=14
         )
         # The picked Sub uses the same band as the XML Editor's tree-selected node.
-        for tag, bg in (("sub_focus", C_CODE_FOCUS_BG), ("sig_old", "#fee2e2"), ("sig_new", "#dcfce7")):
+        for tag, bg in (("sub_focus", C_CODE_FOCUS_BG), ("sig_old", C_ERROR_BG), ("sig_new", C_SUCCESS_BG)):
             self.txt_code.tag_configure(tag, background=bg)
 
     # ------------------------------------------------------------------ state from the studio
@@ -300,7 +316,7 @@ class MacroManagerDialog(tk.Toplevel):
         elif scanning:
             text, color = "Scanning VBA project via Office COM...", C_ACCENT
         elif getattr(studio, "_vba_scan_error", None):
-            text, color = f"VBA scan failed: {studio._vba_scan_error} - click Scan VBA Project.", C_DANGER
+            text, color = f"VBA scan failed: {studio._vba_scan_error} - click Scan VBA.", C_DANGER
         elif self._snapshot is not None:
             text = (
                 f"{self._snapshot.host_app} COM: {len(self._snapshot.modules)} module(s) · "
@@ -309,12 +325,12 @@ class MacroManagerDialog(tk.Toplevel):
             color = C_XML_STRING
         elif wc is not None:
             text, color = (
-                "VBA not read yet - click Scan VBA Project, or use Macro ▸ Enter Macro Name... in the Explorer.",
+                "VBA not read yet - click Scan VBA, or use Macro ▸ Enter Macro Name... in the Explorer.",
                 C_TEXT_MUTED,
             )
         else:
             text, color = (
-                "Open a macro-enabled document, then click Scan VBA Project to list its Subs "
+                "Open a macro-enabled document, then click Scan VBA to list its Subs "
                 "(or Macro ▸ Enter Macro Name... in the Explorer).",
                 C_TEXT_MUTED,
             )
@@ -322,7 +338,7 @@ class MacroManagerDialog(tk.Toplevel):
         busy = scanning or self._writing_vba
         self.btn_scan.config(
             state="disabled" if busy or self._pending else "normal",
-            text="Scanning..." if scanning else "Scan VBA Project",
+            text="Scanning..." if scanning else "Scan VBA",
         )
 
     def _rebuild_controls(self, target: RibbonNode | None) -> None:
@@ -661,7 +677,7 @@ class MacroManagerDialog(tk.Toplevel):
             messagebox.showwarning(
                 "Missing Office File",
                 "Cannot update VBA code because no document is open.\n"
-                "Open the macro-enabled document, then click Scan VBA Project.",
+                "Open the macro-enabled document, then click Scan VBA.",
                 parent=self,
             )
             return
@@ -736,7 +752,7 @@ class MacroManagerDialog(tk.Toplevel):
         self.destroy()
 
 
-def _bind_type_ahead(combo: ttk.Combobox) -> None:
+def _bind_type_ahead(combo: FlatSelector) -> None:
     """Typing a letter / digit selects the next entry starting with it (like a native list)."""
 
     def _on_key(event):
@@ -755,5 +771,5 @@ def _bind_type_ahead(combo: ttk.Combobox) -> None:
     combo.bind("<KeyPress>", _on_key, add="+")
 
 
-def _combobox(parent, state: str) -> ttk.Combobox:
-    return ttk.Combobox(parent, state=state, font=("Segoe UI", 10), style="TCombobox")
+def _combobox(parent, state: str) -> FlatSelector:
+    return FlatSelector(parent, font=("Segoe UI", 10), state=state)

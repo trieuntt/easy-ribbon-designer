@@ -1,15 +1,27 @@
 """Test suite package for Office Ribbon Studio modular architecture."""
 
+import atexit
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sys
+import tempfile
 from unittest import mock
 
 PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from ribbon_studio import config as _config  # noqa: E402
+from ribbon_studio.core import work_copy as _work_copy  # noqa: E402
 from ribbon_studio.models import RibbonNode  # noqa: E402 (needs PROJECT_ROOT on sys.path)
+
+# Isolate test runs from the user's real %LOCALAPPDATA%/OfficeRibbonStudio data
+_TEST_APPDATA = tempfile.TemporaryDirectory(prefix="erd_test_appdata_")
+atexit.register(_TEST_APPDATA.cleanup)
+_config._SETTINGS_PATH_OVERRIDE = os.path.join(_TEST_APPDATA.name, "settings.json")
+_work_copy._BACKUP_DIR_OVERRIDE = os.path.join(_TEST_APPDATA.name, "backups")
+_work_copy._STAGING_DIR_OVERRIDE = os.path.join(_TEST_APPDATA.name, "staging")
 
 
 def create_default_ribbon_model() -> RibbonNode:
@@ -99,12 +111,15 @@ def status_color(studio) -> str:
 
 
 def doc_state(studio) -> str:
-    """Saved / Unsaved label shown after the file name on the tree root ('' when hidden)."""
-    if not studio.winfo_ismapped():
-        studio.deiconify()  # the label is placed on the visible root row
-    studio.update()
-    lbl = studio._doc_state_lbl
-    return lbl.cget("text") if lbl.winfo_manager() else ""
+    """Saved / Unsaved status derived from the file row's document tooltip ('' before first edit/save)."""
+    tip = studio._get_document_status_tooltip()
+    if not tip:
+        return ""
+    if "Status: Unsaved" in tip:
+        return "Unsaved"
+    if "Status: Saved (all changes saved at" in tip:
+        return "Saved"
+    return ""
 
 
 # Hand-written RibbonX documents (custom tab, dropDown/editBox, built-in idMso tab, <commands>)

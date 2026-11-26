@@ -4,6 +4,7 @@ import tempfile
 import types
 import unittest
 from unittest import mock
+import zipfile
 
 from ribbon_studio.core import (
     CallbackLinkReport,
@@ -216,6 +217,75 @@ class TestComReader(unittest.TestCase):
 
             with self.assertRaises(FileNotFoundError):
                 read_vba_project_com(os.path.join(tmp, "missing.xlsm"))
+
+    def test_com_host_uses_openxml_structure_over_misnamed_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Word macro-enabled structure saved with .xlsm extension -> must open Word.Application
+            word_as_xlsm = os.path.join(tmp, "actually_word.xlsm")
+            with zipfile.ZipFile(word_as_xlsm, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Override PartName="/word/document.xml" '
+                    'ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr("word/document.xml", "<document/>")
+                zf.writestr("word/vbaProject.bin", b"VBA")
+
+            # 2. Macro-free Word .docx saved with .docm extension -> must raise UnsupportedOfficeFormatError
+            plain_docx_as_docm = os.path.join(tmp, "plain_renamed.docm")
+            with zipfile.ZipFile(plain_docx_as_docm, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Override PartName="/word/document.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr("word/document.xml", "<document/>")
+
+            with self.assertRaises(UnsupportedOfficeFormatError):
+                read_vba_project_com(plain_docx_as_docm)
+
+            pycom, counts = self._mock_pycom()
+            seen_prog_ids: list[str] = []
+            doc_obj = types.SimpleNamespace(
+                Close=lambda SaveChanges=0: None,
+                VBProject=types.SimpleNamespace(
+                    Protection=0,
+                    VBComponents=_make_fake_vb_components(
+                        [("NewMacros", 1, "Public Sub WordMacro(control As IRibbonControl)\nEnd Sub\n")]
+                    ),
+                ),
+            )
+            word_app = types.SimpleNamespace(
+                Visible=True,
+                AutomationSecurity=0,
+                DisplayAlerts=0,
+                Documents=types.SimpleNamespace(Open=lambda **kw: doc_obj),
+                Quit=lambda: None,
+            )
+
+            def dispatch(prog_id: str):
+                seen_prog_ids.append(prog_id)
+                return word_app
+
+            win32_client = types.SimpleNamespace(
+                GetActiveObject=lambda prog_id: (_ for _ in ()).throw(RuntimeError("No active")),
+                DispatchEx=dispatch,
+            )
+            pkg = types.ModuleType("win32com")
+            pkg.client = win32_client
+
+            with mock.patch.dict(
+                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32_client}
+            ):
+                snap = read_vba_project_com(word_as_xlsm)
+
+            self.assertEqual(seen_prog_ids, ["Word.Application"])
+            self.assertEqual(snap.host_app, "word")
+            self.assertEqual(counts["init"], counts["uninit"])
 
     def test_excel_active_doc_reused_without_closing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

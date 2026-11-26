@@ -4,6 +4,9 @@ Office Ribbon Studio v3.0
 Entry point launcher and top-level public API exports.
 """
 
+import os
+import sys
+
 from ribbon_studio.config import (
     C_ACCENT,
     C_ACCENT_HOVER,
@@ -41,9 +44,11 @@ from ribbon_studio.models import RibbonNode, safe_xml_id
 from ribbon_studio.ui import RibbonDesignerStudio
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     enable_high_dpi()
-    app = RibbonDesignerStudio()
+    args = sys.argv[1:] if argv is None else list(argv)
+    initial_file = args[0] if args and os.path.isfile(args[0]) else None
+    app = RibbonDesignerStudio(initial_file=initial_file)
     app.mainloop()
 
 

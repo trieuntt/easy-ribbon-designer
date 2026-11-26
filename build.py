@@ -1,10 +1,13 @@
 """
 build.py
 ────────
-Script biên dịch Office Ribbon Studio v3.0 sang EXE nguyên bản bằng Nuitka.
-Được gọi từ build_exe.bat hoặc chạy trực tiếp bằng: python build.py
+Script biên dịch Office Ribbon Studio sang EXE nguyên bản bằng Nuitka,
+hiển thị chi tiết từng giai đoạn (thời gian, milestone Nuitka, dung lượng và SHA-256).
+Được gọi từ build_exe.bat hoặc chạy trực tiếp: python build.py
 """
 
+import argparse
+import hashlib
 import os
 import shutil
 import stat
@@ -12,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -23,6 +27,29 @@ MAKE_ICON_PY = BASE_DIR / "make_icon.py"
 LOG_FILE = BASE_DIR / "build.log"
 BUILD_WORK_DIR = Path(tempfile.gettempdir()) / "OfficeRibbonStudio_nuitka_build"
 
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from ribbon_studio.config import __app_name__, __description__, __version__
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _fmt_dur(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    mins, secs = divmod(int(round(seconds)), 60)
+    return f"{mins}m {secs:02d}s"
+
+
+def _file_version_quad(version_str: str) -> str:
+    parts = [p for p in version_str.strip().split(".") if p.isdigit()]
+    while len(parts) < 4:
+        parts.append("0")
+    return ".".join(parts[:4])
+
 
 def _force_writable(func, path, _exc_info) -> None:
     try:
@@ -33,7 +60,7 @@ def _force_writable(func, path, _exc_info) -> None:
 
 
 def _remove_tree_safe(path: Path, retries: int = 5) -> None:
-    """Remove a directory tree (clearing read-only bits & retrying if locked by Defender/Drive)."""
+    """Remove a directory tree (clearing read-only bits & retrying if locked)."""
     if not path.exists():
         return
     for _ in range(retries):
@@ -43,10 +70,37 @@ def _remove_tree_safe(path: Path, retries: int = 5) -> None:
         time.sleep(0.5)
 
 
-def _run_logged(cmd, log_fp) -> int:
-    """Run subprocess, streaming output live to console and `build.log`."""
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_NUITKA_MILESTONES = (
+    ("Starting Python compilation", "Phan tich ma nguon Python & module dependencies"),
+    ("Completed Python level compilation", "Hoan tat toi uu hoa Python AST/SSA"),
+    ("Generating source code for C backend", "Sinh ma nguon C/C++"),
+    ("Running data composer tool", "Dong goi hang so du lieu (data composer)"),
+    ("Running C compilation via Scons", "Bien dich ma C/C++ bang Scons"),
+    ("Backend C linking", "Lien ket (link) thu vien C thanh nhieu object"),
+    ("tk-inter: Included", "Dong goi tai nguyen Tcl/Tk cho giao dien"),
+    ("Included data file", "Nhung asset/icon vao goi ung dung"),
+    ("Creating single file from dist folder", "Nen payload thanh 1 file EXE duy nhat (onefile)"),
+    ("Running bootstrap binary compilation", "Bien dich bootstrap onefile EXE"),
+    ("Onefile payload compression ratio", "Nen xong payload onefile"),
+    ("Removing onefile build directory", "Don dep thu muc tam cua Nuitka"),
+)
+
+
+def _run_logged(cmd, log_fp, log_fn=None) -> int:
+    """Run subprocess, streaming live output + milestone progress hints to console and `build.log`."""
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    phase_started = time.monotonic()
+    seen_milestones: set[str] = set()
+
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -59,6 +113,12 @@ def _run_logged(cmd, log_fp) -> int:
     )
     assert proc.stdout is not None
     for line in proc.stdout:
+        for marker, detail in _NUITKA_MILESTONES:
+            if marker in line and marker not in seen_milestones:
+                seen_milestones.add(marker)
+                if log_fn is not None:
+                    elapsed = _fmt_dur(time.monotonic() - phase_started)
+                    log_fn(f"    -> [{_ts()} | +{elapsed}] {detail}")
         sys.stdout.write(line)
         sys.stdout.flush()
         log_fp.write(line)
@@ -66,68 +126,133 @@ def _run_logged(cmd, log_fp) -> int:
     return proc.wait()
 
 
-def main():
-    with LOG_FILE.open("w", encoding="utf-8", errors="replace") as log_fp:
+def _check_target_writable(target_exe: Path) -> bool:
+    """Return True if `target_exe` does not exist or is not locked by a running process."""
+    if not target_exe.exists():
+        return True
+    try:
+        with target_exe.open("r+b"):
+            return True
+    except OSError:
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build Office Ribbon Studio EXE with Nuitka.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Kiem tra moi truong, icon, quyen ghi file dich va in lenh Nuitka (khong bien dich).",
+    )
+    args = parser.parse_args(argv)
+
+    total_start = time.monotonic()
+    ver_quad = _file_version_quad(__version__)
+    target_exe = DIST_DIR / "OfficeRibbonStudio.exe"
+
+    if args.check:
+        # --check mode: dry-run preflight without clobbering build.log or dist/
+        class _NullLog:
+            def write(self, _s: str) -> int:
+                return 0
+            def flush(self) -> None:
+                pass
+        log_ctx = _NullLog()
+    else:
+        log_ctx = LOG_FILE.open("w", encoding="utf-8", errors="replace")
+
+    try:
+        log_fp = log_ctx
+
         def log(msg: str = "") -> None:
             print(msg, flush=True)
             log_fp.write(msg + "\n")
             log_fp.flush()
 
-        log("=" * 64)
-        log("   Office Ribbon Studio v3.0 - Nuitka C++ Compiler")
-        log("=" * 64)
-        log(f"[*] Python: {sys.executable} (v{sys.version.split()[0]})")
-        log(f"[*] Thu muc du an: {BASE_DIR}")
-        log(f"[*] File log: {LOG_FILE}")
-        log()
+        def step_banner(idx: int, total: int, title: str) -> float:
+            log()
+            log(f"[{_ts()}] [Buoc {idx}/{total}] {title}")
+            return time.monotonic()
 
-        # 1. Đảm bảo app.ico đã sẵn sàng
+        log("=" * 68)
+        log(f"   {__app_name__} v{__version__} - Nuitka EXE Builder")
+        log("=" * 68)
+        log(f"[*] Bat dau luc : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        log(f"[*] Python      : {sys.executable} (v{sys.version.split()[0]})")
+        log(f"[*] Du an       : {BASE_DIR}")
+        log(f"[*] Dich        : {target_exe}")
+        if not args.check:
+            log(f"[*] File log    : {LOG_FILE}")
+
+        # ------------------------------------------------------------------
+        # Buoc 1/5: Kiem tra entry points & tai nguyen icon
+        # ------------------------------------------------------------------
+        t0 = step_banner(1, 5, "Kiem tra entry point & chuan bi tai nguyen assets/app.ico...")
+        if not APP_PY.exists():
+            log(f"    [!] Khong tim thay file khoi dong: {APP_PY}")
+            return 1
+        if not (BASE_DIR / "ribbon_studio" / "__init__.py").exists():
+            log("    [!] Khong tim thay package ribbon_studio/")
+            return 1
+
         if not ICON_ICO.exists():
-            log("[*] Khoi tao icon da phan giai assets/app.ico...")
-            if _run_logged([sys.executable, str(MAKE_ICON_PY)], log_fp) != 0:
-                log("[!] Khong the tao file icon. Vui long kiem tra make_icon.py!")
+            log("    [*] Chua co assets/app.ico -> dang chay make_icon.py...")
+            if _run_logged([sys.executable, str(MAKE_ICON_PY)], log_fp, log) != 0:
+                log("    [!] Khong the tao file icon. Vui long kiem tra make_icon.py!")
                 return 1
+        log(f"    [+] Entry point & icon san sang ({ICON_ICO.name}, {_fmt_dur(time.monotonic() - t0)})")
 
-        # 2. Kiểm tra Nuitka, zstandard, pillow (KHÔNG tự cài: chỉ cài theo version đã ghim & review)
-        log("[*] Kiem tra thu vien Nuitka, Zstandard, Pillow...")
+        # ------------------------------------------------------------------
+        # Buoc 2/5: Kiem tra thu vien build va runtime
+        # ------------------------------------------------------------------
+        t0 = step_banner(2, 5, "Kiem tra thu vien build (Nuitka, Zstandard) & runtime (Tkinter, Pillow, pywin32)...")
         missing = []
+        has_pywin32 = False
         try:
             from nuitka.Version import getNuitkaVersion
-            log(f"    [+] Nuitka da cai dat (v{getNuitkaVersion()})")
+            log(f"    [+] Nuitka    : v{getNuitkaVersion()}")
         except ImportError:
             missing.append("nuitka")
 
         try:
             import zstandard  # noqa: F401
-            log("    [+] Zstandard: san sang")
+            log("    [+] Zstandard : san sang")
         except ImportError:
             missing.append("zstandard")
 
         try:
+            import tkinter  # noqa: F401
+            log(f"    [+] Tkinter   : Tcl/Tk {tkinter.TclVersion}")
+        except ImportError:
+            missing.append("tkinter")
+
+        try:
             import PIL
-            log(f"    [+] Pillow: san sang (v{PIL.__version__})")
+            log(f"    [+] Pillow    : v{PIL.__version__}")
         except ImportError:
             missing.append("Pillow")
 
+        try:
+            import pythoncom  # noqa: F401
+            import pywintypes  # noqa: F401
+            import win32com.client  # noqa: F401
+            has_pywin32 = True
+            log("    [+] pywin32   : san sang (ho tro VBA COM)")
+        except ImportError:
+            log("    [!] Canh bao: chua co pywin32 - tinh nang Scan/Cap nhat VBA COM se khong hoat dong trong EXE.")
+
         if missing:
-            log(f"    [!] Thieu thu vien: {', '.join(missing)}")
-            log("    [!] Ghim version trong requirements-build.txt (da review), roi chay:")
+            log(f"    [!] Thieu thu vien bat buoc: {', '.join(missing)}")
+            log("    [!] Hay cai dat bang lenh:")
             log(f'        "{sys.executable}" -m pip install -r requirements-build.txt')
             return 1
 
-        # 3. Chuẩn bị thư mục build tạm ngoài Google Drive để tránh bị khóa file khi đóng gói
-        DIST_DIR.mkdir(parents=True, exist_ok=True)
-        for leftover in ("app.build", "app.dist", "app.onefile-build"):
-            _remove_tree_safe(DIST_DIR / leftover)
-        BUILD_WORK_DIR.mkdir(parents=True, exist_ok=True)
-        temp_exe = BUILD_WORK_DIR / "OfficeRibbonStudio.exe"
-        if temp_exe.exists():
-            try:
-                temp_exe.unlink()
-            except OSError:
-                pass
+        if not _check_target_writable(target_exe):
+            log(f"    [!] File dich dang bi khoa (co the dang mo): {target_exe}")
+            log("    [!] Vui long dong OfficeRibbonStudio.exe truoc khi build lai.")
+            return 1
+        log(f"    [+] Hoan tat kiem tra moi truong ({_fmt_dur(time.monotonic() - t0)})")
 
-        # 4. Cấu hình Nuitka Arguments
         cmd = [
             sys.executable,
             "-m", "nuitka",
@@ -136,59 +261,119 @@ def main():
             "--windows-console-mode=disable",
             f"--windows-icon-from-ico={ICON_ICO}",
             f"--include-data-dir={ASSETS_DIR}=assets",
+            "--include-package=ribbon_studio",
             "--enable-plugin=tk-inter",
+            "--nofollow-import-to=PyQt5",
+            "--nofollow-import-to=customtkinter",
+            "--nofollow-import-to=numpy",
+            "--nofollow-import-to=scipy",
             "--assume-yes-for-downloads",
-            "--product-name=Office Ribbon Studio",
-            "--file-version=3.0.0.0",
-            "--product-version=3.0.0.0",
-            "--file-description=Office Ribbon UI Designer, XML Editor and VBA Macro Manager",
+            f"--product-name={__app_name__}",
+            f"--file-version={ver_quad}",
+            f"--product-version={ver_quad}",
+            f"--file-description={__description__}",
             f"--output-dir={BUILD_WORK_DIR}",
             "--output-filename=OfficeRibbonStudio.exe",
-            str(APP_PY)
         ]
+        if has_pywin32:
+            # pywin32 modules are imported lazily inside vba_com.py
+            cmd.extend([
+                "--include-module=pythoncom",
+                "--include-module=pywintypes",
+                "--include-package=win32com.client",
+            ])
+        cmd.append(str(APP_PY))
 
-        log()
-        log("[*] Bat dau bien dich ma C++ sang file EXE...")
-        log(f"[*] Thu muc tam Nuitka (tranh Google Drive/Defender lock): {BUILD_WORK_DIR}")
-        log("[*] Qua trinh nay mat khoang 1 - 2 phut. Vui long doi...")
-        log()
+        if args.check:
+            log()
+            log("[OK] Moi truong san sang de build (--check).")
+            return 0
 
-        returncode = _run_logged(cmd, log_fp)
-
-        target_exe = DIST_DIR / "OfficeRibbonStudio.exe"
-        if temp_exe.exists():
-            shutil.copy2(temp_exe, target_exe)
-
-        # Dọn thư mục tạm an toàn (không làm fail bản build nếu antivirus còn đang quét)
+        # ------------------------------------------------------------------
+        # Buoc 3/5: Don dep artifact tam & chuan bi thu muc build ngoai Google Drive
+        # ------------------------------------------------------------------
+        t0 = step_banner(3, 5, "Don dep thu muc build cu & chuan bi workspace bien dich tam...")
+        DIST_DIR.mkdir(parents=True, exist_ok=True)
+        for leftover in ("app.build", "app.dist", "app.onefile-build"):
+            _remove_tree_safe(DIST_DIR / leftover)
+        BUILD_WORK_DIR.mkdir(parents=True, exist_ok=True)
         for sub in ("app.build", "app.dist", "app.onefile-build"):
             _remove_tree_safe(BUILD_WORK_DIR / sub)
+        temp_exe = BUILD_WORK_DIR / "OfficeRibbonStudio.exe"
+        if temp_exe.exists():
+            try:
+                temp_exe.unlink()
+            except OSError:
+                pass
+        log(f"    [+] Thu muc tam sach se: {BUILD_WORK_DIR} ({_fmt_dur(time.monotonic() - t0)})")
+
+        # ------------------------------------------------------------------
+        # Buoc 4/5: Bien dich C++ -> Standalone Onefile EXE bang Nuitka
+        # ------------------------------------------------------------------
+        t0 = step_banner(4, 5, "Bien dich ma C++ & dong goi Onefile EXE bang Nuitka...")
+        log("    [*] Luu y: qua trinh nay thuong mat 1 - 3 phut tuy ccache/CPU.")
+
+        returncode = _run_logged(cmd, log_fp, log)
+        log(f"    [*] Giai doan Nuitka ket thuc voi ma: {returncode} ({_fmt_dur(time.monotonic() - t0)})")
+
+        # ------------------------------------------------------------------
+        # Buoc 5/5: Copy EXE ve dist/, kiem tra hash SHA-256 & don thu muc tam
+        # ------------------------------------------------------------------
+        t0 = step_banner(5, 5, "Hoan thien file EXE dich & don dep thu muc tam...")
+        copy_error: OSError | None = None
+        if temp_exe.exists():
+            try:
+                shutil.copy2(temp_exe, target_exe)
+            except OSError as exc:
+                copy_error = exc
+
+        for sub in ("app.build", "app.dist", "app.onefile-build"):
+            _remove_tree_safe(BUILD_WORK_DIR / sub)
+        for leftover in ("app.build", "app.dist", "app.onefile-build"):
+            _remove_tree_safe(DIST_DIR / leftover)
+
+        total_elapsed = _fmt_dur(time.monotonic() - total_start)
+        if copy_error is not None:
+            log()
+            log("=" * 68)
+            log(f"[!] Khong the ghi de {target_exe}: {copy_error}")
+            log(f"    Hay dong file EXE cu va copy thu cong tu: {temp_exe}")
+            log("=" * 68)
+            return 1
 
         if returncode == 0 and target_exe.exists():
             size_mb = target_exe.stat().st_size / (1024 * 1024)
+            digest = _sha256_file(target_exe)
             log()
-            log("=" * 64)
-            log("[OK] BIEN DICH HOAN TAT THANH CONG 100%!")
-            log(f"File EXE: {target_exe}")
-            log(f"Dung luong: {size_mb:.2f} MB")
-            log(f"File log: {LOG_FILE}")
-            log("=" * 64)
+            log("=" * 68)
+            log(f"[OK] BIEN DICH HOAN TAT THANH CONG 100%! (Tong thoi gian: {total_elapsed})")
+            log(f"     File EXE : {target_exe}")
+            log(f"     Phien ban: {__app_name__} v{__version__} ({ver_quad})")
+            log(f"     Dung luong: {size_mb:.2f} MB")
+            log(f"     SHA-256  : {digest}")
+            log(f"     File log : {LOG_FILE}")
+            log("=" * 68)
             try:
                 os.startfile(str(DIST_DIR))
             except Exception:
                 pass
             return 0
-        else:
-            log()
-            log("=" * 64)
-            log(f"[!] BIEN DICH THAT BAI! Ma loi: {returncode}")
-            log(f"File log: {LOG_FILE}")
-            log("=" * 64)
-            return returncode
+
+        log()
+        log("=" * 68)
+        log(f"[!] BIEN DICH THAT BAI! Ma loi: {returncode} (Tong thoi gian: {total_elapsed})")
+        log(f"    Kiem tra chi tiet tai: {LOG_FILE}")
+        log("=" * 68)
+        return returncode or 1
+    finally:
+        if not args.check:
+            log_ctx.close()
+
 
 if __name__ == "__main__":
     try:
         code = main()
-    except Exception as e:
-        print("\n[!] LOI HE THONG:", e)
+    except Exception as exc:
+        print("\n[!] LOI HE THONG:", exc)
         code = 1
     sys.exit(code)

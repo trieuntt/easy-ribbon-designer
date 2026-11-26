@@ -7,10 +7,12 @@ import zipfile
 from ribbon_studio.constants import CUSTOM_UI_07_PATH, CUSTOM_UI_14_PATH, OFFICE_2010_NS
 from ribbon_studio.core import (
     clean_office_package,
+    detect_office_host,
     extract_ribbon_callbacks,
     format_xml_string,
     generate_vba_code,
     inject_office_package,
+    inspect_office_package_host,
     model_to_xml,
     parse_vba_procedures,
     read_office_package,
@@ -270,6 +272,56 @@ class TestOfficePackageIO(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 inject_office_package(doc07, out07, "   ")
+
+    def test_structure_detection_identifies_word_excel_powerpoint_even_if_misnamed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Word package disguised with .xlsx extension
+            word_as_xlsx = os.path.join(tmp, "misnamed_word.xlsx")
+            with zipfile.ZipFile(word_as_xlsx, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Override PartName="/word/document.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr("word/document.xml", "<document/>")
+
+            # 2. PowerPoint macro-enabled package disguised with .docm extension
+            ppt_as_docm = os.path.join(tmp, "misnamed_ppt.docm")
+            with zipfile.ZipFile(ppt_as_docm, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Override PartName="/ppt/presentation.xml" '
+                    'ContentType="application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr("ppt/presentation.xml", "<presentation/>")
+                zf.writestr("ppt/vbaProject.bin", b"VBA")
+
+            # 3. Excel macro-enabled package disguised with .pptx extension
+            excel_as_pptx = os.path.join(tmp, "misnamed_excel.pptx")
+            with zipfile.ZipFile(excel_as_pptx, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "_rels/.rels",
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                    'Target="/xl/workbook.xml"/></Relationships>',
+                )
+                zf.writestr("xl/workbook.xml", "<workbook/>")
+
+            self.assertEqual(detect_office_host(word_as_xlsx), "word")
+            self.assertEqual(inspect_office_package_host(word_as_xlsx), ("word", False))
+            self.assertEqual(read_office_package(word_as_xlsx).host_app, "word")
+
+            self.assertEqual(detect_office_host(ppt_as_docm), "powerpoint")
+            self.assertEqual(inspect_office_package_host(ppt_as_docm), ("powerpoint", True))
+            self.assertEqual(read_office_package(ppt_as_docm).host_app, "powerpoint")
+
+            self.assertEqual(detect_office_host(excel_as_pptx), "excel")
+            self.assertEqual(read_office_package(excel_as_pptx).host_app, "excel")
 
 
 if __name__ == "__main__":

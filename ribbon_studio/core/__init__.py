@@ -2,12 +2,16 @@
 
 from .office_package import (
     OfficePackageData,
+    atomic_copy_file,
     check_file_open_by_other_app,
     clean_office_package,
+    detect_office_host,
     inject_office_package,
+    inspect_office_package_host,
     read_office_package,
+    verify_office_package,
 )
-from .validator import validate_ribbon_xml
+from .validator import find_validation_error_lines, validate_ribbon_xml
 from .vba_com import (
     VBA_MODULE_TYPE_NAMES,
     CallbackLinkReport,
@@ -21,6 +25,7 @@ from .vba_com import (
     VbaSignatureUpdateResult,
     VbaTrustAccessError,
     analyze_callback_links,
+    launch_document_in_office,
     parse_vba_procedures,
     plan_vba_signature_update,
     read_vba_project_com,
@@ -38,26 +43,43 @@ from .ribbon_preview import (
     layout_group_controls,
 )
 from .vba_generator import (
+    DYNAMIC_CALLBACK_ATTRS,
+    extract_dynamic_callbacks,
     extract_ribbon_callbacks,
     generate_callback_stub,
+    generate_dynamic_callback_stub,
     generate_vba_code,
     signature_group,
 )
 from .work_copy import (
     WorkCopy,
+    create_session_backup,
     create_work_copy,
+    default_backup_dir,
     default_output_path,
     find_leftover_work_copy,
     is_work_copy_path,
+    list_session_backups,
 )
-from .xml_engine import format_xml_string, model_to_xml, strip_xml_namespace, xml_to_model
+from .xml_engine import (
+    format_xml_string,
+    model_to_xml,
+    strip_xml_namespace,
+    upgrade_customui_namespace,
+    xml_to_model,
+)
 
 __all__ = [
     "OfficePackageData",
+    "atomic_copy_file",
     "check_file_open_by_other_app",
     "clean_office_package",
+    "detect_office_host",
     "inject_office_package",
+    "inspect_office_package_host",
     "read_office_package",
+    "verify_office_package",
+    "find_validation_error_lines",
     "validate_ribbon_xml",
     "VBA_MODULE_TYPE_NAMES",
     "CallbackLinkReport",
@@ -71,6 +93,7 @@ __all__ = [
     "VbaSignatureUpdateResult",
     "VbaTrustAccessError",
     "analyze_callback_links",
+    "launch_document_in_office",
     "parse_vba_procedures",
     "plan_vba_signature_update",
     "read_vba_project_com",
@@ -84,17 +107,24 @@ __all__ = [
     "build_ribbon_preview",
     "builtin_tab_choices",
     "layout_group_controls",
+    "DYNAMIC_CALLBACK_ATTRS",
+    "extract_dynamic_callbacks",
     "extract_ribbon_callbacks",
     "generate_callback_stub",
+    "generate_dynamic_callback_stub",
     "generate_vba_code",
     "signature_group",
     "WorkCopy",
+    "create_session_backup",
     "create_work_copy",
+    "default_backup_dir",
     "default_output_path",
     "find_leftover_work_copy",
     "is_work_copy_path",
+    "list_session_backups",
     "format_xml_string",
     "model_to_xml",
     "strip_xml_namespace",
+    "upgrade_customui_namespace",
     "xml_to_model",
 ]

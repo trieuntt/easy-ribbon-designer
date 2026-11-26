@@ -128,7 +128,44 @@ class RibbonNode:
             "backstage": None,
             "customui_attribs": {},
             "namespaces": {},
+            "customui_leading_comments": [],
+            "customui_trailing_comments": [],
+            "ribbon_leading_comments": [],
+            "ribbon_trailing_comments": [],
+            "documentation": None,
         }
+
+    def clone(self, used_ids: set[str] | None = None) -> "RibbonNode":
+        """Deep-copy this node and its subtree, assigning unique XML IDs when `used_ids` is provided."""
+        import copy
+
+        if used_ids is not None and "idMso" not in self.attributes and "idQ" not in self.attributes:
+            if self.node_type in ("separator", "menuSeparator"):
+                base = "sep"
+                idx = 1
+                new_id = f"{base}_{idx}"
+                while new_id in used_ids:
+                    idx += 1
+                    new_id = f"{base}_{idx}"
+            else:
+                new_id = derive_node_id(self.node_type, self.label or self.node_id, used_ids)
+                if not new_id:
+                    base = self.node_id
+                    idx = 2
+                    new_id = f"{base}_{idx}"
+                    while new_id in used_ids:
+                        idx += 1
+                        new_id = f"{base}_{idx}"
+            used_ids.add(new_id)
+        else:
+            new_id = self.node_id
+
+        copied = RibbonNode(self.node_type, new_id, self.label)
+        copied.attributes = copy.deepcopy(self.attributes)
+        copied.preserved_blocks = copy.deepcopy(self.preserved_blocks)
+        for child in self.children:
+            copied.add_child(child.clone(used_ids))
+        return copied
 
     def add_child(self, child: "RibbonNode", index: int | None = None) -> None:
         child.parent = self
@@ -191,6 +228,14 @@ class RibbonNode:
         macro = self.attributes.get("onAction") or self.attributes.get("onChange")
         if macro:
             lines.append(f"• Callback Macro: {macro}()")
+
+        dyn_pairs = [
+            f"{k}={self.attributes[k]}()"
+            for k in ("getEnabled", "getVisible", "getLabel", "getPressed", "getImage", "getSupertip")
+            if self.attributes.get(k)
+        ]
+        if dyn_pairs:
+            lines.append(f"• Dynamic Callbacks: {', '.join(dyn_pairs)}")
 
         custom_img = self.attributes.get("image")
         if custom_img:

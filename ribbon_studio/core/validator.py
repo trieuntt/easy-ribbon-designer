@@ -66,3 +66,56 @@ def validate_ribbon_xml(xml_content: str) -> list[str]:
         issues.append("[Warning] No <tabs> or <tab> element found. Your ribbon might appear blank.")
 
     return issues
+
+
+def find_validation_error_lines(xml_content: str) -> dict[int, str]:
+    """Return a mapping of `{1_based_line_number: issue_text}` for live editor gutter markers."""
+    import re
+
+    line_issues: dict[int, str] = {}
+    if not xml_content or not xml_content.strip():
+        return line_issues
+
+    raw_lines = xml_content.splitlines()
+    try:
+        ET.fromstring(xml_content.strip())
+    except ET.ParseError as e:
+        line, col = e.position if hasattr(e, "position") else (1, 1)
+        leading_blank = len(raw_lines) - len(xml_content.lstrip().splitlines())
+        actual_line = max(1, min(len(raw_lines), line + leading_blank))
+        line_issues[actual_line] = f"[Syntax Error] Line {actual_line}, Column {col}: {e}"
+        return line_issues
+    except Exception as e:
+        line_issues[1] = f"[Syntax Error] {e}"
+        return line_issues
+
+    issues = validate_ribbon_xml(xml_content)
+    for msg in issues:
+        if msg.startswith("[Duplicate ID]"):
+            m = re.search(r"Found duplicate ID: '([^']+)'", msg)
+            if m:
+                dup_id = m.group(1)
+                pat = re.compile(rf'\bid\s*=\s*["\']{re.escape(dup_id)}["\']')
+                matches = [idx + 1 for idx, ln in enumerate(raw_lines) if pat.search(ln)]
+                for ln_no in matches[1:] or matches:
+                    line_issues.setdefault(ln_no, msg)
+        elif msg.startswith("[Invalid Macro]"):
+            m = re.search(r"invalid macro name '([^']+)'", msg)
+            if m:
+                bad_macro = m.group(1)
+                pat = re.compile(rf'\b(?:onAction|onChange)\s*=\s*["\']{re.escape(bad_macro)}["\']')
+                for idx, ln in enumerate(raw_lines):
+                    if pat.search(ln):
+                        line_issues.setdefault(idx + 1, msg)
+        elif msg.startswith("[Schema]"):
+            m = re.search(r"<([A-Za-z0-9_]+)>\s+'([^']+)'", msg)
+            if m:
+                tag_name, ctrl_id = m.group(1), m.group(2)
+                pat = re.compile(rf"<{re.escape(tag_name)}\b[^>]*\b(?:id|onAction|onChange)")
+                for idx, ln in enumerate(raw_lines):
+                    if pat.search(ln) and (ctrl_id in ln or tag_name in ln):
+                        line_issues.setdefault(idx + 1, msg)
+        elif msg.startswith("[Structure]"):
+            line_issues.setdefault(1, msg)
+
+    return line_issues

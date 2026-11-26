@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import os
 import re
 
+from .office_package import inspect_office_package_host
 from .work_copy import is_work_copy_path, set_hidden
 
 VBA_MODULE_TYPE_NAMES = {
@@ -18,6 +19,12 @@ VBA_MODULE_TYPE_NAMES = {
     3: "UserForm",
     11: "ActiveX Designer",
     100: "Document",
+}
+
+_HOST_PROG_IDS = {
+    "excel": "Excel.Application",
+    "word": "Word.Application",
+    "powerpoint": "PowerPoint.Application",
 }
 
 _OFFICE_HOST_BY_EXT = {
@@ -32,10 +39,11 @@ _OFFICE_HOST_BY_EXT = {
     ".pptm": ("powerpoint", "PowerPoint.Application"),
     ".ppam": ("powerpoint", "PowerPoint.Application"),
     ".potm": ("powerpoint", "PowerPoint.Application"),
+    ".ppsm": ("powerpoint", "PowerPoint.Application"),
     ".ppt": ("powerpoint", "PowerPoint.Application"),
 }
 
-_NON_MACRO_XML_EXTS = {".xlsx", ".xltx", ".docx", ".dotx", ".pptx", ".potx"}
+_NON_MACRO_XML_EXTS = {".xlsx", ".xltx", ".docx", ".dotx", ".pptx", ".potx", ".ppsx"}
 
 _RE_PROC_DECL = re.compile(
     r"^\s*(?:(Public|Private|Friend)\s+)?(?:Static\s+)?(Sub|Function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
@@ -192,10 +200,6 @@ class VbaModuleInfo:
     module_type: int
     source_code: str = ""
     procedures: list[VbaProcedureInfo] = field(default_factory=list)
-
-    @property
-    def type_label(self) -> str:
-        return VBA_MODULE_TYPE_NAMES.get(self.module_type, f"Type {self.module_type}")
 
 
 @dataclass
@@ -441,16 +445,26 @@ def parse_vba_procedures(
 
 
 def _resolve_office_host(file_path: str) -> tuple[str, str]:
+    """
+    Resolve `(host_app, com_prog_id)` using internal OpenXML ZIP structure first,
+    then falling back to the file extension for binary formats or non-ZIP stubs.
+    """
+    struct_host, is_macro_enabled = inspect_office_package_host(file_path)
     ext = os.path.splitext(file_path)[1].lower()
-    if ext in _NON_MACRO_XML_EXTS:
+
+    if is_macro_enabled is False or (is_macro_enabled is None and ext in _NON_MACRO_XML_EXTS):
         raise UnsupportedOfficeFormatError(
-            f"File format '{ext}' is a macro-free XML document and cannot contain a VBA Project.\n"
+            f"File format '{ext or 'OpenXML'}' is a macro-free XML document and cannot contain a VBA Project.\n"
             "Please use a macro-enabled Office file (.xlsm, .xlam, .docm, .pptm, ...)."
         )
+
+    if struct_host in _HOST_PROG_IDS:
+        return struct_host, _HOST_PROG_IDS[struct_host]
+
     host = _OFFICE_HOST_BY_EXT.get(ext)
     if not host:
         raise UnsupportedOfficeFormatError(
-            f"Unsupported Office extension '{ext}' for COM VBA inspection.\n"
+            f"Unsupported Office format '{ext}' for COM VBA inspection.\n"
             "Supported formats: .xlsm, .xlam, .xlsb, .xls, .docm, .dotm, .doc, .pptm, .ppam, .ppt"
         )
     return host
@@ -927,3 +941,18 @@ def update_vba_procedure_signature_com(
         app = None
         set_hidden(abs_path, True)
         pythoncom.CoUninitialize()
+
+
+def launch_document_in_office(file_path: str) -> None:
+    """Open `file_path` in its associated Microsoft Office application for live Ribbon testing."""
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"Office file not found:\n{file_path}")
+    abs_path = os.path.abspath(file_path)
+    if hasattr(os, "startfile"):
+        os.startfile(abs_path)
+    else:
+        import subprocess
+        import sys
+
+        cmd = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([cmd, abs_path])
