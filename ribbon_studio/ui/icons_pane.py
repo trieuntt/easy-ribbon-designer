@@ -53,7 +53,6 @@ class CustomIconsPane(tk.Frame):
             "+ Import PNG...",
             self._on_import_png,
             primary=True,
-            tooltip="Import PNG icon files (recommended 32x32 or 64x64)",
         )
         self._btn_import.pack(side="left", padx=(0, 6))
 
@@ -62,7 +61,6 @@ class CustomIconsPane(tk.Frame):
             "Assign to Selected",
             self._on_assign_selected,
             variant="chip",
-            tooltip="Apply the selected PNG icon to the currently selected Ribbon control",
         )
         self._btn_assign.pack(side="left", padx=(0, 6))
 
@@ -71,7 +69,6 @@ class CustomIconsPane(tk.Frame):
             "Rename ID...",
             self._on_rename_selected,
             variant="chip",
-            tooltip="Rename this icon's ID and update all controls referencing it",
         )
         self._btn_rename.pack(side="left", padx=(0, 6))
 
@@ -82,7 +79,6 @@ class CustomIconsPane(tk.Frame):
             variant="danger_subtle",
             icon=self.studio.ui_icons.get("delete"),
             disabled_icon=getattr(self.studio, "ui_disabled_icons", {}).get("delete"),
-            tooltip="Remove the selected PNG icon from this document",
         )
         self._btn_delete.pack(side="left")
 

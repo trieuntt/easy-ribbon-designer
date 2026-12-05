@@ -1,5 +1,5 @@
 """
-Reusable Tkinter UI helpers and custom floating tooltip widget.
+Reusable Tkinter UI helpers and flat popup/menu controls.
 """
 
 from collections.abc import Callable
@@ -41,6 +41,7 @@ from ..config import (
     FONT_UI_CAPTION,
     FONT_UI_TITLE,
 )
+from .tooltip import attach_tooltip
 
 
 def set_window_redraw(widget: tk.Misc, enabled: bool) -> None:
@@ -486,6 +487,7 @@ def create_studio_button(
     command=None,
     *,
     tooltip: str | Callable[[], str] | None = None,
+    tooltip_shortcut: str = "",
     primary: bool = False,
     danger: bool = False,
     variant: str = "secondary",
@@ -508,7 +510,7 @@ def create_studio_button(
         disabled_icon=disabled_icon,
     )
     if tooltip:
-        attach_tooltip(btn, tooltip)
+        attach_tooltip(btn, tooltip, shortcut=tooltip_shortcut)
     return btn
 
 
@@ -533,188 +535,6 @@ def center_modal(window: tk.Toplevel, width: int, height: int, resizable: bool =
         window.deiconify()
     window.lift()
     window.grab_set()
-
-
-class SmartHoverTooltip:
-    """Floating slate card tooltip providing instant situational awareness on hover."""
-
-    def __init__(self, widget):
-        self.widget = widget
-        self.tip_window: tk.Toplevel | None = None
-        self._after_id: str | None = None
-        self._source: str | Callable[[], str] | None = None
-        if hasattr(widget, "bind"):
-            try:
-                widget.bind(
-                    "<Destroy>",
-                    lambda e: self.hide() if e.widget is self.widget else None,
-                    add="+",
-                )
-            except tk.TclError:
-                pass
-
-    def _cancel_timer(self) -> None:
-        if self._after_id is not None:
-            try:
-                self.widget.after_cancel(self._after_id)
-            except Exception:
-                pass
-            self._after_id = None
-
-    def resolve_text(self) -> str:
-        """Resolve static or dynamic tooltip text."""
-        src = self._source
-        if src is None:
-            return ""
-        try:
-            value = src() if callable(src) else src
-        except Exception:
-            return ""
-        return str(value or "").strip()
-
-    def schedule(
-        self,
-        text_or_fn: str | Callable[[], str],
-        delay_ms: int = 280,
-        x: int | None = None,
-        y: int | None = None,
-    ) -> None:
-        """Show tooltip after `delay_ms` (or immediately when `delay_ms <= 0`)."""
-        self._source = text_or_fn
-        self._cancel_timer()
-        if delay_ms <= 0:
-            self._show_scheduled(x, y)
-            return
-        try:
-            self._after_id = self.widget.after(
-                delay_ms, lambda: self._show_scheduled(x, y)
-            )
-        except tk.TclError:
-            self._after_id = None
-
-    def _show_scheduled(self, fallback_x: int | None, fallback_y: int | None) -> None:
-        self._after_id = None
-        try:
-            if not self.widget.winfo_exists():
-                return
-        except tk.TclError:
-            return
-
-        text = self.resolve_text()
-        if not text:
-            return
-
-        px: int | None = None
-        py: int | None = None
-        try:
-            pt_x, pt_y = self.widget.winfo_pointerxy()
-            if pt_x >= 0 and pt_y >= 0:
-                px, py = pt_x, pt_y
-        except tk.TclError:
-            pass
-
-        if fallback_x is not None and fallback_y is not None and (fallback_x > 0 or fallback_y > 0):
-            px, py = fallback_x, fallback_y
-
-        if px is None or py is None:
-            try:
-                px = self.widget.winfo_rootx() + 12
-                py = self.widget.winfo_rooty() + max(12, self.widget.winfo_height() // 2)
-            except tk.TclError:
-                return
-
-        self.show(text, px, py)
-
-    def show(self, text: str, x: int, y: int) -> None:
-        self.hide()
-        if not text:
-            return
-
-        self.tip_window = tw = tk.Toplevel(self.widget)
-        tw.withdraw()
-        tw.wm_overrideredirect(True)
-        try:
-            tw.wm_attributes("-topmost", True)
-        except Exception:
-            pass
-
-        frame = tk.Frame(
-            tw,
-            bg=C_BG_CARD,
-            bd=0,
-            relief="flat",
-            highlightbackground=C_BORDER,
-            highlightcolor=C_BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=8,
-        )
-        frame.pack(fill="both", expand=True)
-
-        lines = text.splitlines()
-        header = lines[0] if lines else ""
-        details = "\n".join(lines[1:]) if len(lines) > 1 else ""
-
-        tk.Label(
-            frame,
-            text=header,
-            font=("Segoe UI", 10, "bold"),
-            bg=C_BG_CARD,
-            fg=C_ACCENT,
-            anchor="w",
-        ).pack(anchor="w")
-
-        if details:
-            sep = tk.Frame(frame, bg=C_BORDER, height=1)
-            sep.pack(fill="x", pady=4)
-            tk.Label(
-                frame,
-                text=details,
-                font=("Segoe UI", 9),
-                bg=C_BG_CARD,
-                fg=C_TEXT_SECONDARY,
-                justify="left",
-                anchor="w",
-            ).pack(anchor="w")
-
-        tw.update_idletasks()
-        req_w = tw.winfo_reqwidth()
-        req_h = tw.winfo_reqheight()
-        scr_w = tw.winfo_screenwidth()
-        scr_h = tw.winfo_screenheight()
-        pos_x = x + 18
-        pos_y = y + 12
-        if pos_x + req_w + 8 > scr_w:
-            pos_x = max(8, x - req_w - 12)
-        if pos_y + req_h + 44 > scr_h:
-            pos_y = max(8, y - req_h - 14)
-        tw.geometry(f"+{pos_x}+{pos_y}")
-        tw.deiconify()
-
-    def hide(self) -> None:
-        self._cancel_timer()
-        if self.tip_window:
-            self.tip_window.destroy()
-            self.tip_window = None
-
-
-def attach_tooltip(
-    widget: tk.Misc,
-    text_or_fn: str | Callable[[], str],
-    delay_ms: int = 280,
-) -> SmartHoverTooltip:
-    """Attach a dedicated delayed SmartHoverTooltip card to a control without mutating status."""
-    tip = SmartHoverTooltip(widget)
-    tip._source = text_or_fn
-    widget._hover_tooltip = tip  # type: ignore[attr-defined]
-    widget.bind(
-        "<Enter>",
-        lambda e: tip.schedule(text_or_fn, delay_ms=delay_ms, x=e.x_root, y=e.y_root),
-        add="+",
-    )
-    widget.bind("<Leave>", lambda _e: tip.hide(), add="+")
-    widget.bind("<ButtonPress>", lambda _e: tip.hide(), add="+")
-    return tip
 
 
 class _BaseFlatPopup(tk.Toplevel):

@@ -43,9 +43,9 @@ from ..models import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key, node_title
 from .dialogs import show_vba_stub_dialog
 from .icons import UIIconVault
 from .preview_pane import _mso_icon_key
+from .tooltip import NativeTooltip
 from .widgets import (
     FlatSelector,
-    SmartHoverTooltip,
     bind_flat_entry_box,
     bind_hover,
     set_flat_box_error,
@@ -178,7 +178,7 @@ class PropertiesInspector(tk.Frame):
         tip = self._tooltip
         widget.bind(
             "<Enter>",
-            lambda e, h=holder, k=key: tip.schedule(h[k], x=e.x_root, y=e.y_root) if h.get(k) else None,
+            lambda _e, w=widget, h=holder, k=key: tip.schedule(h[k], anchor=w) if h.get(k) else None,
             add="+",
         )
         widget.bind("<Leave>", lambda _e: tip.hide(), add="+")
@@ -211,7 +211,7 @@ class PropertiesInspector(tk.Frame):
             cursor="arrow",
         )
         self.card.pack(side="top", fill="both", expand=True)
-        self._tooltip = SmartHoverTooltip(self.card)
+        self._tooltip = NativeTooltip(self.card)
 
         self.canvas = tk.Canvas(
             self.card,
@@ -1381,7 +1381,6 @@ class PropertiesInspector(tk.Frame):
             _file_name,
             lambda _v: False,
             readonly=True,
-            tooltip="Opened Office document file name",
         )
         row_idx = self._add_entry_row(
             row_idx,
@@ -1389,26 +1388,10 @@ class PropertiesInspector(tk.Frame):
             _folder_path,
             lambda _v: False,
             readonly=True,
-            tooltip="Folder containing the document",
         )
-        row_idx = self._add_readonly_row(
-            row_idx,
-            "File Type",
-            _file_type,
-            tooltip="Office application detected from the OpenXML package structure",
-        )
-        row_idx = self._add_readonly_row(
-            row_idx,
-            "UI Version",
-            _ui_version,
-            tooltip="Office Custom UI XML version (customUI14.xml / customUI.xml)",
-        )
-        row_idx = self._add_readonly_row(
-            row_idx,
-            "VBA / Macro",
-            _vba_support,
-            tooltip="Whether this document format supports embedded VBA macros",
-        )
+        row_idx = self._add_readonly_row(row_idx, "File Type", _file_type)
+        row_idx = self._add_readonly_row(row_idx, "UI Version", _ui_version)
+        row_idx = self._add_readonly_row(row_idx, "VBA / Macro", _vba_support)
         row_idx = self._add_readonly_row(row_idx, "File Size", _file_size, muted=True)
         return row_idx
 
@@ -1437,13 +1420,9 @@ class PropertiesInspector(tk.Frame):
             "onLoad Callback",
             lambda: studio.ribbon_model.attributes.get("onLoad", ""),
             lambda val: studio.apply_onload_callback(val, show_stub=False),
-            tooltip="VBA Sub run once when the Ribbon loads (e.g. Ribbon_OnLoad)",
+            tooltip="VBA Sub run once when the Ribbon loads",
             actions=[
-                (
-                    "Stub",
-                    lambda: self._open_onload_stub(),
-                    "Preview / copy VBA onLoad Sub stub",
-                ),
+                ("Stub", lambda: self._open_onload_stub(), ""),
             ],
         )
         row_idx = self._add_combobox_row(
@@ -1452,7 +1431,6 @@ class PropertiesInspector(tk.Frame):
             lambda: list(_SCHEMA_LABELS.values()),
             lambda: _SCHEMA_LABELS.get(studio._xml_namespace, _SCHEMA_LABELS[OFFICE_2010_NS]),
             lambda chosen: self._change_schema(_SCHEMA_BY_LABEL.get(chosen, OFFICE_2010_NS)),
-            tooltip="Target Office Ribbon compatibility standard (2010+ or 2007)",
         )
         return row_idx
 
@@ -1538,7 +1516,6 @@ class PropertiesInspector(tk.Frame):
                     lambda val: bool(
                         (n := self._active_node) is not None and studio.apply_node_label(n, val)
                     ),
-                    tooltip="Display label shown on the Ribbon",
                 )
             if node.node_type in _SIZE_NODE_TYPES:
                 row_idx = self._add_size_toggle_row(
@@ -1551,14 +1528,12 @@ class PropertiesInspector(tk.Frame):
                         else "normal"
                     ),
                     lambda val: self.set_size_value(val),
-                    tooltip="Large (32px tall button) or Normal (16px compact row)",
                 )
             if node.node_type in _ICON_NODE_TYPES:
                 row_idx = self._add_icon_card_row(
                     row_idx,
                     "Icon",
                     lambda: self._active_node,
-                    tooltip="Pick a built-in Office icon or a custom PNG icon",
                 )
             if node.node_type not in ("tab", "item"):
                 row_idx = self._add_entry_row(
@@ -1573,7 +1548,6 @@ class PropertiesInspector(tk.Frame):
                         (n := self._active_node) is not None
                         and studio.apply_node_attr(n, "supertip", val)
                     ),
-                    tooltip="Rich tooltip description shown when hovering in Office",
                 )
             if node.node_type == "dropDown":
                 row_idx = self._add_action_row(
@@ -1591,10 +1565,9 @@ class PropertiesInspector(tk.Frame):
                                 (n := self._active_node) is not None
                                 and (studio.select_node_in_tree(n), studio.on_ctx_manage_items())
                             ),
-                            "Add or remove DropDown options",
+                            "",
                         ),
                     ],
-                    tooltip="Option items inside this DropDown",
                 )
 
         # ---- 2. Action & VBA Macro (Primary for interactive controls) -----
@@ -1610,21 +1583,20 @@ class PropertiesInspector(tk.Frame):
                 lambda val: bool(
                     (n := self._active_node) is not None and studio.apply_node_macro(n, val)
                 ),
-                tooltip=f"VBA Sub called on user interaction ({attr_key})",
                 actions=[
                     (
                         "Open VBA Tab",
                         lambda: (
                             (n := self._active_node) is not None and studio.open_macro_manager(n)
                         ),
-                        "Open the VBA Macros tab to browse and link Subs",
+                        "",
                     ),
                     (
                         "Copy Stub",
                         lambda k=attr_key: (
                             (n := self._active_node) is not None and self._open_control_stub(n, k)
                         ),
-                        f"Preview / copy VBA callback stub for {attr_key}",
+                        "",
                     ),
                 ],
             )
@@ -1632,7 +1604,6 @@ class PropertiesInspector(tk.Frame):
                 row_idx,
                 "VBA Link",
                 lambda: self._vba_link_status(self._active_node),
-                tooltip="Live status of the assigned VBA Sub from the latest scan",
             )
 
         # ---- 3. Collapsible Advanced Section (Hidden by default for Easy UX) ----
@@ -1666,7 +1637,6 @@ class PropertiesInspector(tk.Frame):
                 lambda a=locked_id_attr: (
                     "" if (n := self._active_node) is None else n.attributes.get(a, "")
                 ),
-                tooltip=f"Built-in Office identifier ({locked_id_attr})",
             )
         else:
             row_idx = self._add_entry_row(
@@ -1676,7 +1646,6 @@ class PropertiesInspector(tk.Frame):
                 lambda val: bool(
                     (n := self._active_node) is not None and studio.apply_node_id(n, val)
                 ),
-                tooltip="Unique internal Ribbon identifier (auto-generated from Label)",
             )
 
         # Extra display options
@@ -1695,7 +1664,6 @@ class PropertiesInspector(tk.Frame):
                     (n := self._active_node) is not None
                     and studio.apply_node_attr(n, "showLabel", "false" if val == "false" else "true")
                 ),
-                tooltip="Whether the label text is shown on the Ribbon",
             )
             row_idx = self._add_combobox_row(
                 row_idx,
@@ -1711,7 +1679,6 @@ class PropertiesInspector(tk.Frame):
                     (n := self._active_node) is not None
                     and studio.apply_node_attr(n, "showImage", "false" if val == "false" else "true")
                 ),
-                tooltip="Whether the icon is shown on the Ribbon",
             )
 
         if node.node_type in _SIZESTRING_NODE_TYPES:
@@ -1722,7 +1689,7 @@ class PropertiesInspector(tk.Frame):
                 lambda val: bool(
                     (n := self._active_node) is not None and studio.apply_node_attr(n, "sizeString", val)
                 ),
-                tooltip="Sample string controlling field width (e.g. WWWWWWWW)",
+                tooltip="Sample text controlling width (e.g. WWWWWWWW)",
             )
 
         if node.node_type not in ("separator", "menuSeparator", "item") and not is_builtin_tab:
@@ -1733,7 +1700,7 @@ class PropertiesInspector(tk.Frame):
                 lambda val: bool(
                     (n := self._active_node) is not None and studio.apply_node_attr(n, "keytip", val)
                 ),
-                tooltip="Alt-key shortcut hint shown on the Ribbon (1-3 characters)",
+                tooltip="Alt-key shortcut hint (1–3 characters)",
             )
             row_idx = self._add_entry_row(
                 row_idx,
@@ -1742,7 +1709,6 @@ class PropertiesInspector(tk.Frame):
                 lambda val: bool(
                     (n := self._active_node) is not None and studio.apply_node_attr(n, "screentip", val)
                 ),
-                tooltip="Bold short heading shown above Tooltip on hover",
             )
 
         # Position (Custom Tab or Group in Built-in Tab)
@@ -1840,7 +1806,6 @@ class PropertiesInspector(tk.Frame):
                     (n := self._active_node) is not None
                     and (studio.apply_node_icon_mso(n, val) if val.strip() else studio.clear_node_icon(n))
                 ),
-                tooltip="Exact Office imageMso identifier",
             )
             row_idx = self._add_combobox_row(
                 row_idx,
@@ -1852,7 +1817,6 @@ class PropertiesInspector(tk.Frame):
                     and (studio.apply_node_custom_image(n, val) if val.strip() else studio.clear_node_icon(n))
                 ),
                 editable=True,
-                tooltip="Registered custom PNG icon ID",
             )
 
         # Dynamic Callbacks
@@ -1869,14 +1833,14 @@ class PropertiesInspector(tk.Frame):
                         (n := self._active_node) is not None
                         and studio.apply_node_dynamic_callback(n, a, val, show_stub=False)
                     ),
-                    tooltip=f"Dynamic callback `{d_attr}` evaluated by Office at runtime",
+                    tooltip=f"Runtime VBA callback ({d_attr})",
                     actions=[
                         (
                             "Stub",
                             lambda a=d_attr: (
                                 (n := self._active_node) is not None and self._open_dynamic_stub(n, a)
                             ),
-                            f"Preview / copy VBA stub for {d_attr}",
+                            "",
                         ),
                     ],
                 )

@@ -961,6 +961,90 @@ class TestReviewRegressions(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_native_tooltip_engine_singleton_style_and_pruned_sites(self) -> None:
+        import os
+        import tempfile
+        import ribbon_studio.ui as ui_pkg
+        import ribbon_studio.ui.widgets as widgets_mod
+        from ribbon_studio.constants import OFFICE_2010_NS
+        from ribbon_studio.ui.tooltip import _get_controller, hide_active_tooltip
+
+        self.assertFalse(hasattr(widgets_mod, "SmartHoverTooltip"))
+        self.assertFalse(hasattr(ui_pkg, "SmartHoverTooltip"))
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Run Report" supertip="Generate monthly sales summary" onAction="RunReport"/>'
+            '<button id="btn_2" label="Plain"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "TooltipCheck.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.load_office_file(xlsm)
+                app.update()
+
+                # Unnecessary tooltips pruned from Explorer tree, footer, and Icons toolbar
+                self.assertFalse(hasattr(app.explorer_pane, "hover_tooltip"))
+                for btn in (
+                    app.explorer_pane._btn_add_tab,
+                    app.explorer_pane._btn_add_group,
+                    app.explorer_pane._btn_add_btn,
+                    app.explorer_pane._btn_add_more,
+                    app.icons_pane._btn_import,
+                    app.icons_pane._btn_assign,
+                    app.icons_pane._btn_rename,
+                    app.icons_pane._btn_delete,
+                    app.macro_pane.btn_copy_code,
+                ):
+                    self.assertFalse(hasattr(btn, "_native_tooltip"))
+
+                # CommandBar buttons keep compact Label + Shortcut native tooltips
+                save_tip = getattr(app.btn_save, "_native_tooltip", None)
+                self.assertIsNotNone(save_tip)
+                save_tip.schedule("Save", shortcut="Ctrl+S", delay_ms=0, anchor=app.btn_save)
+                app.update()
+
+                ctrl = _get_controller(app)
+                self.assertIsNotNone(ctrl)
+                self.assertTrue(ctrl.is_visible())
+                self.assertEqual(ctrl.current_text(), ("Save", "Ctrl+S", ""))
+                first_win = ctrl._win
+                self.assertLessEqual(first_win.winfo_reqheight(), 34)
+
+                # Showing a second rich tooltip reuses the exact same singleton Toplevel
+                app.ribbon_canvas._tooltip.schedule(
+                    "Run Report",
+                    detail="Generate monthly sales summary",
+                    delay_ms=0,
+                    x=200,
+                    y=200,
+                )
+                app.update()
+                self.assertIs(ctrl._win, first_win)
+                self.assertEqual(
+                    ctrl.current_text(),
+                    ("Run Report", "", "Generate monthly sales summary"),
+                )
+
+                # Bare control with no supertip/macro produces no redundant tooltip
+                from ribbon_studio.core.ribbon_preview import PvControl
+
+                bare_ctrl = PvControl(
+                    tag="button", key="btn_2", builtin=False, label="Plain", label_dynamic=False, attrs={}
+                )
+                self.assertEqual(app.ribbon_canvas._control_tip(bare_ctrl), "")
+
+                hide_active_tooltip(app)
+                app.update()
+                self.assertFalse(ctrl.is_visible())
+            finally:
+                app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

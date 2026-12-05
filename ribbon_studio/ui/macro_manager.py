@@ -261,7 +261,6 @@ class MacroManagerPane(tk.Frame):
             self._on_copy_code,
             variant="chip",
             icon=getattr(self.studio, "ui_icons", {}).get("copy"),
-            tooltip="Copy displayed VBA code / stub to clipboard",
         )
         self.btn_copy_code.pack(side="right", padx=(8, 0))
         # Signature check of the Sub shown in the code block (same font as the macro state)

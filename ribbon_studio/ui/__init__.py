@@ -22,12 +22,11 @@ from .macro_manager import MacroManagerDialog, MacroManagerPane
 from .main_window import RibbonDesignerStudio
 from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
+from .tooltip import NativeTooltip, attach_tooltip, hide_active_tooltip
 from .workspace_tabs import WorkspaceTabsPane
 from .widgets import (
     FlatDropdownMenu,
     FlatSelector,
-    SmartHoverTooltip,
-    attach_tooltip,
     bind_flat_combobox,
     bind_hover,
     center_modal,
@@ -46,11 +45,11 @@ __all__ = [
     "LivePreviewPane",
     "MacroManagerDialog",
     "MacroManagerPane",
+    "NativeTooltip",
     "NewNodeAnswer",
     "NewNodeDialog",
     "PropertiesInspector",
     "RibbonDesignerStudio",
-    "SmartHoverTooltip",
     "SyntaxHighlighter",
     "UIIconVault",
     "WorkspaceTabsPane",
@@ -60,6 +59,7 @@ __all__ = [
     "build_code_editor_surface",
     "center_modal",
     "create_studio_button",
+    "hide_active_tooltip",
     "prompt_label_id_dialog",
     "prompt_text_dialog",
     "show_vba_stub_dialog",

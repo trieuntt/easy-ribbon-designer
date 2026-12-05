@@ -40,7 +40,8 @@ from ..config import (
 from ..constants import STARTER_TEMPLATES
 from ..core.ribbon_preview import PvColumn, PvControl, PvGroup, PvRibbon, PvRow, PvTab
 from .icons import UIIconVault
-from .widgets import SmartHoverTooltip, create_studio_button, set_window_redraw
+from .tooltip import NativeTooltip
+from .widgets import create_studio_button, set_window_redraw
 
 ROW_H = 22  # one normal-size control row; Office stacks 3 rows per column
 BAND_H = ROW_H * 3 + 8
@@ -181,7 +182,7 @@ class LivePreviewPane(tk.Frame):
         self._photo_cache: dict[tuple, ImageTk.PhotoImage] = {}
         self._slot_highlights: dict[str, list[tuple[tk.Frame, str, str]]] = {}
         self._font = tkfont.Font(family="Segoe UI", size=9)
-        self._tooltip = SmartHoverTooltip(self)
+        self._tooltip = NativeTooltip(self)
 
         self._build()
         self._init_pools()
@@ -432,11 +433,10 @@ class LivePreviewPane(tk.Frame):
         )
         self._preserved_pill.bind(
             "<Enter>",
-            lambda e: self._tooltip.schedule(
-                "Advanced RibbonX blocks present in this file are preserved losslessly on Save.\n"
-                "Use File ▸ XML Exchange to inspect or edit them externally.",
-                x=e.x_root,
-                y=e.y_root,
+            lambda _e: self._tooltip.schedule(
+                "Preserved RibbonX blocks",
+                detail="Kept losslessly on Save. Use File > XML Exchange to export.",
+                anchor=self._preserved_pill,
             ),
             add="+",
         )
@@ -634,17 +634,11 @@ class LivePreviewPane(tk.Frame):
         self._add_tab_chip.bind("<Button-1>", lambda _e: self.trigger_inline_add_tab())
         self._add_tab_chip.bind(
             "<Enter>",
-            lambda e: (
-                self._add_tab_chip.configure(bg=C_RADIO_SELECTED_BG, highlightbackground=C_ACCENT),
-                self._tooltip.schedule("Add a new custom tab", x=e.x_root, y=e.y_root),
-            ),
+            lambda _e: self._add_tab_chip.configure(bg=C_RADIO_SELECTED_BG, highlightbackground=C_ACCENT),
         )
         self._add_tab_chip.bind(
             "<Leave>",
-            lambda _e: (
-                self._add_tab_chip.configure(bg=C_SURFACE_SUBTLE, highlightbackground=C_BORDER),
-                self._tooltip.hide(),
-            ),
+            lambda _e: self._add_tab_chip.configure(bg=C_SURFACE_SUBTLE, highlightbackground=C_BORDER),
         )
 
         self._msg_label = tk.Label(
@@ -789,17 +783,11 @@ class LivePreviewPane(tk.Frame):
         )
         add_ctrl_btn.bind(
             "<Enter>",
-            lambda e, b=add_ctrl_btn: (
-                b.configure(bg="#dbeafe", highlightbackground=C_ACCENT),
-                self._tooltip.schedule("Add a new control to this group", x=e.x_root, y=e.y_root),
-            ),
+            lambda _e, b=add_ctrl_btn: b.configure(bg="#dbeafe", highlightbackground=C_ACCENT),
         )
         add_ctrl_btn.bind(
             "<Leave>",
-            lambda _e, b=add_ctrl_btn: (
-                b.configure(bg=C_RADIO_SELECTED_BG, highlightbackground="#bae6fd"),
-                self._tooltip.hide(),
-            ),
+            lambda _e, b=add_ctrl_btn: b.configure(bg=C_RADIO_SELECTED_BG, highlightbackground="#bae6fd"),
         )
         self._bind_slot_events([box, content, lbl, label_row], slot)
         return slot
@@ -1223,15 +1211,21 @@ class LivePreviewPane(tk.Frame):
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _control_tip(ctrl: PvControl) -> str:
-        lines = [f"{ctrl.tag}: {_display_label(ctrl) or ctrl.key}".rstrip()]
-        macro = ctrl.attrs.get("onAction") or ctrl.attrs.get("onChange")
+        """Compact Office-style ScreenTip: shown only when control carries info beyond its label."""
+        supertip = (ctrl.attrs.get("supertip") or "").strip()
+        screentip = (ctrl.attrs.get("screentip") or "").strip()
+        macro = (ctrl.attrs.get("onAction") or ctrl.attrs.get("onChange") or "").strip()
+        details: list[str] = []
+        if supertip:
+            details.append(supertip)
         if macro:
-            lines.append(f"Macro: {macro}()")
-        if ctrl.attrs.get("supertip"):
-            lines.append(f"Tooltip: {ctrl.attrs['supertip']}")
+            details.append(f"Macro: {macro}")
         if not ctrl.enabled:
-            lines.append("State: Disabled")
-        return "\n".join(lines)
+            details.append("Disabled")
+        if not details and not screentip:
+            return ""
+        title = screentip or _display_label(ctrl) or ctrl.key
+        return "\n".join([title, *details])
 
     def _type_icon(self, ctrl: PvControl, size: int):
         key = _TYPE_ICON.get(ctrl.tag)

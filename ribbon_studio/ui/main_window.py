@@ -104,10 +104,10 @@ from .icons_pane import CustomIconsPane
 from .macro_manager import MacroManagerPane
 from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
+from .tooltip import attach_tooltip
 from .widgets import (
     FlatMenuBar,
     FlatPopupMenu,
-    attach_tooltip,
     button_icon_size,
     create_studio_button,
 )
@@ -607,7 +607,8 @@ class RibbonDesignerStudio(tk.Tk):
             variant="chip",
             icon=self.ui_icons["open_file"],
             disabled_icon=self.ui_disabled_icons["open_file"],
-            tooltip="Open Office document (Ctrl+O)",
+            tooltip="Open",
+            tooltip_shortcut="Ctrl+O",
         )
         self.btn_open.pack(side="left", padx=(0, 6))
 
@@ -618,17 +619,28 @@ class RibbonDesignerStudio(tk.Tk):
             variant="chip",
             icon=self.ui_icons["save"],
             disabled_icon=self.ui_disabled_icons["save"],
-            tooltip="Save Ribbon changes into document (Ctrl+S)",
+            tooltip="Save",
+            tooltip_shortcut="Ctrl+S",
         )
         self.btn_save.pack(side="left", padx=(0, 10))
 
         self.btn_undo = create_studio_button(
-            bar, "Undo", self.on_tree_undo, variant="chip", tooltip="Undo last change (Ctrl+Z)"
+            bar,
+            "Undo",
+            self.on_tree_undo,
+            variant="chip",
+            tooltip="Undo",
+            tooltip_shortcut="Ctrl+Z",
         )
         self.btn_undo.pack(side="left", padx=(0, 4))
 
         self.btn_redo = create_studio_button(
-            bar, "Redo", self.on_tree_redo, variant="chip", tooltip="Redo change (Ctrl+Y)"
+            bar,
+            "Redo",
+            self.on_tree_redo,
+            variant="chip",
+            tooltip="Redo",
+            tooltip_shortcut="Ctrl+Y",
         )
         self.btn_redo.pack(side="left", padx=(0, 10))
 
@@ -639,7 +651,8 @@ class RibbonDesignerStudio(tk.Tk):
             variant="chip",
             icon=self.ui_icons["vba_scan"],
             disabled_icon=self.ui_disabled_icons["vba_scan"],
-            tooltip="Save & launch in Microsoft Office (F9)",
+            tooltip="Test in Office",
+            tooltip_shortcut="F9",
         )
         self.btn_test.pack(side="left")
 

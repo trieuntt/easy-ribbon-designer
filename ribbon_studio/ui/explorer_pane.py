@@ -1,7 +1,7 @@
 """
 Ribbon Structure Explorer (`ExplorerPane`): full-height hierarchical Treeview with
 left `TreeGutter` (+/- column), live search filter, sibling drag-and-drop reorder,
-hover tooltips, and Quick Insert footer (`+ Tab`, `+ Group`, `+ Button`, `+ More`).
+and Quick Insert footer (`+ Tab`, `+ Group`, `+ Button`, `+ More`).
 """
 
 import os
@@ -34,9 +34,9 @@ from ..config import (
 )
 from ..models import RibbonNode
 from .context_menu import show_document_context_menu, show_tree_context_menu
+from .tooltip import hide_active_tooltip
 from .widgets import (
     FlatPopupMenu,
-    SmartHoverTooltip,
     bind_flat_entry_box,
     create_studio_button,
 )
@@ -213,8 +213,6 @@ class ExplorerPane(tk.Frame):
     def _on_destroy(self, event=None) -> None:
         if event is not None and event.widget is not self:
             return
-        if hasattr(self, "hover_tooltip"):
-            self.hover_tooltip.hide()
         if self._more_menu is not None:
             try:
                 self._more_menu.close()
@@ -327,7 +325,6 @@ class ExplorerPane(tk.Frame):
             "+ Tab",
             lambda: self.studio.on_add_tab(),
             variant="chip",
-            tooltip="Add a new Custom Tab",
         )
         self._btn_add_tab.pack(side="left", padx=(0, 4))
 
@@ -336,7 +333,6 @@ class ExplorerPane(tk.Frame):
             "+ Group",
             lambda: self.studio.on_add_group(),
             variant="chip",
-            tooltip="Add a Group inside the active Tab",
         )
         self._btn_add_group.pack(side="left", padx=(0, 4))
 
@@ -345,7 +341,6 @@ class ExplorerPane(tk.Frame):
             "+ Button",
             lambda: self.studio.on_add_button(),
             variant="chip",
-            tooltip="Add a Button inside the active Group",
         )
         self._btn_add_btn.pack(side="left", padx=(0, 4))
 
@@ -354,7 +349,6 @@ class ExplorerPane(tk.Frame):
             "+ More ▾",
             self._open_more_controls_menu,
             variant="chip",
-            tooltip="Insert DropDown, EditBox, Menu, CheckBox, ToggleButton, Separator, or Built-in Group",
         )
         self._btn_add_more.pack(side="left")
 
@@ -380,7 +374,6 @@ class ExplorerPane(tk.Frame):
         self.tree.tag_configure("file", font=FONT_UI_BODY_BOLD, foreground=C_TEXT_PRIMARY)
         self.tree.tag_configure("tab", font=FONT_UI_BODY_BOLD, foreground=C_TEXT_PRIMARY)
         self.tree.tag_configure("group", foreground=C_TEXT_SECONDARY)
-        self.hover_tooltip = SmartHoverTooltip(self.tree)
 
         self.tree.bind("<Configure>", lambda _e: self.tree_gutter.schedule_redraw(), add="+")
         self.tree.bind("<<TreeviewOpen>>", lambda _e: self.tree_gutter.schedule_redraw(), add="+")
@@ -642,7 +635,6 @@ class ExplorerPane(tk.Frame):
         st._item_map = self._item_map
         st._file_row_id = self._file_row_id
         st._doc_row_id = self._doc_row_id
-        st.hover_tooltip = self.hover_tooltip
         self.tree_gutter.schedule_redraw()
 
     def select_node(self, node: RibbonNode) -> None:
@@ -735,13 +727,6 @@ class ExplorerPane(tk.Frame):
                 tags = self.tree.item(row, "tags")
                 if "row_hover" not in tags:
                     self.tree.item(row, tags=tags + ("row_hover",))
-                node = self._node_map.get(row)
-                if node is not None:
-                    self.hover_tooltip.schedule(node.tooltip_summary(), x=event.x_root, y=event.y_root)
-                else:
-                    self.hover_tooltip.hide()
-            else:
-                self.hover_tooltip.hide()
             self.tree_gutter.schedule_redraw()
 
     def _on_leave(self, _event=None) -> None:
@@ -749,11 +734,9 @@ class ExplorerPane(tk.Frame):
             tags = tuple(t for t in self.tree.item(self._hovered_row, "tags") if t != "row_hover")
             self.tree.item(self._hovered_row, tags=tags)
         self._hovered_row = ""
-        self.hover_tooltip.hide()
         self.tree_gutter.schedule_redraw()
 
     def _on_press(self, event) -> None:
-        self.hover_tooltip.hide()
         row = self.tree.identify_row(event.y)
         self._drag_source = row if row in self._node_map else None
 
@@ -794,5 +777,5 @@ class ExplorerPane(tk.Frame):
             self.studio.on_ctx_rename()
 
     def _on_right_click(self, event) -> None:
-        self.hover_tooltip.hide()
+        hide_active_tooltip(self)
         show_tree_context_menu(self.studio, event)

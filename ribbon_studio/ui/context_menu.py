@@ -7,6 +7,7 @@ structural and navigation actions only.
 import tkinter as tk
 
 from ..config import C_BG_CARD, C_TEXT_PRIMARY, C_TREE_SEL_BG, C_TREE_SEL_FG
+from .tooltip import hide_active_tooltip
 
 
 def _make_menu(parent, relief: str | None = None) -> tk.Menu:
@@ -62,7 +63,7 @@ def _select_row_for_menu(studio, item_id: str) -> None:
 
 def show_document_context_menu(studio, x_root: int, y_root: int) -> None:
     """Build and pop up the Document context menu (from tree root or top-left document header)."""
-    studio.hover_tooltip.hide()
+    hide_active_tooltip(studio)
     has_doc = studio.work_copy is not None
     doc_state = "normal" if has_doc else "disabled"
     menu = _make_menu(studio.tree, relief="flat")
@@ -203,7 +204,7 @@ def show_tree_context_menu(studio, event) -> None:
     _select_row_for_menu(studio, item_id)
 
     if "preserved" in tags:
-        studio.hover_tooltip.hide()
+        hide_active_tooltip(studio)
         menu = _make_menu(studio.tree, relief="flat")
         studio._active_ctx_menu = menu
         if hasattr(studio, "on_export_xml_file"):
@@ -220,7 +221,7 @@ def show_tree_context_menu(studio, event) -> None:
     if not node:
         return
 
-    studio.hover_tooltip.hide()
+    hide_active_tooltip(studio)
 
     menu = _make_menu(studio.tree, relief="flat")
     studio._active_ctx_menu = menu
