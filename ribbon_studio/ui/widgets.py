@@ -538,10 +538,17 @@ def center_modal(window: tk.Toplevel, width: int, height: int, resizable: bool =
 
 
 class _BaseFlatPopup(tk.Toplevel):
-    """Shared borderless Slate & Sky popup shell with screen-edge clamping & pointer hit checks."""
+    """
+    Shared borderless Slate & Sky popup shell with Win32 non-activating chrome
+    (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | CS_DROPSHADOW`), screen-edge clamping,
+    and root-forwarded keyboard navigation so opening a popup never dims the main
+    window title bar.
+    """
 
     def __init__(self, master: tk.Misc, *, padx: int = 3, pady: int = 3) -> None:
         super().__init__(master)
+        self._popup_root = master.winfo_toplevel()
+        self._win32_styled: bool = False
         self.withdraw()
         self.overrideredirect(True)
         try:
@@ -558,6 +565,65 @@ class _BaseFlatPopup(tk.Toplevel):
         )
         self.container = tk.Frame(self, bg=C_BG_CARD, padx=padx, pady=pady)
         self.container.pack(fill="both", expand=True)
+
+    def _apply_win32_noactivate(self) -> None:
+        if self._win32_styled or os.name != "nt":
+            return
+        self._win32_styled = True
+        try:
+            child_hwnd = self.winfo_id()
+            if not child_hwnd:
+                return
+            user32 = ctypes.windll.user32
+            hwnd = int(user32.GetAncestor(child_hwnd, 2)) or child_hwnd
+            ex_style = user32.GetWindowLongW(hwnd, -20)
+            # WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080)
+            user32.SetWindowLongW(hwnd, -20, ex_style | 0x08000000 | 0x00000080)
+            get_cls = getattr(user32, "GetClassLongPtrW", user32.GetClassLongW)
+            set_cls = getattr(user32, "SetClassLongPtrW", user32.SetClassLongW)
+            cls_style = get_cls(hwnd, -26)
+            if not (cls_style & 0x00020000):
+                set_cls(hwnd, -26, cls_style | 0x00020000)
+        except Exception:
+            pass
+
+    def _ensure_root_key_forwarder(self) -> None:
+        root = self._popup_root
+        if getattr(root, "_flat_popup_keys_bound", False):
+            return
+        setattr(root, "_flat_popup_keys_bound", True)
+
+        def _dispatch(event):
+            active = getattr(root, "_active_flat_popup", None)
+            if active is None:
+                return None
+            try:
+                if not active.winfo_exists() or not active.winfo_ismapped():
+                    setattr(root, "_active_flat_popup", None)
+                    return None
+            except tk.TclError:
+                setattr(root, "_active_flat_popup", None)
+                return None
+            return active._handle_popup_key(event.keysym)
+
+        for seq in ("<Escape>", "<Up>", "<Down>", "<Left>", "<Right>", "<Return>", "<KP_Enter>", "<space>"):
+            try:
+                root.bind(seq, _dispatch, add="+")
+            except tk.TclError:
+                pass
+
+    def _register_active_popup(self) -> None:
+        if getattr(self, "_parent_menu", None) is not None:
+            return
+        self._ensure_root_key_forwarder()
+        setattr(self._popup_root, "_active_flat_popup", self)
+
+    def _unregister_active_popup(self) -> None:
+        if getattr(self._popup_root, "_active_flat_popup", None) is self:
+            setattr(self._popup_root, "_active_flat_popup", None)
+
+    def _handle_popup_key(self, _keysym: str) -> str | None:
+        return None
 
     def _pointer_inside_widget(self, widget: tk.Misc) -> bool:
         try:
@@ -581,6 +647,7 @@ class _BaseFlatPopup(tk.Toplevel):
         flip_anchor_x: int | None = None,
     ) -> None:
         self.update_idletasks()
+        self._apply_win32_noactivate()
         req_w = max(min_width, self.container.winfo_reqwidth() + 2)
         req_h = self.container.winfo_reqheight() + 2
         scr_w = self.winfo_screenwidth()
@@ -600,7 +667,7 @@ class _BaseFlatPopup(tk.Toplevel):
         self.geometry(f"{req_w}x{req_h}+{x}+{y}")
         self.deiconify()
         self.lift()
-        self.focus_set()
+        self._register_active_popup()
 
 
 class FlatDropdownMenu(_BaseFlatPopup):
@@ -631,12 +698,26 @@ class FlatDropdownMenu(_BaseFlatPopup):
         self.bind("<Return>", lambda _e: self._activate_selection())
         self.bind("<KP_Enter>", lambda _e: self._activate_selection())
         self.bind("<space>", lambda _e: self._activate_selection())
-        self.bind("<FocusOut>", self._on_focus_out)
+        self._on_escape_cb = _on_escape
+        master.bind("<FocusOut>", self._on_focus_out, add="+")
         master.bind("<Button-1>", self._on_master_click, add="+")
         master.bind("<Configure>", lambda _e: self.close(), add="+")
 
+    def _handle_popup_key(self, keysym: str) -> str | None:
+        if keysym == "Escape":
+            self._on_escape_cb(None)
+            return "break"
+        if keysym == "Down":
+            return self._move_selection(1)
+        if keysym == "Up":
+            return self._move_selection(-1)
+        if keysym in ("Return", "KP_Enter", "space"):
+            return self._activate_selection()
+        return None
+
     def _on_focus_out(self, _event) -> None:
-        self.after(10, self._check_focus)
+        if self.winfo_ismapped():
+            self.after(20, self._check_focus)
 
     def _pointer_over_active_combo(self) -> bool:
         if self._active_combo is None:
@@ -646,16 +727,16 @@ class FlatDropdownMenu(_BaseFlatPopup):
     def _check_focus(self) -> None:
         if not self.winfo_ismapped():
             return
-        # Re-clicking owning combobox is handled as a toggle by its own click handler.
         if self._pointer_over_active_combo():
             return
-        focused = self.focus_get()
-        active = self._active_combo
+        try:
+            focused = self._popup_root.focus_get()
+        except (tk.TclError, KeyError):
+            focused = None
         if focused is None or (
-            focused is not self
-            and focused is not active
+            focused.winfo_toplevel() is not self._popup_root
+            and focused is not self
             and not str(focused).startswith(f"{self}.")
-            and (active is None or not str(focused).startswith(f"{active}."))
         ):
             self.close()
 
@@ -682,6 +763,7 @@ class FlatDropdownMenu(_BaseFlatPopup):
             except tk.TclError:
                 pass
         self._active_combo = None
+        self._unregister_active_popup()
         if self.winfo_ismapped():
             self.withdraw()
 
@@ -1390,12 +1472,7 @@ class FlatPopupMenu(_BaseFlatPopup):
 
     def _close_to_parent(self) -> str:
         if self._parent_menu is not None:
-            parent = self._parent_menu
-            parent._close_child()
-            try:
-                parent.focus_set()
-            except tk.TclError:
-                pass
+            self._parent_menu._close_child()
         return "break"
 
     def _activate_hovered(self) -> str:
@@ -1442,8 +1519,28 @@ class FlatPopupMenu(_BaseFlatPopup):
         else:
             self.close()
 
+    def _handle_popup_key(self, keysym: str) -> str | None:
+        target = self
+        while target._active_child is not None and target._active_child.winfo_ismapped():
+            target = target._active_child
+        if keysym == "Escape":
+            target._close_tree()
+            return "break"
+        if keysym == "Down":
+            return target._move_hover(1)
+        if keysym == "Up":
+            return target._move_hover(-1)
+        if keysym in ("Return", "KP_Enter", "space"):
+            return target._activate_hovered()
+        if keysym == "Right":
+            return target._open_hovered_cascade()
+        if keysym == "Left":
+            return target._close_to_parent()
+        return None
+
     def close(self) -> None:
         self._standalone_anchor = None
+        self._unregister_active_popup()
         self._clear_hover()
         self._close_child()
         if self.winfo_ismapped():
@@ -1672,7 +1769,9 @@ class FlatPopupMenu(_BaseFlatPopup):
             focused = self._root_win.focus_get()
         except (tk.TclError, KeyError):
             focused = None
-        if focused is None or not self.contains_widget(focused):
+        if focused is None or (
+            focused.winfo_toplevel() is not self._root_win and not self.contains_widget(focused)
+        ):
             self.close()
 
     def popup_for_widget(self, anchor: tk.Widget, *, prefer_above: bool = False) -> None:
@@ -1787,6 +1886,12 @@ class FlatMenuBar(tk.Frame):
         dropdown_menu = getattr(self._root_win, "_flat_dropdown_menu", None)
         if dropdown_menu is not None:
             dropdown_menu.close()
+        active_popup = getattr(self._root_win, "_active_flat_popup", None)
+        if active_popup is not None and not any(active_popup is m for _t, _l, m in self._items):
+            try:
+                active_popup.close()
+            except Exception:
+                pass
         target = next(((lbl, m) for t, lbl, m in self._items if t == title), None)
         if target is None:
             return

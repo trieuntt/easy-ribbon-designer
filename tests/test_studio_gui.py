@@ -1045,6 +1045,75 @@ class TestReviewRegressions(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_popups_keep_main_window_active_on_win32_and_support_keyboard(self) -> None:
+        import ctypes
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Run"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "PopupActive.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.load_office_file(xlsm)
+                app.focus_force()
+                app.update()
+
+                main_hwnd = (
+                    int(ctypes.windll.user32.GetAncestor(app.winfo_id(), 2))
+                    if os.name == "nt"
+                    else 0
+                )
+
+                # 1. Opening Menu Bar popup ("File") must NOT deactivate the Main Window
+                menu_bar = getattr(app, "_flat_menu_bar")
+                menu_bar.open_menu("File")
+                app.update()
+                file_menu = app._menus["File"]
+                self.assertTrue(file_menu.winfo_ismapped())
+                if os.name == "nt":
+                    user32 = ctypes.windll.user32
+                    pop_hwnd = int(user32.GetAncestor(file_menu.winfo_id(), 2))
+                    self.assertTrue(bool(user32.GetWindowLongW(pop_hwnd, -20) & 0x08000000))
+                    active = int(user32.GetActiveWindow())
+                    if active:
+                        self.assertEqual(active, main_hwnd)
+
+                # Root-forwarded Escape closes the menu even while Main Window keeps focus
+                file_menu._handle_popup_key("Down")
+                self.assertIsNotNone(file_menu._hovered_idx)
+                file_menu._handle_popup_key("Escape")
+                app.update()
+                self.assertFalse(file_menu.winfo_ismapped())
+
+                # 2. Opening "+ More ▾" popup must NOT deactivate the Main Window
+                app.explorer_pane._btn_add_more.invoke()
+                app.update()
+                more_menu = app.explorer_pane._more_menu
+                self.assertIsNotNone(more_menu)
+                self.assertTrue(more_menu.winfo_ismapped())
+                if os.name == "nt":
+                    user32 = ctypes.windll.user32
+                    pop_hwnd = int(user32.GetAncestor(more_menu.winfo_id(), 2))
+                    self.assertTrue(bool(user32.GetWindowLongW(pop_hwnd, -20) & 0x08000000))
+                    active = int(user32.GetActiveWindow())
+                    if active:
+                        self.assertEqual(active, main_hwnd)
+
+                more_menu._handle_popup_key("Escape")
+                app.update()
+                self.assertFalse(more_menu.winfo_ismapped())
+            finally:
+                app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
