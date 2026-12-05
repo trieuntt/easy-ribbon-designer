@@ -6,7 +6,6 @@ from .code_panes import (
     build_code_editor_surface,
 )
 from .dialogs import (
-    CustomIconManagerDialog,
     DropdownItemsDialog,
     IconPickerDialog,
     NewNodeAnswer,
@@ -18,7 +17,7 @@ from .dialogs import (
 from .explorer_pane import ExplorerPane
 from .icons import UIIconVault
 from .icons_pane import CustomIconsPane
-from .macro_manager import MacroManagerDialog, MacroManagerPane
+from .macro_manager import MacroManagerPane
 from .main_window import RibbonDesignerStudio
 from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
@@ -27,14 +26,12 @@ from .workspace_tabs import WorkspaceTabsPane
 from .widgets import (
     FlatDropdownMenu,
     FlatSelector,
-    bind_flat_combobox,
     bind_hover,
     center_modal,
     create_studio_button,
 )
 
 __all__ = [
-    "CustomIconManagerDialog",
     "CustomIconsPane",
     "DropdownItemsDialog",
     "ExplorerPane",
@@ -43,7 +40,6 @@ __all__ = [
     "IconPickerDialog",
     "LineNumberGutter",
     "LivePreviewPane",
-    "MacroManagerDialog",
     "MacroManagerPane",
     "NativeTooltip",
     "NewNodeAnswer",
@@ -54,7 +50,6 @@ __all__ = [
     "UIIconVault",
     "WorkspaceTabsPane",
     "attach_tooltip",
-    "bind_flat_combobox",
     "bind_hover",
     "build_code_editor_surface",
     "center_modal",

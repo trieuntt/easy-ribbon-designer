@@ -112,22 +112,6 @@ def add_recent_file(file_path: str, max_items: int = 10) -> list[str]:
     return updated
 
 
-def remove_recent_file(file_path: str) -> list[str]:
-    """Remove a specific file path (e.g. deleted file) from the recent files list."""
-    if not file_path:
-        return get_recent_files()
-    target = os.path.normcase(os.path.abspath(file_path))
-    settings = load_user_settings()
-    updated = [
-        p
-        for p in get_recent_files(existing_only=False)
-        if os.path.normcase(p) != target
-    ]
-    settings["recent_files"] = updated
-    save_user_settings(settings)
-    return updated
-
-
 def clear_recent_files() -> None:
     """Clear the persistent recent files list."""
     settings = load_user_settings()
@@ -208,22 +192,14 @@ C_WARNING_BG = "#fffbeb"        # Amber 50 inline warning banner
 C_DANGER = "#b91c1c"            # Red 700 (Delete / Clean UI - 6.73:1 WCAG AA & 5.30:1 on #fee2e2)
 C_DANGER_HOVER = "#991b1b"      # Red 800 danger button hover
 C_ERROR_BG = "#fee2e2"          # Red 100 error line / banner background
-C_SEARCH_MATCH_BG = "#fef08a"   # Yellow 200 search match highlight
-C_SEARCH_ACTIVE_BG = "#fde047"  # Yellow 300 active search match highlight
 
 # Typography Scale
 FONT_UI_BODY = ("Segoe UI", 9)
 FONT_UI_BODY_BOLD = ("Segoe UI", 9, "bold")
-FONT_UI_BODY_ITALIC = ("Segoe UI", 9, "italic")
-FONT_UI_TITLE = ("Segoe UI", 10, "bold")
-FONT_UI_HEADING = ("Segoe UI", 11, "bold")
 FONT_UI_CAPTION = ("Segoe UI", 8)
 FONT_UI_CAPTION_BOLD = ("Segoe UI", 8, "bold")
 FONT_UI_TREE = ("Segoe UI", 10)
-FONT_UI_TREE_ITALIC = ("Segoe UI", 10, "italic")
 FONT_CODE = ("Consolas", 10)
-FONT_CODE_SM = ("Consolas", 9)
-FONT_CODE_SM_BOLD = ("Consolas", 9, "bold")
 
 # Semantic Status Text Colors (Calibrated for >= 4.7:1 contrast on card/window bg)
 C_SUCCESS_TEXT = "#166534"      # Forest Emerald 800

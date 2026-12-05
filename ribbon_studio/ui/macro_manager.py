@@ -15,7 +15,6 @@ from tkinter import messagebox
 from ..config import (
     C_ACCENT,
     C_BG_CARD,
-    C_BG_WINDOW,
     C_BORDER,
     C_CODE_FOCUS_BG,
     C_DANGER,
@@ -27,11 +26,7 @@ from ..config import (
     C_WARNING,
     C_WARNING_BG,
     C_SUCCESS_TEXT,
-    FONT_CODE_SM_BOLD,
     FONT_UI_BODY,
-    FONT_UI_BODY_BOLD,
-    FONT_UI_CAPTION_BOLD,
-    FONT_UI_TITLE,
 )
 from ..constants import RE_MACRO_VALID
 from ..core.vba_com import (
@@ -43,25 +38,11 @@ from ..core.vba_com import (
     update_vba_procedure_signature_com,
 )
 from ..core.vba_generator import extract_ribbon_callbacks, generate_callback_stub, signature_group
-from ..models.ribbon_node import RibbonNode
+from ..models.ribbon_node import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key
 from .code_panes import build_code_editor_surface
 from .dialogs import run_vba_scan_async, show_vba_scan_error
 from .icons import UIIconVault
 from .widgets import FlatSelector, create_studio_button
-
-# Control types that call a VBA macro (onAction; onChange for editBox). Not menu / splitButton:
-# RibbonX gives them no onAction - their inner buttons carry the macros.
-MACRO_CONTROL_TYPES = (
-    "button",
-    "checkBox",
-    "toggleButton",
-    "dropDown",
-    "editBox",
-)
-
-def macro_attr_key(node_type: str) -> str:
-    """Ribbon attribute holding the macro name for a control type."""
-    return "onChange" if node_type == "editBox" else "onAction"
 
 
 def _iter_macro_controls(node: RibbonNode):
@@ -113,7 +94,7 @@ class MacroManagerPane(tk.Frame):
         total = len(callbacks)
         if total == 0:
             return ("", "idle")
-        snap = self._snapshot or (
+        snap = (
             self.studio._get_cached_vba_snapshot_for_active_file()
             if hasattr(self.studio, "_get_cached_vba_snapshot_for_active_file")
             else getattr(self.studio, "vba_snapshot", None)
@@ -188,7 +169,6 @@ class MacroManagerPane(tk.Frame):
         self.cbo_control = _combobox(assign, state="readonly")
         self.cbo_control.grid(row=1, column=0, sticky="ew", ipady=2)
         self.cbo_control.bind("<<ComboboxSelected>>", self._on_control_selected)
-        self._dropdown = self.cbo_control.ensure_dropdown()
         _bind_type_ahead(self.cbo_control)
 
         # Pure dropdown: only Subs read from the file VBA can be picked (type a letter to jump).
@@ -468,12 +448,14 @@ class MacroManagerPane(tk.Frame):
         if not 0 <= idx < len(self._controls):
             return
         node = self._controls[idx]
-        if node is not self._node:
+        changed = node is not self._node
+        if changed:
             self._node = node
             self.cbo_sub.set(self._node_macro(node))
             self._refresh_sub_values()
-            self._show_code()
         self.studio.select_node_in_tree(node)
+        if changed:
+            self._show_code()
 
     # ------------------------------------------------------------------ code block
     def _module_source(self, module_name: str) -> str:
@@ -541,7 +523,7 @@ class MacroManagerPane(tk.Frame):
         if not name:
             self._set_code(
                 "' Pick a Sub from the file VBA in the list above.\n"
-                "' (A Sub that is not written yet: Macro > Enter Macro Name... in the Explorer.)"
+                "' (Or type a macro name directly in the Properties tab.)"
             )
             self.lbl_code_title.config(text=f"No macro assigned to '{node.label or node.node_id}'")
             self._set_badge("", C_TEXT_MUTED)
@@ -642,8 +624,6 @@ class MacroManagerPane(tk.Frame):
             return
         self.studio.assign_macro(node, "")
         self.cbo_sub.set("")
-        self._refresh_sub_values()
-        self._show_code()
         self._set_status(f"Cleared the macro of '{node.node_id}'.", C_TEXT_MUTED)
 
     # ------------------------------------------------------------------ signature preview
@@ -750,7 +730,6 @@ class MacroManagerPane(tk.Frame):
         studio._on_vba_snapshot_updated(result.snapshot)
         studio.assign_macro(node, name)
         self.cbo_sub.set(name)
-        self._show_code()
         attr = macro_attr_key(node.node_type)
         wc = getattr(studio, "work_copy", None)
         doc = os.path.basename(wc.source_path) if wc is not None else "the file"
@@ -784,48 +763,6 @@ class MacroManagerPane(tk.Frame):
             return
         if callable(self._on_close):
             self._on_close()
-
-
-class MacroManagerDialog(tk.Toplevel):
-    """Thin standalone Toplevel wrapper hosting `MacroManagerPane`."""
-
-    def __init__(self, studio, node: RibbonNode | None = None, update_sig_fn=None):
-        super().__init__(studio)
-        self.withdraw()
-        self.title("Macro Manager")
-        self.configure(bg=C_BG_WINDOW)
-        self.transient(studio)
-        self.pane = MacroManagerPane(
-            self,
-            studio,
-            node=node,
-            update_sig_fn=update_sig_fn,
-            on_close=self.destroy,
-        )
-        self.pane.pack(fill="both", expand=True, padx=10, pady=10)
-        self.update_idletasks()
-        w = max(720, int(self.winfo_reqwidth() * 1.15))
-        h = max(600, self.winfo_reqheight())
-        x = max(0, (self.winfo_screenwidth() - w) // 2)
-        y = max(0, (self.winfo_screenheight() - h) // 2)
-        self.geometry(f"{w}x{h}+{x}+{y}")
-        self.minsize(640, 460)
-        self.deiconify()
-        self.lift()
-        self.bind("<Escape>", lambda _e: self.pane._request_close())
-        self.protocol("WM_DELETE_WINDOW", self.pane._request_close)
-
-    @property
-    def _writing_vba(self) -> bool:
-        return self.pane.is_writing_vba()
-
-    def refresh(self, select: RibbonNode | None = None) -> None:
-        self.pane.refresh(select=select)
-
-    def select_control(self, node: RibbonNode | None) -> None:
-        self.pane.select_control(node)
-        self.deiconify()
-        self.lift()
 
 
 def _bind_type_ahead(combo: FlatSelector) -> None:

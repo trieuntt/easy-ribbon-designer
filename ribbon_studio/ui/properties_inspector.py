@@ -13,14 +13,12 @@ from PIL import Image, ImageTk
 from ..config import (
     C_ACCENT,
     C_BG_CARD,
-    C_BG_WINDOW,
     C_BORDER,
     C_BORDER_FOCUS,
     C_CHIP_BG,
     C_CHIP_HOVER,
     C_DANGER,
     C_ERROR_BG,
-    C_RADIO_SELECTED_BG,
     C_ROW_DIVIDER,
     C_SUCCESS,
     C_SUCCESS_BG,
@@ -113,13 +111,13 @@ class PropertiesInspector(tk.Frame):
         self._active_node: RibbonNode | None = None
         self._preserved_kind: str | None = None
         self._file_selected: bool = False
-        self._doc_selected: bool = False
         self._advanced_expanded: bool = False
         self._rendered_key: tuple | None = None
         self._loading = False
         self._pending_commits: list[Callable[[], None]] = []
         self._field_updaters: list[Callable[[bool], None]] = []
         self._icon_preview_photo: ImageTk.PhotoImage | None = None
+        self._icon_preview_cache_key: tuple[str, int] | None = None
         self._pools: dict[str, list[dict]] = {
             "section": [],
             "collapsible": [],
@@ -270,26 +268,17 @@ class PropertiesInspector(tk.Frame):
     def _bind_mousewheel(self, widget) -> None:
         widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
 
-    def _clear_rows(self) -> None:
-        self._pending_commits.clear()
-        self._field_updaters.clear()
-        self._rendered_key = None
-        for pool in self._pools.values():
-            for slot in pool:
-                slot["hide"]()
-
-    def clear_selection(self) -> None:
+    def clear_selection(self, *, refresh: bool = True) -> None:
         """Reset inspector selection so nothing is shown until a file and row are selected."""
         self._file_selected = False
-        self._doc_selected = False
         self._preserved_kind = None
-        self.refresh(force=False)
+        if refresh:
+            self.refresh(force=False)
 
     def set_preserved_block(self, block_name: str | None) -> None:
         """Select a preserved XML block row (no direct visual attributes)."""
         self._preserved_kind = block_name
         self._file_selected = False
-        self._doc_selected = False
         self.refresh(force=False)
 
     def set_file_selected(self, selected: bool) -> None:
@@ -297,15 +286,6 @@ class PropertiesInspector(tk.Frame):
         self._file_selected = bool(selected)
         if selected:
             self._preserved_kind = None
-            self._doc_selected = False
-        self.refresh(force=False)
-
-    def set_document_selected(self, selected: bool) -> None:
-        """Select or clear the `<customUI>` document row view."""
-        self._doc_selected = bool(selected)
-        if selected:
-            self._preserved_kind = None
-            self._file_selected = False
         self.refresh(force=False)
 
     def flush_pending_edits(self) -> None:
@@ -313,7 +293,7 @@ class PropertiesInspector(tk.Frame):
         for commit_fn in list(self._pending_commits):
             try:
                 commit_fn()
-            except Exception:
+            except tk.TclError:
                 pass
 
     def _build_layout_key(self, node: RibbonNode | None) -> tuple:
@@ -322,8 +302,6 @@ class PropertiesInspector(tk.Frame):
         if node is None:
             if self._file_selected:
                 return ("file",)
-            if self._doc_selected:
-                return ("root",)
             if self._preserved_kind:
                 return ("preserved", self._preserved_kind)
             return ("empty",)
@@ -410,8 +388,6 @@ class PropertiesInspector(tk.Frame):
                 row_idx = self._populate_file_root(row_idx)
             elif key[0] == "preserved" and self._preserved_kind:
                 row_idx = self._populate_preserved(row_idx, self._preserved_kind)
-            elif key == ("root",):
-                row_idx = self._populate_document_root(row_idx)
             else:
                 row_idx = self._populate_node(row_idx, node)
 
@@ -468,9 +444,6 @@ class PropertiesInspector(tk.Frame):
             txt = f"Office File: {fname}"
             host = self.studio._office_host() if hasattr(self.studio, "_office_host") else "excel"
             ico = icons.get(f"office_{host}", "")
-        elif self._doc_selected:
-            txt = "Ribbon Design Settings"
-            ico = icons.get("shield", "")
         elif self._preserved_kind:
             txt = f"Preserved Advanced Block: <{self._preserved_kind}>"
             ico = icons.get("shield", "")
@@ -604,7 +577,7 @@ class PropertiesInspector(tk.Frame):
         muted: bool = False,
     ) -> int:
         def _create() -> dict:
-            name_lbl, tip_holder = self._make_name_cell_pair()
+            name_lbl, tip_holder = self._make_name_lbl()
             val_lbl = tk.Label(
                 self.grid_frame,
                 text="",
@@ -652,9 +625,6 @@ class PropertiesInspector(tk.Frame):
         slot["val_lbl"].grid(row=row_idx, column=1, sticky="nsew", pady=(0, 1))
         self._field_updaters.append(slot["refresh"])
         return row_idx + 1
-
-    def _make_name_cell_pair(self) -> tuple[tk.Label, dict]:
-        return self._make_name_lbl()
 
     def _add_action_row(
         self,
@@ -1043,7 +1013,7 @@ class PropertiesInspector(tk.Frame):
         tooltip: str = "",
     ) -> int:
         def _create() -> dict:
-            name_lbl, tip_holder = self._make_name_cell_pair()
+            name_lbl, tip_holder = self._make_name_lbl()
             cell = tk.Frame(self.grid_frame, bg=C_BG_CARD, padx=8, pady=4)
             self._bind_mousewheel(cell)
             state: dict[str, object] = {"val_fn": None, "on_select": None}
@@ -1116,7 +1086,7 @@ class PropertiesInspector(tk.Frame):
         tooltip: str = "",
     ) -> int:
         def _create() -> dict:
-            name_lbl, tip_holder = self._make_name_cell_pair()
+            name_lbl, tip_holder = self._make_name_lbl()
             cell = tk.Frame(self.grid_frame, bg=C_BG_CARD, padx=8, pady=5)
             self._bind_mousewheel(cell)
             state: dict[str, object] = {"node_fn": None}
@@ -1154,20 +1124,30 @@ class PropertiesInspector(tk.Frame):
                 mso_name = node.attributes.get("imageMso", "").strip()
                 photo = None
                 if custom_id and custom_id in self.studio.custom_icons:
-                    try:
-                        img = Image.open(io.BytesIO(self.studio.custom_icons[custom_id])).convert("RGBA")
-                        img = img.resize((32, 32), Image.Resampling.LANCZOS)
-                        photo = ImageTk.PhotoImage(img)
-                    except Exception:
-                        photo = None
+                    raw = self.studio.custom_icons[custom_id]
+                    cache_key = (custom_id, hash(raw))
+                    if self._icon_preview_cache_key == cache_key and self._icon_preview_photo is not None:
+                        photo = self._icon_preview_photo
+                    else:
+                        try:
+                            img = Image.open(io.BytesIO(raw)).convert("RGBA")
+                            img = img.resize((32, 32), Image.Resampling.LANCZOS)
+                            photo = ImageTk.PhotoImage(img, master=self)
+                            self._icon_preview_cache_key = cache_key
+                        except Exception:
+                            photo = None
+                            self._icon_preview_cache_key = None
                     lbl_info.config(text=f"Custom PNG: {custom_id}", fg=C_TEXT_PRIMARY)
                 elif custom_id:
+                    self._icon_preview_cache_key = None
                     lbl_info.config(text=f"Missing PNG: {custom_id}", fg=C_DANGER)
                 elif mso_name:
+                    self._icon_preview_cache_key = None
                     vault_key = _mso_icon_key(mso_name) or "image"
                     photo = UIIconVault.get_photos(32, master=self).get(vault_key)
                     lbl_info.config(text=f"Built-in: {mso_name}", fg=C_TEXT_PRIMARY)
                 else:
+                    self._icon_preview_cache_key = None
                     photo = UIIconVault.get_photos(32, master=self).get("button")
                     lbl_info.config(text="Default (no icon assigned)", fg=C_TEXT_MUTED)
                 self._icon_preview_photo = photo
@@ -1240,7 +1220,7 @@ class PropertiesInspector(tk.Frame):
         }
 
         def _create() -> dict:
-            name_lbl, tip_holder = self._make_name_cell_pair()
+            name_lbl, tip_holder = self._make_name_lbl()
             cell = tk.Frame(self.grid_frame, bg=C_BG_CARD, padx=8, pady=4)
             self._bind_mousewheel(cell)
             state: dict[str, object] = {"fn": None}
@@ -1419,7 +1399,7 @@ class PropertiesInspector(tk.Frame):
             row_idx,
             "onLoad Callback",
             lambda: studio.ribbon_model.attributes.get("onLoad", ""),
-            lambda val: studio.apply_onload_callback(val, show_stub=False),
+            lambda val: studio.apply_onload_callback(val),
             tooltip="VBA Sub run once when the Ribbon loads",
             actions=[
                 ("Stub", lambda: self._open_onload_stub(), ""),
@@ -1831,7 +1811,7 @@ class PropertiesInspector(tk.Frame):
                     lambda a=d_attr: "" if (n := self._active_node) is None else n.attributes.get(a, ""),
                     lambda val, a=d_attr: bool(
                         (n := self._active_node) is not None
-                        and studio.apply_node_dynamic_callback(n, a, val, show_stub=False)
+                        and studio.apply_node_dynamic_callback(n, a, val)
                     ),
                     tooltip=f"Runtime VBA callback ({d_attr})",
                     actions=[

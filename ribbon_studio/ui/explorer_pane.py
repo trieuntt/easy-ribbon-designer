@@ -14,13 +14,9 @@ from ..config import (
     C_BG_CARD,
     C_BG_WINDOW,
     C_BORDER,
-    C_BORDER_FOCUS,
     C_BORDER_HOVER,
-    C_CHIP_BG,
     C_CHIP_HOVER,
     C_SEL_BG,
-    C_SEL_FG,
-    C_SURFACE_MUTED,
     C_SURFACE_SUBTLE,
     C_TEXT_MUTED,
     C_TEXT_PRIMARY,
@@ -29,11 +25,9 @@ from ..config import (
     C_TREE_HOVER_BG,
     FONT_UI_BODY,
     FONT_UI_BODY_BOLD,
-    FONT_UI_CAPTION,
-    FONT_UI_CAPTION_BOLD,
 )
 from ..models import RibbonNode
-from .context_menu import show_document_context_menu, show_tree_context_menu
+from .context_menu import show_tree_context_menu
 from .tooltip import hide_active_tooltip
 from .widgets import (
     FlatPopupMenu,
@@ -42,7 +36,6 @@ from .widgets import (
 )
 
 _GUTTER_WIDTH = 24
-_TREE_ROW_HEIGHT = 30
 _EMPTY_HINTS = {
     "tab": "Empty tab — click + Group below",
     "group": "Empty group — click + Button below",
@@ -443,7 +436,7 @@ class ExplorerPane(tk.Frame):
         if not self._filter_var.get().strip():
             self._show_search_placeholder()
 
-    def set_filter(self, query: str) -> None:
+    def set_filter(self, query: str, *, refresh: bool = True) -> None:
         clean = (query or "").strip()
         if clean == self._placeholder_text and self._showing_placeholder:
             clean = ""
@@ -458,17 +451,22 @@ class ExplorerPane(tk.Frame):
         else:
             if self._btn_clear_filter.winfo_manager():
                 self._btn_clear_filter.pack_forget()
-            if self.focus_get() is self._search_entry:
+            try:
+                focused = self.focus_get()
+            except (tk.TclError, KeyError):
+                focused = None
+            if focused is self._search_entry:
                 self._showing_placeholder = False
                 self._filter_var.set("")
                 self._search_entry.configure(fg=C_TEXT_PRIMARY)
             else:
                 self._showing_placeholder = False
                 self._show_search_placeholder()
-        self.refresh()
+        if refresh:
+            self.refresh()
 
-    def clear_filter(self) -> None:
-        self.set_filter("")
+    def clear_filter(self, *, refresh: bool = True) -> None:
+        self.set_filter("", refresh=refresh)
 
     def _on_filter_typed(self, _event=None) -> None:
         if self._showing_placeholder:

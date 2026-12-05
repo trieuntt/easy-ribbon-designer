@@ -21,7 +21,6 @@ from ..config import (
     FONT_UI_BODY,
     FONT_UI_BODY_BOLD,
     FONT_UI_CAPTION,
-    FONT_UI_CAPTION_BOLD,
 )
 from ..models import RE_NODE_ID, RibbonNode, safe_xml_id
 from .dialogs import prompt_text_dialog
@@ -264,9 +263,10 @@ class CustomIconsPane(tk.Frame):
             )
             lbl_img.pack(side="top", pady=(2, 6))
 
+            display_id = f"{icon_id[:17]}…" if len(icon_id) > 18 else icon_id
             lbl_id = tk.Label(
                 card,
-                text=icon_id,
+                text=display_id,
                 font=FONT_UI_BODY_BOLD,
                 bg=card.cget("bg"),
                 fg=C_TEXT_PRIMARY,
@@ -386,12 +386,17 @@ class CustomIconsPane(tk.Frame):
             return
         imported = 0
         last_id = None
+        valid_items: list[tuple[str, bytes]] = []
         for path in paths:
             try:
                 with open(path, "rb") as fh:
                     raw = fh.read()
-                # Verify PNG decodes cleanly before registering
-                Image.open(io.BytesIO(raw)).verify()
+                # Verify file is a genuine PNG image (Office rejects non-PNG bytes in customUI/images)
+                with Image.open(io.BytesIO(raw)) as img:
+                    fmt = img.format
+                    img.verify()
+                if fmt != "PNG":
+                    raise ValueError(f"Expected PNG image, got {fmt or 'unknown'}.")
             except Exception as exc:
                 messagebox.showerror(
                     "Invalid PNG",
@@ -399,6 +404,12 @@ class CustomIconsPane(tk.Frame):
                     parent=self,
                 )
                 continue
+            valid_items.append((path, raw))
+
+        if valid_items and hasattr(self.studio, "_push_tree_undo"):
+            self.studio._push_tree_undo("Import Custom PNG Icon(s)")
+
+        for path, raw in valid_items:
             stem = safe_xml_id(os.path.splitext(os.path.basename(path))[0], prefix="ico")
             icon_id = stem
             n = 2

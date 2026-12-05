@@ -49,11 +49,6 @@ def default_staging_dir() -> str:
     return os.path.join(_app_data_root(), "staging")
 
 
-def default_output_path(source_path: str) -> str:
-    """Return the output path for an opened document (directly the source file)."""
-    return os.path.abspath(source_path)
-
-
 def work_copy_path_for(source_path: str) -> str:
     """Return the primary working-copy path that belongs to `source_path`."""
     abs_src = os.path.abspath(source_path)
@@ -181,13 +176,6 @@ class WorkCopy:
         except OSError:
             return False
 
-    def source_content_changed(self) -> bool:
-        """True when the original's byte content (SHA-256) differs from the baseline snapshot."""
-        if not self.source_sha256:
-            return self.source_changed()
-        current_hash = _read_sha256(self.source_path)
-        return bool(current_hash) and current_hash != self.source_sha256
-
     def acknowledge_source(self) -> None:
         """Accept the original's current state (stop reporting it as changed)."""
         mtime, size, sha = _file_fingerprint(self.source_path)
@@ -195,12 +183,6 @@ class WorkCopy:
             self.source_mtime = mtime
             self.source_size = size
             self.source_sha256 = sha
-
-    def refresh_from_source(self) -> None:
-        """Re-copy the original over the working copy (drops edits made in the working copy)."""
-        _copy_into_place(self.source_path, self.path)
-        self.acknowledge_source()
-        self.recovered = False
 
     def discard(self) -> None:
         if os.path.exists(self.path):

@@ -21,7 +21,6 @@ from ..config import (
     C_CHIP_BG,
     C_CHIP_HOVER,
     C_DANGER,
-    C_RADIO_SELECTED_BG,
     C_SUCCESS_BG,
     C_SUCCESS_TEXT,
     C_SURFACE_SUBTLE,
@@ -141,9 +140,7 @@ class RibbonDesignerStudio(tk.Tk):
         # Document & Working-Copy Layer
         self.work_copy: WorkCopy | None = None
         self.output_path: str = ""
-        self._output_confirmed: bool = False
         self._last_saved_at: str = ""
-        self._session_backed_up: bool = False
         self._detected_host: str | None = None
         self._detected_macro_enabled: bool | None = None
 
@@ -165,7 +162,6 @@ class RibbonDesignerStudio(tk.Tk):
         self._vba_scan_error: str | None = None
 
         # UI State & Icons (bound to THIS Tk interpreter)
-        self._message_text: str = "Ready"
         self._message_detail: str = ""
         self._split_ratio: float = _SPLIT_DEFAULT_RATIO
         self._split_last_width: int = 0
@@ -285,7 +281,10 @@ class RibbonDesignerStudio(tk.Tk):
             )
 
     def _focus_in_text_input(self) -> bool:
-        w = self.focus_get()
+        try:
+            w = self.focus_get()
+        except (tk.TclError, KeyError):
+            return False
         return isinstance(w, (tk.Entry, tk.Text))
 
     def _bind_shortcuts(self) -> None:
@@ -854,7 +853,7 @@ class RibbonDesignerStudio(tk.Tk):
                 "Undo": bool(self._tree_undo_stack),
                 "Redo": bool(self._tree_redo_stack),
                 "Duplicate": is_node and not builtin_tab,
-                "Copy Node": is_node,
+                "Copy Node": is_node and not builtin_tab,
                 "Paste Node": self._clipboard_node is not None,
                 "Rename Label...": is_node and not builtin_tab and node.node_type not in ("separator", "menuSeparator"),
                 "Move Up": is_node,
@@ -923,18 +922,19 @@ class RibbonDesignerStudio(tk.Tk):
     def _icons_signature(self) -> tuple:
         return tuple(sorted((k, hash(v)) for k, v in self.custom_icons.items()))
 
-    def _current_design_signature(self) -> tuple:
-        return (self._serialize_current_xml().strip(), self._xml_namespace, self._icons_signature())
+    def _current_design_signature(self, xml_str: str | None = None) -> tuple:
+        raw_xml = self._serialize_current_xml() if xml_str is None else xml_str
+        return (raw_xml.strip(), self._xml_namespace, self._icons_signature())
 
-    def _mark_saved_state(self) -> None:
-        self._saved_signature = self._current_design_signature()
+    def _mark_saved_state(self, xml_str: str | None = None) -> None:
+        self._saved_signature = self._current_design_signature(xml_str=xml_str)
         self._vba_dirty = False
-        self._refresh_document_status()
+        self._refresh_document_status(xml_str=xml_str)
 
-    def _unsaved_parts(self) -> list[str]:
+    def _unsaved_parts(self, xml_str: str | None = None) -> list[str]:
         if self.work_copy is None:
             return []
-        cur_xml, cur_ns, cur_icons = self._current_design_signature()
+        cur_xml, cur_ns, cur_icons = self._current_design_signature(xml_str=xml_str)
         saved_xml, saved_ns, saved_icons = self._saved_signature
         parts = []
         if cur_xml != saved_xml or cur_ns != saved_ns:
@@ -945,8 +945,8 @@ class RibbonDesignerStudio(tk.Tk):
             parts.append("VBA Code")
         return parts
 
-    def is_dirty(self) -> bool:
-        return bool(self._unsaved_parts())
+    def is_dirty(self, xml_str: str | None = None) -> bool:
+        return bool(self._unsaved_parts(xml_str=xml_str))
 
     def _flush_inspector_edits(self) -> None:
         if hasattr(self, "properties_inspector"):
@@ -969,6 +969,11 @@ class RibbonDesignerStudio(tk.Tk):
     def notify_model_changed(self) -> None:
         """Single unified UI sync from `self.ribbon_model` to all Pure-GUI panes."""
         self._sync_workspace_visibility()
+        has_doc = self.work_copy is not None
+        if not has_doc:
+            self._refresh_document_status(xml_str="")
+            return
+
         host = self._office_host()
         host_label = {"excel": "Excel", "word": "Word", "powerpoint": "PowerPoint"}[host]
         xml_str = self._serialize_current_xml()
@@ -978,26 +983,31 @@ class RibbonDesignerStudio(tk.Tk):
             pv,
             self.custom_icons,
             host_label=host_label,
-            has_document=self.work_copy is not None,
+            has_document=True,
             selected_key=self._selected_preview_key(),
             preserved_tags=self.ribbon_model.active_preserved_tags(),
-            recent_files=get_recent_files(existing_only=True),
+            recent_files=[],
         )
         self.explorer_pane.refresh()
-        self.properties_inspector.refresh()
-        self.macro_pane.refresh(select=self.selected_node)
-        self.icons_pane.refresh()
+
+        active_tab = self.workspace_tabs.active_tab()
+        if active_tab == "properties":
+            self.properties_inspector.refresh()
+        elif active_tab == "vba":
+            self.macro_pane.refresh(select=self.selected_node)
+        elif active_tab == "icons":
+            self.icons_pane.refresh()
 
         vba_badge, vba_level = self.macro_pane.badge_summary()
         self.workspace_tabs.set_badge("vba", vba_badge, vba_level)
-        icon_n = self.icons_pane.icon_count()
+        icon_n = len(self.custom_icons)
         self.workspace_tabs.set_badge("icons", str(icon_n) if icon_n else "", "idle")
 
-        self._refresh_document_status()
+        self._refresh_document_status(xml_str=xml_str)
 
-    def _refresh_document_status(self) -> None:
+    def _refresh_document_status(self, xml_str: str | None = None) -> None:
         has_doc = self.work_copy is not None
-        dirty = self.is_dirty()
+        dirty = self.is_dirty(xml_str=xml_str)
 
         self.btn_save.set_variant("primary" if (has_doc and dirty) else "chip")
         self.btn_save.config(state="normal" if has_doc else "disabled")
@@ -1051,7 +1061,6 @@ class RibbonDesignerStudio(tk.Tk):
         return "\n".join(lines)
 
     def set_message(self, text: str, level: str = "idle", detail: str = "") -> None:
-        self._message_text = text
         self._message_detail = detail
         if hasattr(self, "lbl_status") and self.lbl_status.winfo_exists():
             self.lbl_status.configure(text=text, fg=self._MESSAGE_COLORS.get(level, C_TEXT_SECONDARY))
@@ -1071,19 +1080,22 @@ class RibbonDesignerStudio(tk.Tk):
             if self.workspace_tabs.active_tab() == "vba":
                 self.macro_pane.refresh(select=node)
             elif self.workspace_tabs.active_tab() == "icons":
-                self.icons_pane.refresh()
-        elif special == "file":
+                self.icons_pane._update_action_states()
+        elif special in ("file", "document"):
             self.properties_inspector.set_file_selected(True)
             self.ribbon_canvas.set_selected_key(None)
-        elif special == "document":
-            self.properties_inspector.set_document_selected(True)
-            self.ribbon_canvas.set_selected_key(None)
+            if self.workspace_tabs.active_tab() == "icons":
+                self.icons_pane._update_action_states()
         elif special and special.startswith("preserved:"):
             self.properties_inspector.set_preserved_block(special.split(":", 1)[1])
             self.ribbon_canvas.set_selected_key(None)
+            if self.workspace_tabs.active_tab() == "icons":
+                self.icons_pane._update_action_states()
         else:
             self.properties_inspector.clear_selection()
             self.ribbon_canvas.set_selected_key(None)
+            if self.workspace_tabs.active_tab() == "icons":
+                self.icons_pane._update_action_states()
 
     def select_node_in_tree(self, node: RibbonNode) -> None:
         self.selected_node = node
@@ -1094,7 +1106,7 @@ class RibbonDesignerStudio(tk.Tk):
         if self.workspace_tabs.active_tab() == "vba":
             self.macro_pane.refresh(select=node)
         elif self.workspace_tabs.active_tab() == "icons":
-            self.icons_pane.refresh()
+            self.icons_pane._update_action_states()
 
     def select_node_by_key(self, _tag: str, key: str) -> None:
         node = self._find_node_by_key(key)
@@ -1173,6 +1185,9 @@ class RibbonDesignerStudio(tk.Tk):
         if not node or not node.parent:
             self.set_message("Select a node to copy.", level="warning")
             return False
+        if node.node_type == "tab" and "idMso" in node.attributes:
+            self.set_message("Built-in Office tabs cannot be copied.", level="warning")
+            return False
         self._clipboard_node = node.clone(set())
         self.set_message(f"Copied {node_title(node.node_type)} '{node.display_text()}'.", level="idle")
         return True
@@ -1181,6 +1196,8 @@ class RibbonDesignerStudio(tk.Tk):
         self._flush_inspector_edits()
         src = self._clipboard_node
         if src is None or self.work_copy is None:
+            return None
+        if src.node_type == "tab" and "idMso" in src.attributes:
             return None
         used = self._collect_node_ids()
         cloned = src.clone(used)
@@ -1294,6 +1311,8 @@ class RibbonDesignerStudio(tk.Tk):
         clean = (icon_name or "").strip()
         if not clean:
             return self.clear_node_icon(node)
+        if node.attributes.get("imageMso") == clean and "image" not in node.attributes:
+            return True
         self._push_tree_undo("Set Built-in Icon")
         node.attributes["imageMso"] = clean
         node.attributes.pop("image", None)
@@ -1305,6 +1324,8 @@ class RibbonDesignerStudio(tk.Tk):
         clean = (icon_id or "").strip()
         if not clean:
             return self.clear_node_icon(node)
+        if node.attributes.get("image") == clean and "imageMso" not in node.attributes:
+            return True
         self._push_tree_undo("Set Custom PNG Icon")
         node.attributes["image"] = clean
         node.attributes.pop("imageMso", None)
@@ -1323,11 +1344,21 @@ class RibbonDesignerStudio(tk.Tk):
         return True
 
     def apply_node_position(self, node: RibbonNode, attr: str | None, target: str) -> bool:
+        clean_target = (target or "").strip()
+        new_after = clean_target if attr == "insertAfterMso" and clean_target else ""
+        new_before = clean_target if attr == "insertBeforeMso" and clean_target else ""
+        if (
+            node.attributes.get("insertAfterMso", "") == new_after
+            and node.attributes.get("insertBeforeMso", "") == new_before
+        ):
+            return True
         self._push_tree_undo("Change Position")
         node.attributes.pop("insertAfterMso", None)
         node.attributes.pop("insertBeforeMso", None)
-        if attr in ("insertAfterMso", "insertBeforeMso") and target.strip():
-            node.attributes[attr] = target.strip()
+        if new_after:
+            node.attributes["insertAfterMso"] = new_after
+        elif new_before:
+            node.attributes["insertBeforeMso"] = new_before
         self.notify_model_changed()
         return True
 
@@ -1354,9 +1385,6 @@ class RibbonDesignerStudio(tk.Tk):
     def assign_macro(self, node: RibbonNode, macro_name: str) -> bool:
         return self.apply_node_macro(node, macro_name)
 
-    def clear_macro(self, node: RibbonNode) -> bool:
-        return self.apply_node_macro(node, "")
-
     def confirm_clear_macro(self, node: RibbonNode, parent=None) -> bool:
         attr_key = macro_attr_key(node.node_type)
         cur = (node.attributes.get(attr_key) or "").strip()
@@ -1374,11 +1402,28 @@ class RibbonDesignerStudio(tk.Tk):
     def on_macro_manager_rescan(self) -> None:
         self.on_scan_vba()
 
-    def apply_node_dynamic_callback(self, node: RibbonNode, attr: str, value: str, show_stub: bool = False) -> bool:
-        return self.apply_node_attr(node, attr, value)
-
-    def apply_onload_callback(self, value: str, show_stub: bool = False) -> bool:
+    def apply_node_dynamic_callback(self, node: RibbonNode, attr: str, value: str) -> bool:
         clean = (value or "").strip()
+        if clean and not RE_MACRO_VALID.match(clean):
+            messagebox.showwarning(
+                "Invalid Callback Name",
+                f"'{clean}' is not a valid VBA callback name (e.g. GetEnabled or modMain.GetEnabled).",
+                parent=self,
+            )
+            return False
+        return self.apply_node_attr(node, attr, clean)
+
+    def apply_onload_callback(self, value: str) -> bool:
+        clean = (value or "").strip()
+        if clean and not RE_MACRO_VALID.match(clean):
+            messagebox.showwarning(
+                "Invalid Callback Name",
+                f"'{clean}' is not a valid VBA callback name (e.g. Ribbon_OnLoad).",
+                parent=self,
+            )
+            return False
+        if self.ribbon_model.attributes.get("onLoad", "") == clean:
+            return True
         self._push_tree_undo("Set onLoad Callback")
         if clean:
             self.ribbon_model.attributes["onLoad"] = clean
@@ -1388,6 +1433,10 @@ class RibbonDesignerStudio(tk.Tk):
         return True
 
     def apply_start_from_scratch(self, enabled: bool) -> bool:
+        rib_attrs = self.ribbon_model.preserved_blocks.get("ribbon_attribs", {})
+        currently = rib_attrs.get("startFromScratch", "false").lower() == "true"
+        if bool(enabled) == currently:
+            return True
         self._push_tree_undo("Toggle Start From Scratch")
         rib_attrs = self.ribbon_model.preserved_blocks.setdefault("ribbon_attribs", {})
         if enabled:
@@ -1584,7 +1633,14 @@ class RibbonDesignerStudio(tk.Tk):
         self.notify_model_changed()
         self.set_message(f"Added Group '{grp.label}'.", level="success")
 
-    def _add_control(self, node_type: str, default_label: str, extra_attrs: dict | None = None) -> RibbonNode | None:
+    def _add_control(
+        self,
+        node_type: str,
+        default_label: str,
+        extra_attrs: dict | None = None,
+        *,
+        initial_children: list[RibbonNode] | None = None,
+    ) -> RibbonNode | None:
         if self.work_copy is None:
             return None
         self._flush_inspector_edits()
@@ -1618,6 +1674,8 @@ class RibbonDesignerStudio(tk.Tk):
         node = RibbonNode(node_type, ans.node_id, ans.label)
         if extra_attrs:
             node.attributes.update(extra_attrs)
+        for ch in initial_children or ():
+            node.add_child(ch)
         parent.add_child(node)
         self.selected_node = node
         self.notify_model_changed()
@@ -1628,10 +1686,11 @@ class RibbonDesignerStudio(tk.Tk):
         self._add_control("button", "New Button", {"size": "large", "imageMso": "HappyFace"})
 
     def on_add_dropdown(self) -> None:
-        dd = self._add_control("dropDown", "Options")
-        if dd is not None and not dd.children:
-            dd.add_child(RibbonNode("item", self._next_unique_id("it"), "Option 1"))
-            self.notify_model_changed()
+        self._add_control(
+            "dropDown",
+            "Options",
+            initial_children=[RibbonNode("item", self._next_unique_id("it"), "Option 1")],
+        )
 
     def on_add_editbox(self) -> None:
         self._add_control("editBox", "Input", {"sizeString": "WWWWWWWW"})
@@ -1764,9 +1823,13 @@ class RibbonDesignerStudio(tk.Tk):
         if src.parent is None or src.parent is not tgt.parent or src is tgt:
             return
         siblings = src.parent.children
+        src_idx = siblings.index(src)
+        tgt_idx = siblings.index(tgt)
+        if src_idx == tgt_idx:
+            return
         self._push_tree_undo("Reorder")
-        siblings.remove(src)
-        siblings.insert(siblings.index(tgt), src)
+        siblings.pop(src_idx)
+        siblings.insert(tgt_idx, src)
         self.selected_node = src
         self.notify_model_changed()
 
@@ -1942,6 +2005,7 @@ class RibbonDesignerStudio(tk.Tk):
         run_vba_scan_async(self, path, read_vba_project_com, on_success=_done, on_error=_err)
 
     def on_generate_all_vba(self) -> None:
+        self._flush_inspector_edits()
         code = generate_vba_code(self.ribbon_model)
         show_vba_stub_dialog(
             self,
@@ -2002,15 +2066,34 @@ class RibbonDesignerStudio(tk.Tk):
             return False
         self.work_copy = new_copy
         self.output_path = path
-        self._output_confirmed = True
         self._last_saved_at = ""
-        self._session_backed_up = False
         self.vba_snapshot = None
         self._vba_scan_error = None
         self._vba_dirty = reuse_existing
         if old_copy is not None and old_copy.path != new_copy.path:
             old_copy.discard()
         return True
+
+    def _reset_document_state(self) -> None:
+        """Discard any active working copy and reset all document-scoped state cleanly."""
+        if self.work_copy is not None:
+            self.work_copy.discard()
+            self.work_copy = None
+        self.output_path = ""
+        self._last_saved_at = ""
+        self._detected_host = None
+        self._detected_macro_enabled = None
+        self.vba_snapshot = None
+        self._vba_scan_error = None
+        self._vba_dirty = False
+        self.custom_icons.clear()
+        self._tree_undo_stack.clear()
+        self._tree_redo_stack.clear()
+        self.ribbon_model = RibbonNode("root", "customUI")
+        self.selected_node = None
+        self.explorer_pane.clear_filter(refresh=False)
+        self.properties_inspector.clear_selection(refresh=False)
+        self.notify_model_changed()
 
     def on_open_file(self) -> None:
         if not self._confirm_leave_document("opening another file"):
@@ -2045,8 +2128,8 @@ class RibbonDesignerStudio(tk.Tk):
         self._tree_redo_stack.clear()
         self._detected_host = None
         self._detected_macro_enabled = None
-        self.explorer_pane.clear_filter()
-        self.properties_inspector.clear_selection()
+        self.explorer_pane.clear_filter(refresh=False)
+        self.properties_inspector.clear_selection(refresh=False)
         self._set_xml_schema_version(OFFICE_2010_NS)
         try:
             add_recent_file(path)
@@ -2063,7 +2146,18 @@ class RibbonDesignerStudio(tk.Tk):
 
             if pkg.xml_path and pkg.xml_content.strip():
                 self._set_xml_schema_version(self._detect_xml_schema_version(pkg.xml_content, pkg.xml_path))
-                new_model, _errors = xml_to_model(pkg.xml_content)
+                new_model, errors = xml_to_model(pkg.xml_content)
+                if errors:
+                    detail = "\n".join(errors[:6])
+                    self._reset_document_state()
+                    self.set_message("Invalid Custom UI XML in document.", level="error", detail=detail)
+                    messagebox.showerror(
+                        "Invalid Custom UI XML",
+                        f"'{filename}' contains malformed Ribbon XML ({pkg.xml_path}) and was not opened "
+                        f"to prevent overwriting your existing Ribbon:\n\n{detail}",
+                        parent=self,
+                    )
+                    return
                 self.ribbon_model = new_model
                 self.selected_node = new_model.children[0] if new_model.children else None
                 self.notify_model_changed()
@@ -2082,14 +2176,7 @@ class RibbonDesignerStudio(tk.Tk):
                 self._mark_saved_state()
                 self.set_message(f"Loaded {filename} (No Custom Ribbon yet)", level="idle", detail=f"File: {path}")
         except Exception as exc:
-            if self.work_copy is not None:
-                self.work_copy.discard()
-                self.work_copy = None
-            self._detected_host = None
-            self._detected_macro_enabled = None
-            self.ribbon_model = RibbonNode("root", "customUI")
-            self.selected_node = None
-            self.notify_model_changed()
+            self._reset_document_state()
             self.set_message("Error loading Office document.", level="error", detail=str(exc))
             messagebox.showerror("Open Error", f"Failed to read Office document:\n{exc}", parent=self)
 
@@ -2185,7 +2272,6 @@ class RibbonDesignerStudio(tk.Tk):
             add_recent_file(dest)
             if old_copy is not None and old_copy.path != new_copy.path:
                 old_copy.discard()
-        self._output_confirmed = True
         self._last_saved_at = time.strftime("%H:%M")
         self._mark_saved_state()
         self.set_message(f"{action_label}: {os.path.basename(dest)}", level="success", detail=f"Saved to: {dest}")
@@ -2197,8 +2283,7 @@ class RibbonDesignerStudio(tk.Tk):
         work_path, xml_code = prepared
         dest = self.output_path or self.work_copy.source_path
         if os.path.exists(dest):
-            if create_session_backup(dest):
-                self._session_backed_up = True
+            create_session_backup(dest)
         if not self._write_ribbon_package(work_path, dest, xml_code, "Save"):
             return False
         self._complete_save_state(dest, "Saved")
@@ -2233,6 +2318,7 @@ class RibbonDesignerStudio(tk.Tk):
     def on_test_in_office(self) -> bool:
         if self.work_copy is None:
             return False
+        self._flush_inspector_edits()
         if self.is_dirty():
             if not self.on_save():
                 return False
@@ -2291,21 +2377,7 @@ class RibbonDesignerStudio(tk.Tk):
             return
         if not self._confirm_leave_document("closing the document"):
             return
-        if self.work_copy is not None:
-            self.work_copy.discard()
-            self.work_copy = None
-        self.output_path = ""
-        self.vba_snapshot = None
-        self._vba_scan_error = None
-        self._vba_dirty = False
-        self.custom_icons.clear()
-        self._tree_undo_stack.clear()
-        self._tree_redo_stack.clear()
-        self.ribbon_model = RibbonNode("root", "customUI")
-        self.selected_node = None
-        self.explorer_pane.clear_filter()
-        self.properties_inspector.clear_selection()
-        self.notify_model_changed()
+        self._reset_document_state()
         self.set_message("Closed document.", level="idle")
 
     def on_close_request(self) -> None:

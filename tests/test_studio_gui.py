@@ -1114,6 +1114,200 @@ class TestReviewRegressions(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_popup_focus_catcher_routes_keys_without_leaking_to_child(self) -> None:
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+        from ribbon_studio.ui.widgets import FlatSelector
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Run"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "FocusCatcher.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.load_office_file(xlsm)
+                app.focus_force()
+                app.update()
+
+                # 1. Readonly FlatSelector dropdown: focus moves to root's catcher, real keys
+                # navigate the dropdown instead of hitting FlatSelector._step / _on_open_click.
+                sel = FlatSelector(app, values=("One", "Two", "Three"), state="readonly")
+                sel.set("One")
+                sel.pack()
+                app.update()
+                sel.focus_set()
+                app.update()
+
+                dd = sel.ensure_dropdown()
+                dd.popup_for_combobox(sel)
+                app.update()
+                catcher = getattr(app, "_flat_popup_focus_catcher")
+                self.assertIs(app.focus_get(), catcher)
+                self.assertEqual(sel.get(), "One")
+
+                catcher.event_generate("<Down>")
+                app.update()
+                # Underlying selector MUST NOT mutate until Return is pressed
+                self.assertEqual(sel.get(), "One")
+                self.assertTrue(dd.winfo_ismapped())
+
+                catcher.event_generate("<Return>")
+                app.update()
+                # FlatDropdownMenu dispatches the selected command via after(1, cmd)
+                done = tk.BooleanVar(app, value=False)
+                app.after(20, lambda: done.set(True))
+                app.wait_variable(done)
+                self.assertFalse(dd.winfo_ismapped())
+                self.assertEqual(sel.get(), "Two")
+
+                # 2. "+ More ▾" StudioButton: real Down + Escape handled by catcher without error
+                app.explorer_pane._btn_add_more.focus_set()
+                app.explorer_pane._btn_add_more.invoke()
+                app.update()
+                more = app.explorer_pane._more_menu
+                self.assertIs(app.focus_get(), catcher)
+                catcher.event_generate("<Down>")
+                app.update()
+                self.assertIsNotNone(more._hovered_idx)
+                catcher.event_generate("<Escape>")
+                app.update()
+                self.assertFalse(more.winfo_ismapped())
+            finally:
+                app.destroy()
+
+    def test_reorder_sibling_node_downward_and_to_end(self) -> None:
+        app = self._make_studio()
+        try:
+            tab = RibbonNode("tab", "tab_1", "Tools")
+            grp = RibbonNode("group", "grp_1", "Main")
+            a = RibbonNode("button", "btn_a", "A")
+            b = RibbonNode("button", "btn_b", "B")
+            c = RibbonNode("button", "btn_c", "C")
+            for n in (a, b, c):
+                grp.add_child(n)
+            tab.add_child(grp)
+            app.ribbon_model.add_child(tab)
+
+            # Drag A downward onto B -> [B, A, C]
+            app.reorder_sibling_node(a, b)
+            self.assertEqual([n.node_id for n in grp.children], ["btn_b", "btn_a", "btn_c"])
+
+            # Drag B downward onto last item C -> [A, C, B]
+            app.reorder_sibling_node(b, c)
+            self.assertEqual([n.node_id for n in grp.children], ["btn_a", "btn_c", "btn_b"])
+
+            # Drag B upward onto first item A -> [B, A, C]
+            app.reorder_sibling_node(b, a)
+            self.assertEqual([n.node_id for n in grp.children], ["btn_b", "btn_a", "btn_c"])
+        finally:
+            app.destroy()
+
+    def test_load_malformed_xml_rejected_cleanly_without_stale_state(self) -> None:
+        import os
+        import tempfile
+        import zipfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_xlsm = os.path.join(td, "Broken.xlsm")
+            with zipfile.ZipFile(bad_xlsm, "w") as zf:
+                zf.writestr("[Content_Types].xml", "<Types/>")
+                zf.writestr("xl/workbook.xml", "<workbook/>")
+                zf.writestr("customUI/customUI14.xml", "<customUI><ribbon><unclosed>")
+            app = self._make_studio()
+            try:
+                with patch("ribbon_studio.ui.main_window.messagebox.showerror") as mock_err:
+                    app.load_office_file(bad_xlsm)
+                mock_err.assert_called_once()
+                self.assertIsNone(app.work_copy)
+                self.assertEqual(app.output_path, "")
+                self.assertEqual(app.custom_icons, {})
+                self.assertEqual(len(app.ribbon_model.children), 0)
+            finally:
+                app.destroy()
+
+    def test_icon_cache_png_guard_builtin_copy_and_f9_flush(self) -> None:
+        import io
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from PIL import Image
+        from ribbon_studio.constants import OFFICE_2010_NS
+        from ribbon_studio.ui.icons import UIIconVault
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab idMso="TabHome"><group id="grp_1" label="My Group">'
+            '<button id="btn_1" label="First"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "Guards.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            fake_png = os.path.join(td, "renamed_jpeg.png")
+            real_png = os.path.join(td, "valid_icon.png")
+            Image.new("RGB", (16, 16), (255, 0, 0)).save(fake_png, format="JPEG")
+            Image.new("RGBA", (32, 32), (3, 105, 161, 255)).save(real_png, format="PNG")
+
+            app = self._make_studio()
+            try:
+                app.load_office_file(xlsm)
+                app.update()
+
+                # 1. UIIconVault shares cache between Tk root and child Frame masters
+                p_root = UIIconVault.get_photos(32, master=app)
+                p_frame = UIIconVault.get_photos(32, master=app.properties_inspector)
+                self.assertIs(p_root, p_frame)
+
+                # 2. Built-in idMso tab cannot be copied
+                tab_home = app.ribbon_model.children[0]
+                app.select_node_in_tree(tab_home)
+                self.assertFalse(app.on_copy_node())
+
+                # 3. CustomIconsPane rejects disguised JPEG and records Undo for valid PNG
+                undo_before = len(app._tree_undo_stack)
+                with (
+                    patch("ribbon_studio.ui.icons_pane.filedialog.askopenfilenames", return_value=(fake_png,)),
+                    patch("ribbon_studio.ui.icons_pane.messagebox.showerror") as mock_err,
+                ):
+                    app.icons_pane._on_import_png()
+                mock_err.assert_called_once()
+                self.assertEqual(len(app.custom_icons), 0)
+                self.assertEqual(len(app._tree_undo_stack), undo_before)
+
+                with patch("ribbon_studio.ui.icons_pane.filedialog.askopenfilenames", return_value=(real_png,)):
+                    app.icons_pane._on_import_png()
+                self.assertIn("valid_icon", app.custom_icons)
+                self.assertEqual(len(app._tree_undo_stack), undo_before + 1)
+                self.assertTrue(app.on_tree_undo())
+                self.assertNotIn("valid_icon", app.custom_icons)
+
+                # 4. F9 (on_test_in_office) flushes unsubmitted inspector edits before checking is_dirty()
+                btn1 = app._find_node_by_key("btn_1")
+                app.select_node_in_tree(btn1)
+                app._mark_saved_state()
+                self.assertFalse(app.is_dirty())
+                ent = app.properties_inspector._pools["entry"][0]["ent"]
+                ent.delete(0, tk.END)
+                ent.insert(0, "Flushed By F9")
+                with (
+                    patch.object(app, "on_save", return_value=True) as mock_save,
+                    patch("ribbon_studio.ui.main_window.launch_document_in_office") as mock_launch,
+                ):
+                    self.assertTrue(app.on_test_in_office())
+                self.assertEqual(btn1.label, "Flushed By F9")
+                mock_save.assert_called_once()
+                mock_launch.assert_called_once()
+            finally:
+                app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

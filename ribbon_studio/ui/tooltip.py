@@ -1,10 +1,11 @@
 """
-Native Windows 11/10-styled tooltip engine built from scratch.
+Native Windows 11/10-styled tooltip engine and shared Win32 non-activating chrome helpers.
 
 Uses a single shared, non-activating, click-through popup window per Tk root with:
-- Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT` extended styles
+- Explicit 64-bit safe `ctypes.wintypes` Win32 signatures (`argtypes`/`restype`)
+- Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT` + `SWP_FRAMECHANGED`
 - Windows 11 DWM rounded corners (`DWMWCP_ROUNDSMALL`) + native border & elevation shadow
-- Windows 10 `CS_DROPSHADOW` fallback
+- Multi-monitor work-area clamping via `MonitorFromPoint` / `GetMonitorInfoW`
 - Native hover delay (480ms), fast neighbor reshow (120ms), and auto-pop timeout (7s)
 - Compact single-line (`Label` + optional muted `Shortcut`) and 2-line rich layouts
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import ctypes
+from ctypes import wintypes
 import os
 import time
 import tkinter as tk
@@ -36,8 +38,12 @@ _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_NOACTIVATE = 0x08000000
 _GA_ROOT = 2
 
-_GCL_STYLE = -26
-_CS_DROPSHADOW = 0x00020000
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_MONITOR_DEFAULTTONEAREST = 2
 
 _DWMWA_WINDOW_CORNER_PREFERENCE = 33
 _DWMWA_BORDER_COLOR = 34
@@ -46,73 +52,176 @@ _DWMWCP_ROUNDSMALL = 3
 _DWM_BORDER_COLORREF = 0x00E1D5CB
 
 
-def _resolve_win32_top_hwnd(tw: tk.Toplevel) -> int:
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_WIN32_INITIALIZED = False
+_user32 = None
+_dwmapi = None
+
+
+def _init_win32_apis() -> tuple[object | None, object | None]:
+    """Configure explicit 64-bit safe argtypes/restype once for Win32 popup/DWM helpers."""
+    global _WIN32_INITIALIZED, _user32, _dwmapi
+    if _WIN32_INITIALIZED:
+        return _user32, _dwmapi
+    _WIN32_INITIALIZED = True
+    if os.name != "nt":
+        return None, None
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetAncestor.restype = wintypes.HWND
+        u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongW.restype = wintypes.LONG
+        u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        u32.SetWindowLongW.restype = wintypes.LONG
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        u32.MonitorFromPoint.restype = wintypes.HMONITOR
+        u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+        u32.GetMonitorInfoW.restype = wintypes.BOOL
+        _user32 = u32
+    except Exception:
+        _user32 = None
+
+    try:
+        dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwm.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        _dwmapi = dwm
+    except Exception:
+        _dwmapi = None
+    return _user32, _dwmapi
+
+
+def resolve_win32_top_hwnd(tw: tk.Toplevel) -> int:
     """Return the actual Win32 top-level HWND owning a Tk Toplevel (not its TkChild frame)."""
-    child_hwnd = tw.winfo_id()
-    if not child_hwnd:
+    if os.name != "nt":
         return 0
     try:
-        top_hwnd = int(ctypes.windll.user32.GetAncestor(child_hwnd, _GA_ROOT))
+        child_hwnd = int(tw.winfo_id())
+    except tk.TclError:
+        return 0
+    if not child_hwnd:
+        return 0
+    u32, _dwm = _init_win32_apis()
+    if u32 is None:
+        return child_hwnd
+    try:
+        top_hwnd = int(u32.GetAncestor(child_hwnd, _GA_ROOT))
         return top_hwnd or child_hwnd
     except Exception:
         return child_hwnd
 
 
-def _apply_native_win32_chrome(tw: tk.Toplevel) -> bool:
+def apply_win32_popup_chrome(tw: tk.Toplevel, *, click_through: bool = False) -> bool:
     """
-    Apply native Windows extended styles (no-activate, tool-window, click-through)
-    plus Windows 11 DWM small rounded corners and drop shadow on the real top-level HWND.
+    Apply non-activating Win32 extended styles (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`,
+    plus `WS_EX_TRANSPARENT` when `click_through=True`) and Windows 11 DWM small rounded
+    corners + border to the real top-level HWND of `tw`.
 
-    Returns True when Windows 11 DWM rounded border succeeded (so the inner Tk
-    highlight border can be disabled to avoid double-drawn square corners).
+    Never mutates the shared `"TkTopLevel"` window class style globally.
+    Returns True when Windows 11 DWM rounded corners succeeded.
     """
     if os.name != "nt":
         return False
+    u32, dwm = _init_win32_apis()
+    if u32 is None:
+        return False
+    hwnd = resolve_win32_top_hwnd(tw)
+    if not hwnd:
+        return False
+
     try:
-        hwnd = _resolve_win32_top_hwnd(tw)
-        if not hwnd:
-            return False
-        user32 = ctypes.windll.user32
-        ex_style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-        ex_style |= _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW | _WS_EX_TRANSPARENT
-        user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex_style)
+        ex_style = int(u32.GetWindowLongW(hwnd, _GWL_EXSTYLE))
+        flags = _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
+        if click_through:
+            flags |= _WS_EX_TRANSPARENT
+        if (ex_style & flags) != flags:
+            u32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex_style | flags)
+            u32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
     except Exception:
         return False
 
-    dwm_rounded = False
+    if dwm is None:
+        return False
     try:
-        dwmapi = ctypes.windll.dwmapi
         pref = ctypes.c_int(_DWMWCP_ROUNDSMALL)
-        hr = dwmapi.DwmSetWindowAttribute(
-            hwnd,
-            _DWMWA_WINDOW_CORNER_PREFERENCE,
-            ctypes.byref(pref),
-            ctypes.sizeof(pref),
+        hr = int(
+            dwm.DwmSetWindowAttribute(
+                hwnd,
+                _DWMWA_WINDOW_CORNER_PREFERENCE,
+                ctypes.byref(pref),
+                ctypes.sizeof(pref),
+            )
         )
         if hr == 0:
-            dwm_rounded = True
             border = ctypes.c_uint32(_DWM_BORDER_COLORREF)
-            dwmapi.DwmSetWindowAttribute(
+            dwm.DwmSetWindowAttribute(
                 hwnd,
                 _DWMWA_BORDER_COLOR,
                 ctypes.byref(border),
                 ctypes.sizeof(border),
             )
+            return True
     except Exception:
-        dwm_rounded = False
+        pass
+    return False
 
-    if not dwm_rounded:
-        try:
-            user32 = ctypes.windll.user32
-            get_cls = getattr(user32, "GetClassLongPtrW", user32.GetClassLongW)
-            set_cls = getattr(user32, "SetClassLongPtrW", user32.SetClassLongW)
-            cls_style = get_cls(hwnd, _GCL_STYLE)
-            if not (cls_style & _CS_DROPSHADOW):
-                set_cls(hwnd, _GCL_STYLE, cls_style | _CS_DROPSHADOW)
-        except Exception:
-            pass
 
-    return dwm_rounded
+def get_monitor_work_area(widget: tk.Misc, x: int, y: int) -> tuple[int, int, int, int]:
+    """
+    Return `(left, top, right, bottom)` usable work area for the monitor containing `(x, y)`.
+    Properly handles secondary monitors with negative or offset coordinates on Windows.
+    """
+    if os.name == "nt":
+        u32, _dwm = _init_win32_apis()
+        if u32 is not None:
+            try:
+                pt = wintypes.POINT(int(x), int(y))
+                hmon = u32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
+                if hmon:
+                    info = _MONITORINFO()
+                    info.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if u32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                        rc = info.rcWork
+                        if rc.right > rc.left and rc.bottom > rc.top:
+                            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+            except Exception:
+                pass
+    try:
+        return 0, 0, int(widget.winfo_screenwidth()), int(widget.winfo_screenheight()) - 40
+    except tk.TclError:
+        return 0, 0, 1920, 1040
 
 
 def _parse_tooltip_payload(
@@ -146,7 +255,6 @@ class _TooltipController:
         self._root = root
         self._win: tk.Toplevel | None = None
         self._frame: tk.Frame | None = None
-        self._row_top: tk.Frame | None = None
         self._lbl_title: tk.Label | None = None
         self._lbl_shortcut: tk.Label | None = None
         self._lbl_detail: tk.Label | None = None
@@ -266,13 +374,12 @@ class _TooltipController:
         )
 
         tw.update_idletasks()
-        self._dwm_rounded = _apply_native_win32_chrome(tw)
+        self._dwm_rounded = apply_win32_popup_chrome(tw, click_through=True)
         if self._dwm_rounded:
             frame.configure(highlightthickness=0)
 
         self._win = tw
         self._frame = frame
-        self._row_top = row_top
         self._lbl_title = lbl_title
         self._lbl_shortcut = lbl_shortcut
         self._lbl_detail = lbl_detail
@@ -383,8 +490,6 @@ class _TooltipController:
         tw.update_idletasks()
         req_w = tw.winfo_reqwidth()
         req_h = tw.winfo_reqheight()
-        scr_w = tw.winfo_screenwidth()
-        scr_h = tw.winfo_screenheight()
 
         if anchor is not None:
             try:
@@ -394,10 +499,11 @@ class _TooltipController:
                 ah = anchor.winfo_height()
             except tk.TclError:
                 return
+            mon_l, mon_t, mon_r, mon_b = get_monitor_work_area(tw, ax + aw // 2, ay + ah // 2)
             pos_x = ax + max(0, (aw - req_w) // 2)
             pos_y = ay + ah + 6
-            if pos_y + req_h + 44 > scr_h:
-                pos_y = max(8, ay - req_h - 6)
+            if pos_y + req_h + 6 > mon_b:
+                pos_y = max(mon_t + 6, ay - req_h - 6)
         else:
             px, py = x, y
             if px is None or py is None:
@@ -405,14 +511,16 @@ class _TooltipController:
                     px, py = self._root.winfo_pointerxy()
                 except tk.TclError:
                     return
+            mon_l, mon_t, mon_r, mon_b = get_monitor_work_area(tw, px, py)
             pos_x = px + 12
             pos_y = py + 18
-            if pos_y + req_h + 44 > scr_h:
-                pos_y = max(8, py - req_h - 12)
+            if pos_y + req_h + 6 > mon_b:
+                pos_y = max(mon_t + 6, py - req_h - 12)
 
-        if pos_x + req_w + 8 > scr_w:
-            pos_x = max(8, scr_w - req_w - 8)
-        pos_x = max(8, pos_x)
+        if pos_x + req_w + 6 > mon_r:
+            pos_x = mon_r - req_w - 6
+        pos_x = max(mon_l + 6, pos_x)
+        pos_y = max(mon_t + 6, pos_y)
 
         tw.geometry(f"+{pos_x}+{pos_y}")
         tw.deiconify()
@@ -440,13 +548,13 @@ class _TooltipController:
                 pass
 
 
-def _get_controller(widget: tk.Misc) -> _TooltipController | None:
+def _get_controller(widget: tk.Misc, *, create: bool = True) -> _TooltipController | None:
     try:
         root = widget.winfo_toplevel()
     except tk.TclError:
         return None
     ctrl = getattr(root, "_native_tooltip_ctrl", None)
-    if ctrl is None:
+    if ctrl is None and create:
         ctrl = _TooltipController(root)
         setattr(root, "_native_tooltip_ctrl", ctrl)
     return ctrl
@@ -454,7 +562,7 @@ def _get_controller(widget: tk.Misc) -> _TooltipController | None:
 
 def hide_active_tooltip(widget: tk.Misc) -> None:
     """Immediately hide whichever native tooltip is currently active for `widget`'s window."""
-    ctrl = _get_controller(widget)
+    ctrl = _get_controller(widget, create=False)
     if ctrl is not None:
         ctrl.hide()
 
@@ -485,7 +593,7 @@ class NativeTooltip:
         y: int | None = None,
         anchor: tk.Widget | None = None,
     ) -> None:
-        ctrl = _get_controller(self.widget)
+        ctrl = _get_controller(self.widget, create=True)
         if ctrl is None:
             return
 
@@ -503,7 +611,7 @@ class NativeTooltip:
         )
 
     def hide(self) -> None:
-        ctrl = _get_controller(self.widget)
+        ctrl = _get_controller(self.widget, create=False)
         if ctrl is not None:
             ctrl.hide(owner=self)
 

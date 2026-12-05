@@ -18,7 +18,6 @@ from ..config import (
     C_SUCCESS_BG,
     C_SURFACE_SUBTLE,
     C_TEXT_MUTED,
-    C_TEXT_PRIMARY,
     C_WARNING,
     C_WARNING_BG,
     FONT_UI_BODY,

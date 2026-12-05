@@ -27,13 +27,6 @@ def _parse_xml_with_comments(xml_text: str) -> ET.Element:
     return ET.fromstring(xml_text, parser=parser)
 
 
-def upgrade_customui_namespace(xml_content: str, target_ns: str = OFFICE_2010_NS) -> str:
-    """Upgrade Office 2007 customUI namespace (2006/01) to Office 2010+ customUI14 (2009/07)."""
-    if not xml_content or OFFICE_2007_NS not in xml_content:
-        return xml_content
-    return xml_content.replace(OFFICE_2007_NS, target_ns)
-
-
 def _collect_prefixed_namespaces(xml_content: str) -> dict[str, str]:
     """Return `prefix -> uri` declarations (e.g. `xmlns:x` used by idQ) that ElementTree drops."""
     found: dict[str, str] = {}

@@ -15,9 +15,7 @@ from PIL import Image, ImageTk
 from ..config import (
     C_ACCENT,
     C_BG_CARD,
-    C_BG_WINDOW,
     C_BORDER,
-    C_BORDER_HOVER,
     C_CHIP_BG,
     C_CHIP_HOVER,
     C_DANGER,
@@ -29,7 +27,6 @@ from ..config import (
     C_TEXT_DISABLED,
     C_TEXT_MUTED,
     C_TEXT_PRIMARY,
-    C_TEXT_SECONDARY,
     C_WARNING,
     C_WARNING_BG,
     FONT_UI_BODY,
@@ -42,6 +39,8 @@ from ..core.ribbon_preview import PvColumn, PvControl, PvGroup, PvRibbon, PvRow,
 from .icons import UIIconVault
 from .tooltip import NativeTooltip
 from .widgets import create_studio_button, set_window_redraw
+
+_UNSET = object()
 
 ROW_H = 22  # one normal-size control row; Office stacks 3 rows per column
 BAND_H = ROW_H * 3 + 8
@@ -323,7 +322,6 @@ class LivePreviewPane(tk.Frame):
                 "Apply Template →",
             ),
         )
-        self._onboarding_cards: dict[str, tk.Frame] = {}
         for idx, (action_key, icon_key, title, desc, cta_text) in enumerate(card_specs):
             card = tk.Frame(
                 cards,
@@ -392,7 +390,6 @@ class LivePreviewPane(tk.Frame):
                 w.bind("<Enter>", _enter, add="+")
                 w.bind("<Leave>", _leave, add="+")
                 w.bind("<Button-1>", _click, add="+")
-            self._onboarding_cards[action_key] = card
 
         cards.rowconfigure(0, weight=1)
 
@@ -507,16 +504,17 @@ class LivePreviewPane(tk.Frame):
         host_label: str = "Excel",
         *,
         has_document: bool = True,
-        selected_key: str | None = None,
+        selected_key: str | None | object = _UNSET,
         preserved_tags: list[str] | None = None,
         recent_files: list[str] | None = None,
     ) -> None:
         """Render Hero, Onboarding, or active Interactive Ribbon Canvas."""
         self._custom_images = custom_images or {}
+        self._evict_stale_custom_photos()
         self._host_label = host_label or "Excel"
         self._preserved_tags = list(preserved_tags or ())
-        if selected_key is not None:
-            self._selected_key = selected_key
+        if selected_key is not _UNSET:
+            self._selected_key = selected_key  # type: ignore[assignment]
 
         if not has_document:
             self._shown = None
@@ -683,6 +681,17 @@ class LivePreviewPane(tk.Frame):
                 ),
             )
 
+    def _pointer_in_widgets(self, widgets) -> bool:
+        try:
+            px, py = self.winfo_pointerxy()
+            target = self.winfo_containing(px, py)
+        except (tk.TclError, KeyError):
+            return False
+        if target is None:
+            return False
+        t_str = str(target)
+        return any(target is w or t_str.startswith(f"{w}.") for w in widgets)
+
     def _bind_slot_events(self, widgets, state: dict, on_click=None) -> None:
         tip = self._tooltip
         for w in widgets:
@@ -691,7 +700,11 @@ class LivePreviewPane(tk.Frame):
                 lambda e, s=state: tip.schedule(s["tip"], x=e.x_root, y=e.y_root) if s["tip"] else None,
                 add="+",
             )
-            w.bind("<Leave>", lambda _e: tip.hide(), add="+")
+            w.bind(
+                "<Leave>",
+                lambda _e, ws=widgets: None if self._pointer_in_widgets(ws) else tip.hide(),
+                add="+",
+            )
             w.bind("<ButtonPress>", lambda _e: tip.hide(), add="+")
             w.bind(
                 "<Button-1>",
@@ -728,7 +741,7 @@ class LivePreviewPane(tk.Frame):
 
     def _make_group_slot(self) -> dict:
         box = tk.Frame(
-            self.preview_band, bg=_BG, highlightbackground="#e2e8f0", highlightthickness=1, padx=4, pady=1
+            self.preview_band, bg=_BG, highlightbackground="#e2e8f0", highlightthickness=2, padx=4, pady=1
         )
         content = tk.Frame(box, bg=_BG)
         content.pack(side="top", fill="both", expand=True)
@@ -797,7 +810,7 @@ class LivePreviewPane(tk.Frame):
         sep_state = {"tag": "separator", "key": "", "tip": "", "cursor": ""}
         self._bind_slot_events([sep], sep_state)
 
-        col = tk.Frame(content, bg=_BG, highlightbackground=_BG, highlightthickness=1, padx=5, pady=2)
+        col = tk.Frame(content, bg=_BG, highlightbackground=_BG, highlightthickness=2, padx=4, pady=1)
         large_img = tk.Label(col, bg=_BG)
         large_lbl = tk.Label(col, bg=_BG, wraplength=LARGE_LABEL_WRAP, justify="center")
         large_state = {"tag": "", "key": "", "tip": "", "cursor": ""}
@@ -827,7 +840,7 @@ class LivePreviewPane(tk.Frame):
         }
 
     def _make_ctrl_slot(self, parent: tk.Frame) -> dict:
-        frame = tk.Frame(parent, bg=_BG, highlightbackground=_BG, highlightthickness=1, padx=4, pady=1)
+        frame = tk.Frame(parent, bg=_BG, highlightbackground=_BG, highlightthickness=2, padx=3, pady=0)
         img = tk.Label(frame, bg=_BG)
         lbl = tk.Label(frame, bg=_BG)
         field_box = tk.Frame(frame, bg=_BG, highlightbackground=C_BORDER, highlightthickness=1, height=18)
@@ -851,27 +864,37 @@ class LivePreviewPane(tk.Frame):
         return slot
 
     # ------------------------------------------------------------------ rendering
-    def _register_highlight_target(self, key: str, frame: tk.Frame, rest_bg: str, rest_border: str) -> None:
+    def _register_highlight_target(
+        self,
+        key: str,
+        frame: tk.Frame,
+        rest_bg: str,
+        rest_border: str,
+        extra_widgets: tuple[tk.Widget, ...] = (),
+    ) -> None:
         if not key:
             return
-        self._slot_highlights.setdefault(key, []).append((frame, rest_bg, rest_border))
+        self._slot_highlights.setdefault(key, []).append((frame, rest_bg, rest_border, extra_widgets))
 
     def _apply_selection_highlights(self) -> None:
         sel = self._selected_key
         for key, targets in self._slot_highlights.items():
             active = bool(sel and key == sel)
-            for frame, rest_bg, rest_border in targets:
+            for frame, rest_bg, rest_border, extra_widgets in targets:
                 try:
                     if not frame.winfo_exists():
                         continue
+                    target_bg = C_RADIO_SELECTED_BG if active else rest_bg
                     frame.configure(
                         highlightbackground=C_ACCENT if active else rest_border,
-                        highlightthickness=2 if active else 1,
-                        bg=C_RADIO_SELECTED_BG if active else rest_bg,
+                        bg=target_bg,
                     )
                     for child in frame.winfo_children():
                         if isinstance(child, tk.Label):
-                            child.configure(bg=C_RADIO_SELECTED_BG if active else rest_bg)
+                            child.configure(bg=target_bg)
+                    for ew in extra_widgets:
+                        if ew.winfo_exists():
+                            ew.configure(bg=target_bg)
                 except tk.TclError:
                     pass
 
@@ -1045,7 +1068,7 @@ class LivePreviewPane(tk.Frame):
         self._set_slot_meta(
             slot, [box, content, lbl, label_row], "group", group.key, f"Group '{title}'\nClick to edit properties"
         )
-        self._register_highlight_target(group.key, box, bg, "#e2e8f0")
+        self._register_highlight_target(group.key, box, bg, "#e2e8f0", (label_row, lbl))
         return _pack_ordered(box, prev_box, self.preview_band, side="left", fill="y", padx=(0, 4))
 
     def _render_column(
@@ -1244,13 +1267,23 @@ class LivePreviewPane(tk.Frame):
                 return self._vault_photo(key, size, ctrl.enabled)
         return self._type_icon(ctrl, size) or self._vault_photo("button", size, ctrl.enabled)
 
+    def _evict_stale_custom_photos(self) -> None:
+        valid = {(icon_id, hash(data)) for icon_id, data in self._custom_images.items()}
+        stale = [
+            k for k in self._photo_cache if k[0] == "custom" and (k[1], k[4]) not in valid
+        ]
+        for k in stale:
+            self._photo_cache.pop(k, None)
+
     def _vault_photo(self, key: str, size: int, enabled: bool = True):
         cache_key = ("vault", key, size, enabled)
         if cache_key not in self._photo_cache:
             img = UIIconVault.get_images(size).get(key)
             if img is None:
                 return None
-            self._photo_cache[cache_key] = ImageTk.PhotoImage(_faded(img) if not enabled else img)
+            self._photo_cache[cache_key] = ImageTk.PhotoImage(
+                _faded(img) if not enabled else img, master=self
+            )
         return self._photo_cache[cache_key]
 
     def _custom_photo(self, icon_id: str, size: int, enabled: bool):
@@ -1264,7 +1297,9 @@ class LivePreviewPane(tk.Frame):
             except Exception:
                 return None
             img = img.resize((size, size), Image.Resampling.LANCZOS)
-            self._photo_cache[cache_key] = ImageTk.PhotoImage(_faded(img) if not enabled else img)
+            self._photo_cache[cache_key] = ImageTk.PhotoImage(
+                _faded(img) if not enabled else img, master=self
+            )
         return self._photo_cache[cache_key]
 
 

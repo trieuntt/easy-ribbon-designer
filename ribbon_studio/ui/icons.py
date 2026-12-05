@@ -66,7 +66,12 @@ class UIIconVault:
         master=None,
     ) -> dict:
         photos = cache.get(size)
-        active_root = master if master is not None else getattr(tk, "_default_root", None)
+        if master is not None and hasattr(master, "_root"):
+            active_root = master._root()
+        elif master is not None:
+            active_root = master
+        else:
+            active_root = getattr(tk, "_default_root", None)
         cache_valid = photos is not None and root_cache.get(size) is active_root
         if cache_valid and photos:
             try:

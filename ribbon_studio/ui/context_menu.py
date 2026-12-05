@@ -10,7 +10,14 @@ from ..config import C_BG_CARD, C_TEXT_PRIMARY, C_TREE_SEL_BG, C_TREE_SEL_FG
 from .tooltip import hide_active_tooltip
 
 
-def _make_menu(parent, relief: str | None = None) -> tk.Menu:
+def _make_menu(studio, relief: str | None = None) -> tk.Menu:
+    prev = getattr(studio, "_active_ctx_menu", None)
+    if prev is not None:
+        try:
+            if prev.winfo_exists():
+                prev.destroy()
+        except tk.TclError:
+            pass
     opts = {
         "tearoff": False,
         "bg": C_BG_CARD,
@@ -22,7 +29,9 @@ def _make_menu(parent, relief: str | None = None) -> tk.Menu:
     }
     if relief:
         opts["relief"] = relief
-    return tk.Menu(parent, **opts)
+    menu = tk.Menu(studio.tree, **opts)
+    studio._active_ctx_menu = menu
+    return menu
 
 
 def _select_row_for_menu(studio, item_id: str) -> None:
@@ -44,15 +53,11 @@ def _select_row_for_menu(studio, item_id: str) -> None:
         studio._flush_inspector_edits()
     tags = tree.item(item_id, "tags")
     studio.selected_node = studio._node_map.get(item_id)
-    if hasattr(studio, "_update_action_glyphs"):
-        studio._update_action_glyphs()
     if hasattr(studio, "properties_inspector"):
         if studio.selected_node is not None:
             studio.properties_inspector.refresh()
-        elif "file" in tags:
+        elif "file" in tags or "document" in tags:
             studio.properties_inspector.set_file_selected(True)
-        elif "document" in tags:
-            studio.properties_inspector.set_document_selected(True)
         elif "preserved" in tags:
             block = next((t.split(":", 1)[1] for t in tags if t.startswith("preserved:")), "preserved")
             studio.properties_inspector.set_preserved_block(block)
@@ -66,8 +71,7 @@ def show_document_context_menu(studio, x_root: int, y_root: int) -> None:
     hide_active_tooltip(studio)
     has_doc = studio.work_copy is not None
     doc_state = "normal" if has_doc else "disabled"
-    menu = _make_menu(studio.tree, relief="flat")
-    studio._active_ctx_menu = menu
+    menu = _make_menu(studio, relief="flat")
     menu.add_command(
         label="Open...",
         image=studio.ui_icons["open_file"],
@@ -166,16 +170,14 @@ def show_tree_context_menu(studio, event) -> None:
     dropdown_menu = getattr(studio, "_flat_dropdown_menu", None)
     if dropdown_menu is not None:
         dropdown_menu.close()
-    if hasattr(studio, "_clear_tree_hover"):
-        studio._clear_tree_hover()
+    if hasattr(studio, "explorer_pane") and hasattr(studio.explorer_pane, "_on_leave"):
+        studio.explorer_pane._on_leave()
     item_id = studio.tree.identify_row(event.y)
     if not item_id:
         studio.tree.selection_set(())
         studio.tree.focus("")
         studio.tree.focus_set()
         studio.selected_node = None
-        if hasattr(studio, "_update_action_glyphs"):
-            studio._update_action_glyphs()
         if hasattr(studio, "properties_inspector"):
             studio.properties_inspector.set_preserved_block(None)
         show_document_context_menu(studio, event.x_root, event.y_root)
@@ -195,8 +197,6 @@ def show_tree_context_menu(studio, event) -> None:
             studio.tree.focus("")
             studio.tree.focus_set()
             studio.selected_node = None
-            if hasattr(studio, "_update_action_glyphs"):
-                studio._update_action_glyphs()
             if hasattr(studio, "properties_inspector"):
                 studio.properties_inspector.set_preserved_block(None)
         show_document_context_menu(studio, event.x_root, event.y_root)
@@ -205,8 +205,7 @@ def show_tree_context_menu(studio, event) -> None:
 
     if "preserved" in tags:
         hide_active_tooltip(studio)
-        menu = _make_menu(studio.tree, relief="flat")
-        studio._active_ctx_menu = menu
+        menu = _make_menu(studio, relief="flat")
         if hasattr(studio, "on_export_xml_file"):
             menu.add_command(
                 label="Export XML File...",
@@ -223,8 +222,7 @@ def show_tree_context_menu(studio, event) -> None:
 
     hide_active_tooltip(studio)
 
-    menu = _make_menu(studio.tree, relief="flat")
-    studio._active_ctx_menu = menu
+    menu = _make_menu(studio, relief="flat")
     builtin_tab = node.node_type == "tab" and "idMso" in node.attributes
 
     if node.node_type == "tab":
@@ -306,6 +304,7 @@ def show_tree_context_menu(studio, event) -> None:
             image=studio.ui_icons["copy"],
             compound="left",
             accelerator="Ctrl+C",
+            state="disabled" if builtin_tab else "normal",
             command=studio.on_copy_node,
         )
         has_clip = getattr(studio, "_clipboard_node", None) is not None

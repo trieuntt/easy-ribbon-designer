@@ -56,7 +56,6 @@ from .work_copy import (
     create_session_backup,
     create_work_copy,
     default_backup_dir,
-    default_output_path,
     find_leftover_work_copy,
     is_work_copy_path,
     list_session_backups,
@@ -65,7 +64,6 @@ from .xml_engine import (
     format_xml_string,
     model_to_xml,
     strip_xml_namespace,
-    upgrade_customui_namespace,
     xml_to_model,
 )
 
@@ -118,13 +116,11 @@ __all__ = [
     "create_session_backup",
     "create_work_copy",
     "default_backup_dir",
-    "default_output_path",
     "find_leftover_work_copy",
     "is_work_copy_path",
     "list_session_backups",
     "format_xml_string",
     "model_to_xml",
     "strip_xml_namespace",
-    "upgrade_customui_namespace",
     "xml_to_model",
 ]

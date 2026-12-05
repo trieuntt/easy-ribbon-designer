@@ -1,14 +1,13 @@
 """
-Modal dialogs for custom PNG icon management, built-in Office tab settings,
-dropdown item editing, imageMso search, and inline text prompts.
+Modal dialogs for new Ribbon elements, dropdown item editing, imageMso search,
+VBA stub preview, and inline text prompts.
 """
 
 from dataclasses import dataclass
-from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
 from ..config import (
     C_BG_CARD,
@@ -24,9 +23,6 @@ from ..config import (
     C_TREE_SEL_BG,
     C_TREE_SEL_FG,
     FONT_UI_BODY,
-    FONT_UI_BODY_BOLD,
-    FONT_UI_HEADING,
-    FONT_UI_TITLE,
     FONT_UI_TREE,
 )
 from ..constants import COMMON_ICONS
@@ -52,8 +48,6 @@ from .widgets import (
     create_studio_button,
     set_flat_box_error,
 )
-
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _collect_tree_ids(node: RibbonNode) -> set[str]:
@@ -363,162 +357,6 @@ def prompt_label_id_dialog(
     return dlg.result
 
 
-class CustomIconManagerDialog(tk.Toplevel):
-    """Modal dialog allowing adding, viewing, and managing custom PNG icons."""
-
-    def __init__(self, master):
-        super().__init__(master)
-        self.withdraw()
-        self.studio = master
-        self.title("Manage Custom Icons")
-        self.configure(bg=C_BG_WINDOW)
-        self.minsize(440, 360)
-
-        card = tk.Frame(
-            self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=14, pady=12
-        )
-        card.pack(fill="both", expand=True, padx=12, pady=12)
-
-        tk.Label(
-            card,
-            text="Embedded Custom PNG Icons (customUI/images/):",
-            font=("Segoe UI", 10, "bold"),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-        ).pack(anchor="w", pady=(0, 4))
-
-        tk.Label(
-            card,
-            text="PNG files with alpha transparency are embedded into the Office package on Save.\nRecommended sizes: 32x32 px for Large buttons, 16x16 px for Normal buttons.",
-            font=("Segoe UI", 9),
-            bg=C_BG_CARD,
-            fg=C_TEXT_MUTED,
-            justify="left",
-            wraplength=480,  # 540px dialog minus margins: never clipped sideways
-        ).pack(anchor="w", pady=(0, 8))
-
-        list_frame = tk.Frame(card, bg=C_BG_CARD)
-        list_frame.pack(fill="both", expand=True, pady=(0, 10))
-
-        self.listbox = tk.Listbox(
-            list_frame,
-            font=("Segoe UI", 10),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-            selectbackground=C_TREE_SEL_BG,
-            selectforeground=C_TREE_SEL_FG,
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            activestyle="none",
-        )
-        sb = ttk.Scrollbar(
-            list_frame, orient="vertical", command=self.listbox.yview, style="Vertical.TScrollbar"
-        )
-        self.listbox.configure(yscrollcommand=sb.set)
-        bind_flat_listbox_container(list_frame, self.listbox)
-
-        self.listbox.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        # Packed before the list so the list (not the buttons) shrinks when space runs out.
-        btn_bar = tk.Frame(card, bg=C_BG_CARD)
-        btn_bar.pack(side="bottom", fill="x", before=list_frame)
-
-        btn_add = create_studio_button(
-            btn_bar,
-            "Import PNG...",
-            self.on_add_png,
-            primary=True,
-        )
-        btn_add.pack(side="left", padx=(0, 6))
-
-        btn_del = create_studio_button(
-            btn_bar,
-            "Delete Icon",
-            self.on_delete_icon,
-        )
-        btn_del.pack(side="left")
-
-        self._lbl_status = tk.Label(
-            btn_bar, text="", font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_SUCCESS, anchor="w"
-        )
-        self._lbl_status.pack(side="left", fill="x", expand=True, padx=(10, 6))
-
-        btn_close = create_studio_button(
-            btn_bar,
-            "Close",
-            self.destroy,
-        )
-        btn_close.pack(side="right")
-
-        self.refresh_list()
-        self.update_idletasks()
-        center_modal(self, 540, 480, resizable=True)
-
-    def refresh_list(self):
-        self.listbox.delete(0, tk.END)
-        for icon_id, data in sorted(self.studio.custom_icons.items()):
-            size_kb = len(data) / 1024
-            self.listbox.insert(tk.END, f"{icon_id}  ({size_kb:.1f} KB)")
-
-    def on_add_png(self):
-        p = filedialog.askopenfilename(
-            parent=self,
-            title="Select PNG Image",
-            filetypes=[("PNG Images", "*.png"), ("All Files", "*.*")],
-        )
-        if not p:
-            return
-
-        stem = Path(p).stem
-        default_id = safe_xml_id(stem, prefix="img")
-        icon_id = prompt_text_dialog(
-            self, "Icon ID", "Enter unique ID for this image (image attribute):", default_id
-        )
-        if not icon_id:
-            return
-
-        icon_id = safe_xml_id(icon_id)
-        if icon_id in self.studio.custom_icons:
-            replace = messagebox.askyesno(
-                "Duplicate Icon ID",
-                f"A custom icon with ID '{icon_id}' already exists.\n\n"
-                "Do you want to overwrite it with the new PNG image?",
-                icon="warning",
-                default="no",
-                parent=self,
-            )
-            if not replace:
-                return
-        with open(p, "rb") as f:
-            data = f.read()
-        if not data.startswith(_PNG_SIGNATURE):
-            messagebox.showerror(
-                "Not a PNG Image",
-                f"'{Path(p).name}' is not a PNG file.\n"
-                "Office custom icons are stored as PNG - please convert it to PNG first.",
-                parent=self,
-            )
-            return
-
-        self.studio.register_custom_icon(icon_id, data)
-        self.refresh_list()
-        self._lbl_status.config(text=f"Imported '{icon_id}'", fg=C_SUCCESS)
-
-    def on_delete_icon(self):
-        sel = self.listbox.curselection()
-        if not sel:
-            messagebox.showwarning("Notice", "Please select an icon to delete.")
-            return
-
-        line = self.listbox.get(sel[0])
-        icon_id = line.split()[0]
-        if messagebox.askyesno("Confirm Delete", f"Delete custom icon: '{icon_id}'?"):
-            self.studio.remove_custom_icon(icon_id)
-            self.refresh_list()
-
-
 class DropdownItemsDialog(tk.Toplevel):
     """Modal dialog allowing rapid editing of items within a `<dropDown>` control."""
 
@@ -672,7 +510,7 @@ class IconPickerDialog(tk.Toplevel):
         search_card.pack(side="top", fill="x", pady=(0, 4))
         self._search_card = search_card
 
-        self._search_icon = UIIconVault.get_photos(16)["search"]
+        self._search_icon = UIIconVault.get_photos(16, master=self)["search"]
         tk.Label(search_card, image=self._search_icon, bg=C_BG_CARD).pack(
             side="left", padx=(0, 6)
         )
