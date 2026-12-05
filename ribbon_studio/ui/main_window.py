@@ -14,24 +14,29 @@ from tkinter import filedialog, messagebox, ttk
 
 from ..config import (
     C_ACCENT,
+    C_BG_CARD,
     C_BG_WINDOW,
     C_BORDER,
     C_BORDER_HOVER,
     C_CHIP_BG,
     C_CHIP_HOVER,
     C_DANGER,
+    C_RADIO_SELECTED_BG,
     C_SUCCESS_BG,
     C_SUCCESS_TEXT,
     C_SURFACE_SUBTLE,
     C_TEXT_MUTED,
+    C_TEXT_PRIMARY,
     C_TEXT_SECONDARY,
     C_TREE_BG,
     C_TREE_FG,
+    C_TREE_HOVER_BG,
     C_TREE_SEL_BG,
     C_TREE_SEL_FG,
     C_WARNING_BG,
     C_WARNING_TEXT,
     FONT_UI_BODY,
+    FONT_UI_BODY_BOLD,
     FONT_UI_CAPTION,
     FONT_UI_CAPTION_BOLD,
     FONT_UI_TREE,
@@ -329,10 +334,173 @@ class RibbonDesignerStudio(tk.Tk):
         self.main_container = tk.Frame(self, bg=C_BG_WINDOW, padx=12, pady=0)
         self.main_container.pack(fill="both", expand=True)
 
+        self._build_status_bar()
+        self._build_welcome_screen()
+
+        self.studio_body = tk.Frame(self.main_container, bg=C_BG_WINDOW)
         self._build_command_bar()
         self._build_top_ribbon_canvas()
         self._build_bottom_workspace()
-        self._build_status_bar()
+
+    def _build_welcome_screen(self) -> None:
+        """Minimal Single-Column Welcome Studio shown when no document is open (zero dead voids)."""
+        self.welcome_frame = tk.Frame(self.main_container, bg=C_BG_WINDOW)
+
+        card = tk.Frame(
+            self.welcome_frame,
+            bg=C_BG_CARD,
+            highlightbackground=C_BORDER,
+            highlightthickness=1,
+            padx=40,
+            pady=32,
+        )
+        card.place(relx=0.5, rely=0.47, anchor="center", width=660)
+
+        # Header emblem + title
+        self._welcome_icons_32 = UIIconVault.get_photos(32, master=self)
+        top = tk.Frame(card, bg=C_BG_CARD)
+        top.pack(fill="x")
+        tk.Label(
+            top,
+            image=self._welcome_icons_32.get("office_excel", ""),
+            bg=C_BG_CARD,
+        ).pack(side="left", padx=(0, 12))
+
+        title_col = tk.Frame(top, bg=C_BG_CARD)
+        title_col.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            title_col,
+            text=f"{__app_name__}",
+            font=("Segoe UI", 17, "bold"),
+            bg=C_BG_CARD,
+            fg=C_TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            title_col,
+            text="Design custom Excel, Word & PowerPoint ribbons visually — zero XML coding required.",
+            font=("Segoe UI", 10),
+            bg=C_BG_CARD,
+            fg=C_TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        # Primary CTA row
+        cta_row = tk.Frame(card, bg=C_BG_CARD, pady=18)
+        cta_row.pack(fill="x")
+        self._welcome_open_btn = create_studio_button(
+            cta_row,
+            "Open Office File...  (Ctrl+O)",
+            self.on_open_file,
+            primary=True,
+        )
+        self._welcome_open_btn.pack(side="left")
+
+        # Recent Documents section
+        self._welcome_recents_wrap = tk.Frame(card, bg=C_BG_CARD)
+        self._welcome_recents_wrap.pack(fill="x", pady=(0, 14))
+
+        # Subtle divider + 3-step workflow strip
+        tk.Frame(card, bg=C_BORDER, height=1).pack(fill="x", pady=(4, 14))
+        steps_row = tk.Frame(card, bg=C_BG_CARD)
+        steps_row.pack(fill="x")
+        step_specs = (
+            ("1. Open Document", "Supports .xlsm, .docx, .pptx with safe working copy"),
+            ("2. Design Visually", "Click directly on the Ribbon to add tabs, icons & controls"),
+            ("3. Link VBA & Test", "Scan macros, fix signatures & test in Office (F9)"),
+        )
+        for idx, (st_title, st_desc) in enumerate(step_specs):
+            col = tk.Frame(steps_row, bg=C_SURFACE_SUBTLE, padx=10, pady=8)
+            col.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
+            steps_row.columnconfigure(idx, weight=1, uniform="welcome_step")
+            tk.Label(
+                col, text=st_title, font=FONT_UI_BODY_BOLD, bg=C_SURFACE_SUBTLE, fg=C_ACCENT, anchor="w"
+            ).pack(fill="x")
+            tk.Label(
+                col,
+                text=st_desc,
+                font=FONT_UI_CAPTION,
+                bg=C_SURFACE_SUBTLE,
+                fg=C_TEXT_MUTED,
+                anchor="w",
+                justify="left",
+                wraplength=170,
+            ).pack(fill="x", pady=(2, 0))
+
+    def _refresh_welcome_recents(self) -> None:
+        for child in self._welcome_recents_wrap.winfo_children():
+            child.destroy()
+        recents = get_recent_files(existing_only=True)[:5]
+        if not recents:
+            return
+        tk.Label(
+            self._welcome_recents_wrap,
+            text="RECENT DOCUMENTS",
+            font=FONT_UI_CAPTION_BOLD,
+            bg=C_BG_CARD,
+            fg=C_TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        list_box = tk.Frame(
+            self._welcome_recents_wrap,
+            bg=C_BG_CARD,
+            highlightbackground=C_BORDER,
+            highlightthickness=1,
+        )
+        list_box.pack(fill="x")
+        for idx, path in enumerate(recents):
+            if idx > 0:
+                tk.Frame(list_box, bg="#eef2f7", height=1).pack(fill="x")
+            ext = os.path.splitext(path)[1].lower()
+            ico_key = (
+                "office_word" if ext.startswith((".doc", ".dot"))
+                else "office_powerpoint" if ext.startswith((".ppt", ".pot"))
+                else "office_excel"
+            )
+            row = tk.Frame(list_box, bg=C_BG_CARD, padx=10, pady=7, cursor="hand2")
+            row.pack(fill="x")
+            ico = tk.Label(row, image=self.ui_icons.get(ico_key, ""), bg=C_BG_CARD, cursor="hand2")
+            ico.pack(side="left", padx=(0, 8))
+            name_lbl = tk.Label(
+                row, text=os.path.basename(path), font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_PRIMARY, cursor="hand2"
+            )
+            name_lbl.pack(side="left")
+            dir_lbl = tk.Label(
+                row, text=os.path.dirname(path), font=FONT_UI_CAPTION, bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="e", cursor="hand2"
+            )
+            dir_lbl.pack(side="right", fill="x", expand=True, padx=(12, 0))
+            ws = (row, ico, name_lbl, dir_lbl)
+
+            def _enter(_e, items=ws):
+                for w in items:
+                    w.configure(bg=C_TREE_HOVER_BG)
+
+            def _leave(_e, items=ws):
+                for w in items:
+                    w.configure(bg=C_BG_CARD)
+
+            def _click(_e, p=path):
+                self._open_recent_file(p)
+
+            for w in ws:
+                w.bind("<Enter>", _enter, add="+")
+                w.bind("<Leave>", _leave, add="+")
+                w.bind("<Button-1>", _click, add="+")
+
+    def _sync_workspace_visibility(self) -> None:
+        has_doc = self.work_copy is not None
+        if has_doc:
+            if self.welcome_frame.winfo_manager():
+                self.welcome_frame.pack_forget()
+            if not self.studio_body.winfo_manager():
+                self.studio_body.pack(side="top", fill="both", expand=True)
+        else:
+            self._refresh_welcome_recents()
+            if self.studio_body.winfo_manager():
+                self.studio_body.pack_forget()
+            if not self.welcome_frame.winfo_manager():
+                self.welcome_frame.pack(side="top", fill="both", expand=True)
 
     def _build_menubar(self) -> None:
         menubar = FlatMenuBar(self)
@@ -429,16 +597,28 @@ class RibbonDesignerStudio(tk.Tk):
         m.add_command(label="Generate All VBA Callbacks...", command=self.on_generate_all_vba, **icon_opts("copy"))
 
     def _build_command_bar(self) -> None:
-        bar = tk.Frame(self.main_container, bg=C_BG_WINDOW, pady=6)
+        bar = tk.Frame(self.studio_body, bg=C_BG_WINDOW, pady=6)
         bar.pack(side="top", fill="x")
 
         self.btn_open = create_studio_button(
-            bar, "Open", self.on_open_file, variant="chip", icon=self.ui_icons["open_file"], tooltip="Open Office document (Ctrl+O)"
+            bar,
+            "Open",
+            self.on_open_file,
+            variant="chip",
+            icon=self.ui_icons["open_file"],
+            disabled_icon=self.ui_disabled_icons["open_file"],
+            tooltip="Open Office document (Ctrl+O)",
         )
         self.btn_open.pack(side="left", padx=(0, 6))
 
         self.btn_save = create_studio_button(
-            bar, "Save", self.on_save, variant="chip", icon=self.ui_icons["save"], tooltip="Save Ribbon changes into document (Ctrl+S)"
+            bar,
+            "Save",
+            self.on_save,
+            variant="chip",
+            icon=self.ui_icons["save"],
+            disabled_icon=self.ui_disabled_icons["save"],
+            tooltip="Save Ribbon changes into document (Ctrl+S)",
         )
         self.btn_save.pack(side="left", padx=(0, 10))
 
@@ -453,7 +633,13 @@ class RibbonDesignerStudio(tk.Tk):
         self.btn_redo.pack(side="left", padx=(0, 10))
 
         self.btn_test = create_studio_button(
-            bar, "Test in Office", self.on_test_in_office, variant="chip", icon=self.ui_icons["vba_scan"], tooltip="Save & launch in Microsoft Office (F9)"
+            bar,
+            "Test in Office",
+            self.on_test_in_office,
+            variant="chip",
+            icon=self.ui_icons["vba_scan"],
+            disabled_icon=self.ui_disabled_icons["vba_scan"],
+            tooltip="Save & launch in Microsoft Office (F9)",
         )
         self.btn_test.pack(side="left")
 
@@ -474,7 +660,7 @@ class RibbonDesignerStudio(tk.Tk):
 
     def _build_top_ribbon_canvas(self) -> None:
         self.ribbon_canvas = LivePreviewPane(
-            self.main_container,
+            self.studio_body,
             ui_icons=self.ui_icons,
             on_select_key=self.select_node_by_key,
             on_open_file=self.on_open_file,
@@ -489,7 +675,7 @@ class RibbonDesignerStudio(tk.Tk):
 
     def _build_bottom_workspace(self) -> None:
         self.workspace = tk.PanedWindow(
-            self.main_container,
+            self.studio_body,
             orient="horizontal",
             bg=C_BG_WINDOW,
             bd=0,
@@ -769,6 +955,7 @@ class RibbonDesignerStudio(tk.Tk):
 
     def notify_model_changed(self) -> None:
         """Single unified UI sync from `self.ribbon_model` to all Pure-GUI panes."""
+        self._sync_workspace_visibility()
         host = self._office_host()
         host_label = {"excel": "Excel", "word": "Word", "powerpoint": "PowerPoint"}[host]
         xml_str = self._serialize_current_xml()
@@ -1877,6 +2064,8 @@ class RibbonDesignerStudio(tk.Tk):
                 self.ribbon_model = RibbonNode("root", "customUI")
                 self.selected_node = None
                 self.notify_model_changed()
+                # Auto-select Document & Ribbon Settings so the right workspace is useful immediately
+                self.properties_inspector.set_file_selected(True)
                 self._mark_saved_state()
                 self.set_message(f"Loaded {filename} (No Custom Ribbon yet)", level="idle", detail=f"File: {path}")
         except Exception as exc:

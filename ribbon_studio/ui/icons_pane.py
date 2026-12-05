@@ -50,11 +50,10 @@ class CustomIconsPane(tk.Frame):
 
         self._btn_import = create_studio_button(
             bar,
-            "Import PNG...",
+            "+ Import PNG...",
             self._on_import_png,
             primary=True,
-            icon=self.studio.ui_icons.get("open_file"),
-            tooltip="Import a PNG icon (recommended 32x32 or 64x64)",
+            tooltip="Import PNG icon files (recommended 32x32 or 64x64)",
         )
         self._btn_import.pack(side="left", padx=(0, 6))
 
@@ -80,7 +79,9 @@ class CustomIconsPane(tk.Frame):
             bar,
             "Delete Icon",
             self._on_delete_selected,
-            variant="chip",
+            variant="danger_subtle",
+            icon=self.studio.ui_icons.get("delete"),
+            disabled_icon=getattr(self.studio, "ui_disabled_icons", {}).get("delete"),
             tooltip="Remove the selected PNG icon from this document",
         )
         self._btn_delete.pack(side="left")
@@ -99,17 +100,44 @@ class CustomIconsPane(tk.Frame):
         body.pack(side="top", fill="both", expand=True)
 
         self._canvas = tk.Canvas(body, bg=C_BG_CARD, bd=0, highlightthickness=0)
-        sb = ttk.Scrollbar(body, orient="vertical", command=self._canvas.yview, style="Vertical.TScrollbar")
-        self._canvas.configure(yscrollcommand=sb.set)
+        self._sb = ttk.Scrollbar(body, orient="vertical", command=self._canvas.yview, style="Vertical.TScrollbar")
+        self._canvas.configure(yscrollcommand=self._sb.set)
         self._canvas.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
 
-        self._grid_host = tk.Frame(self._canvas, bg=C_BG_CARD, padx=12, pady=12)
+        self._last_cols: int = 4
+        self._reflow_job: str | None = None
+        self._grid_host = tk.Frame(self._canvas, bg=C_BG_CARD, padx=14, pady=14)
         self._win_id = self._canvas.create_window((0, 0), window=self._grid_host, anchor="nw")
-        self._grid_host.bind("<Configure>", lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+        self._grid_host.bind("<Configure>", self._on_grid_configure)
         self._canvas.bind("<Configure>", self._on_canvas_resize)
         self._canvas.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self._grid_host.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        if self._reflow_job is not None:
+            try:
+                self.after_cancel(self._reflow_job)
+            except tk.TclError:
+                pass
+            self._reflow_job = None
+
+    def _sync_scrollbar(self) -> None:
+        bbox = self._canvas.bbox("all")
+        content_h = (bbox[3] - bbox[1]) if bbox else 0
+        view_h = self._canvas.winfo_height()
+        if view_h > 1 and content_h > view_h + 2:
+            if not self._sb.winfo_manager():
+                self._sb.pack(side="right", fill="y")
+        else:
+            if self._sb.winfo_manager():
+                self._sb.pack_forget()
+
+    def _on_grid_configure(self, _event=None) -> None:
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        self._sync_scrollbar()
 
     def _on_mousewheel(self, event) -> str | None:
         first, last = self._canvas.yview()
@@ -121,6 +149,17 @@ class CustomIconsPane(tk.Frame):
 
     def _on_canvas_resize(self, event) -> None:
         self._canvas.itemconfigure(self._win_id, width=max(1, event.width))
+        self._sync_scrollbar()
+        new_cols = max(1, (event.width - 28) // 164)
+        if new_cols != self._last_cols and self.studio.custom_icons:
+            self._last_cols = new_cols
+            if self._reflow_job is None:
+                self._reflow_job = self.after_idle(self._run_reflow)
+
+    def _run_reflow(self) -> None:
+        self._reflow_job = None
+        if self.winfo_exists():
+            self.refresh()
 
     # ------------------------------------------------------------------ model helpers
     def icon_count(self) -> int:
@@ -176,7 +215,8 @@ class CustomIconsPane(tk.Frame):
 
         if not icons:
             empty = tk.Frame(self._grid_host, bg=C_BG_CARD, pady=28)
-            empty.pack(fill="x", expand=True)
+            empty.grid(row=0, column=0, sticky="ew")
+            self._grid_host.columnconfigure(0, weight=1)
             tk.Label(
                 empty,
                 text="No custom PNG icons imported yet",
@@ -194,10 +234,14 @@ class CustomIconsPane(tk.Frame):
             self._update_action_states()
             return
 
-        cols = 4
+        # Reset column weights so fixed-width cards never stretch
+        self._grid_host.columnconfigure(0, weight=0)
+        avail_w = self._canvas.winfo_width()
+        cols = max(1, (avail_w - 28) // 164) if avail_w > 180 else self._last_cols
+        self._last_cols = cols
         for idx, icon_id in enumerate(sorted(icons.keys())):
             raw = icons[icon_id]
-            photo = self._make_thumb(icon_id, raw)
+            photo, dims = self._make_thumb_and_dims(icon_id, raw)
             used_n = usage.get(icon_id, 0)
             is_sel = icon_id == self._selected_icon_id
 
@@ -206,13 +250,15 @@ class CustomIconsPane(tk.Frame):
                 bg=C_RADIO_SELECTED_BG if is_sel else C_BG_CARD,
                 highlightbackground=C_ACCENT if is_sel else C_BORDER,
                 highlightthickness=2 if is_sel else 1,
+                width=156,
+                height=124,
                 padx=10,
-                pady=8,
+                pady=10,
                 cursor="hand2",
             )
+            card.pack_propagate(False)
             r, c = divmod(idx, cols)
-            card.grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
-            self._grid_host.columnconfigure(c, weight=1, uniform="icon_col")
+            card.grid(row=r, column=c, sticky="nw", padx=(0, 12), pady=(0, 12))
 
             lbl_img = tk.Label(
                 card,
@@ -220,7 +266,7 @@ class CustomIconsPane(tk.Frame):
                 bg=card.cget("bg"),
                 cursor="hand2",
             )
-            lbl_img.pack(side="top", pady=(2, 4))
+            lbl_img.pack(side="top", pady=(2, 6))
 
             lbl_id = tk.Label(
                 card,
@@ -232,9 +278,10 @@ class CustomIconsPane(tk.Frame):
             )
             lbl_id.pack(side="top")
 
+            meta_text = f"{dims}  ·  Used by {used_n}" if used_n else f"{dims}  ·  Unused"
             lbl_use = tk.Label(
                 card,
-                text=f"Used by {used_n}" if used_n else "Unused",
+                text=meta_text,
                 font=FONT_UI_CAPTION,
                 bg=card.cget("bg"),
                 fg=C_ACCENT if used_n else C_TEXT_MUTED,
@@ -251,15 +298,16 @@ class CustomIconsPane(tk.Frame):
 
         self._update_action_states()
 
-    def _make_thumb(self, icon_id: str, raw: bytes) -> ImageTk.PhotoImage | None:
+    def _make_thumb_and_dims(self, icon_id: str, raw: bytes) -> tuple[ImageTk.PhotoImage | None, str]:
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGBA")
-            img.thumbnail((32, 32), Image.Resampling.LANCZOS)
-            photo = ImageTk.PhotoImage(img)
+            dims = f"{img.width}×{img.height}"
+            img.thumbnail((36, 36), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=self)
             self._thumbs[icon_id] = photo
-            return photo
+            return photo, dims
         except Exception:
-            return None
+            return None, "PNG"
 
     def _select_icon(self, icon_id: str) -> None:
         self._selected_icon_id = icon_id

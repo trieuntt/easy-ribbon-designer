@@ -165,6 +165,7 @@ class MacroManagerPane(tk.Frame):
             header,
             "Scan VBA",
             self._on_rescan,
+            primary=True,
         )
         self.btn_scan.pack(side="right", padx=(8, 0))
 
@@ -254,6 +255,15 @@ class MacroManagerPane(tk.Frame):
             anchor="w",
         )
         self.lbl_code_title.pack(side="left", fill="x", expand=True)
+        self.btn_copy_code = create_studio_button(
+            code_head,
+            "Copy Code",
+            self._on_copy_code,
+            variant="chip",
+            icon=getattr(self.studio, "ui_icons", {}).get("copy"),
+            tooltip="Copy displayed VBA code / stub to clipboard",
+        )
+        self.btn_copy_code.pack(side="right", padx=(8, 0))
         # Signature check of the Sub shown in the code block (same font as the macro state)
         self.lbl_badge = tk.Label(
             code_head, text="", font=("Segoe UI", 9, "bold"), bg=C_BG_CARD, fg=C_TEXT_MUTED,
@@ -349,9 +359,10 @@ class MacroManagerPane(tk.Frame):
             )
         self.lbl_vba.config(text=text, fg=color)
         busy = scanning or self._writing_vba
+        self.btn_scan.set_variant("primary" if (self._snapshot is None and wc is not None) else "chip")
         self.btn_scan.config(
             state="disabled" if busy or self._pending else "normal",
-            text="Scanning..." if scanning else "Scan VBA",
+            text="Scanning..." if scanning else ("Rescan VBA" if self._snapshot is not None else "Scan VBA"),
         )
 
     def _rebuild_controls(self, target: RibbonNode | None) -> None:
@@ -568,6 +579,14 @@ class MacroManagerPane(tk.Frame):
     # ------------------------------------------------------------------ actions
     def _set_status(self, text: str, color: str = C_TEXT_MUTED) -> None:
         self.lbl_status.config(text=text, fg=color)
+
+    def _on_copy_code(self) -> None:
+        code = self.txt_code.get("1.0", "end-1c").strip()
+        if not code:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(code)
+        self._set_status("Copied VBA code to clipboard.", C_SUCCESS_TEXT)
 
     def _on_rescan(self) -> None:
         if self._pending is not None or self._writing_vba:

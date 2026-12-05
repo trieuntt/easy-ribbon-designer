@@ -279,18 +279,18 @@ _BUTTON_VARIANTS: dict[str, tuple[str, str, str, str, str, str | None]] = {
     "secondary": (C_BTN_NORMAL_BG, C_BTN_NORMAL_ACTIVE, C_BTN_NORMAL_FG, C_BTN_NORMAL_BG, C_BTN_DISABLED_FG, None),
     "primary": (C_ACCENT, C_ACCENT_HOVER, "#ffffff", C_BTN_NORMAL_BG, C_BTN_DISABLED_FG, None),
     "danger": (C_DANGER, C_DANGER_HOVER, "#ffffff", C_BTN_NORMAL_BG, C_BTN_DISABLED_FG, None),
-    "chip": (C_CHIP_BG, C_CHIP_HOVER, C_TEXT_PRIMARY, C_SURFACE_SUBTLE, C_TEXT_DISABLED, C_BG_WINDOW),
+    "danger_subtle": ("#fef2f2", "#fee2e2", C_DANGER, C_SURFACE_SUBTLE, C_TEXT_DISABLED, "#fecaca"),
+    "chip": (C_CHIP_BG, C_CHIP_HOVER, C_TEXT_PRIMARY, C_SURFACE_SUBTLE, C_TEXT_DISABLED, C_BORDER),
 }
 
 
 class StudioButton(tk.Button):
     """
-    Flat, text-only studio button with logical disabled state and clean variant support.
+    Flat studio button with optional vector icon, logical disabled state, and clean variants.
 
     Keeping the underlying Tk widget at `state="normal"` avoids Win32 Tk's disabled-image
-    stipple pass over `_height_spacer` (which otherwise draws a vertical line or punches
-    stipple notches through centered text), while preserving `tk.Button` geometry, `cget`,
-    `configure`, `invoke`, and keyboard behavior.
+    stipple pass while preserving `tk.Button` geometry, `cget`, `configure`, `invoke`, and
+    keyboard behavior.
     """
 
     def __init__(
@@ -302,6 +302,8 @@ class StudioButton(tk.Button):
         variant: str = "secondary",
         primary: bool = False,
         danger: bool = False,
+        icon=None,
+        disabled_icon=None,
     ) -> None:
         resolved = "danger" if danger else ("primary" if primary else variant)
         self._variant = resolved if resolved in _BUTTON_VARIANTS else "secondary"
@@ -310,10 +312,26 @@ class StudioButton(tk.Button):
         self._logical_state = "normal"
         self._hovered = False
         self._user_command = command
+        self._icon = icon
+        self._disabled_icon = disabled_icon or icon
+
+        has_icon = icon is not None
+        has_text = bool(text)
+        display_text = f" {text}" if (has_icon and has_text) else text
+        img = icon if has_icon else _height_spacer(parent)
+        compound = "left" if (has_icon and has_text) else "center"
+        padx = 5 if (has_icon and not has_text) else (10 if has_icon else BUTTON_PADX)
+
+        extra_geom: dict = {}
+        if has_icon and not has_text:
+            # Win32 Tk ignores padx/pady on image-only buttons unless explicit pixel
+            # width/height are provided, shrinking hit targets to the raw icon size.
+            extra_geom["width"] = max(24, icon.width() + padx * 2)
+            extra_geom["height"] = max(22, icon.height() + BUTTON_PADY * 2)
 
         super().__init__(
             parent,
-            text=text,
+            text=display_text,
             font=BUTTON_FONT,
             bg=self._normal_bg,
             fg=self._normal_fg,
@@ -324,18 +342,17 @@ class StudioButton(tk.Button):
             highlightthickness=1,
             highlightbackground=self._idle_border or self._normal_bg,
             highlightcolor=C_BORDER_FOCUS,
-            padx=BUTTON_PADX,
+            padx=padx,
             pady=BUTTON_PADY,
             cursor="hand2",
             takefocus=1,
             command=self._dispatch,
-            # An invisible spacer image keeps one height for all buttons; "center" stacks it
-            # under the text so the text stays exactly centred.
-            image=_height_spacer(parent),
-            compound="center",
+            image=img,
+            compound=compound,
             disabledforeground=self._disabled_fg,
             anchor="center",
             justify="center",
+            **extra_geom,
         )
 
         self.bind("<Enter>", self._on_enter, add="+")
@@ -405,15 +422,18 @@ class StudioButton(tk.Button):
             cursor = "hand2"
             takefocus = 1
         try:
-            super().configure(
-                bg=bg,
-                fg=fg,
-                activebackground=active_bg,
-                activeforeground=active_fg,
-                highlightbackground=border,
-                cursor=cursor,
-                takefocus=takefocus,
-            )
+            opts: dict = {
+                "bg": bg,
+                "fg": fg,
+                "activebackground": active_bg,
+                "activeforeground": active_fg,
+                "highlightbackground": border,
+                "cursor": cursor,
+                "takefocus": takefocus,
+            }
+            if self._icon is not None:
+                opts["image"] = self._disabled_icon if disabled else self._icon
+            super().configure(**opts)
         except tk.TclError:
             pass
 
@@ -469,13 +489,24 @@ def create_studio_button(
     primary: bool = False,
     danger: bool = False,
     variant: str = "secondary",
+    icon=None,
+    disabled_icon=None,
     **kwargs,
 ) -> StudioButton:
     """
-    Build a flat, text-only studio button with uniform height, centered text,
-    keyboard focus ring, and primary / danger / chip / secondary styling.
+    Build a flat studio button with optional vector icon, uniform height,
+    keyboard focus ring, and primary / danger / danger_subtle / chip / secondary styling.
     """
-    btn = StudioButton(parent, text, command, variant=variant, primary=primary, danger=danger)
+    btn = StudioButton(
+        parent,
+        text,
+        command,
+        variant=variant,
+        primary=primary,
+        danger=danger,
+        icon=icon,
+        disabled_icon=disabled_icon,
+    )
     if tooltip:
         attach_tooltip(btn, tooltip)
     return btn

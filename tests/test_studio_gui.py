@@ -759,12 +759,18 @@ class TestReviewRegressions(unittest.TestCase):
         import tempfile
         from ribbon_studio.constants import OFFICE_2010_NS
 
+        many_groups = "".join(
+            f'<group id="grp_{i}" label="Group {i}">'
+            f'<button id="btn_{i}a" label="Action {i} Alpha" size="large"/>'
+            f'<button id="btn_{i}b" label="Action {i} Beta" size="large"/>'
+            "</group>"
+            for i in range(10)
+        )
         seed_xml = (
             f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon>'
             '<qat><sharedControls><button idMso="FileSave"/></sharedControls></qat>'
-            '<tabs><tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
-            '<button id="btn_1" label="Run Report" size="large"/>'
-            "</group></tab></tabs></ribbon></customUI>"
+            f'<tabs><tab id="tab_T" label="Tools">{many_groups}</tab></tabs>'
+            "</ribbon></customUI>"
         )
         with tempfile.TemporaryDirectory() as td:
             xlsm = os.path.join(td, "QatLayout.xlsm")
@@ -774,6 +780,7 @@ class TestReviewRegressions(unittest.TestCase):
                 app.deiconify()
                 app.load_office_file(xlsm)
                 app.update()
+                self.assertTrue(app.ribbon_canvas._sb_x.winfo_manager())
                 self.assertGreaterEqual(app.ribbon_canvas._sb_x.winfo_height(), 10)
                 self.assertGreaterEqual(
                     app.ribbon_canvas.preview_canvas.winfo_height(),
@@ -844,6 +851,74 @@ class TestReviewRegressions(unittest.TestCase):
                 self.assertFalse(app.apply_node_id(tab, "123 bad"))
         finally:
             app.destroy()
+
+    def test_studio_button_icon_only_width_and_danger_subtle_variant(self) -> None:
+        from ribbon_studio.ui.icons import UIIconVault
+        from ribbon_studio.ui.widgets import create_studio_button
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            photos = UIIconVault.get_photos(size=16, master=root)
+            btn_icon = create_studio_button(
+                root, "", icon=photos.get("move_up"), variant="chip", padx=6, pady=4
+            )
+            btn_icon.pack()
+            btn_danger = create_studio_button(
+                root, "Delete", icon=photos.get("delete"), variant="danger_subtle", padx=10, pady=4
+            )
+            btn_danger.pack()
+            root.update_idletasks()
+            self.assertGreaterEqual(btn_icon.winfo_reqwidth(), 24)
+            self.assertEqual(btn_danger._variant, "danger_subtle")
+            self.assertEqual(btn_danger._normal_fg, "#b91c1c")
+        finally:
+            root.destroy()
+
+    def test_welcome_screen_swaps_to_studio_and_icon_cards_stay_compact(self) -> None:
+        import io
+        import os
+        import tempfile
+        from PIL import Image
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Brand" image="logo_a"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "WelcomeIcons.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.update()
+                # Before opening a document, minimal Welcome Screen is active
+                self.assertTrue(app.welcome_frame.winfo_manager())
+                self.assertFalse(app.studio_body.winfo_manager())
+
+                app.load_office_file(xlsm)
+                buf = io.BytesIO()
+                Image.new("RGBA", (32, 32), (3, 105, 161, 255)).save(buf, format="PNG")
+                app.register_custom_icon("logo_a", buf.getvalue())
+                app.notify_model_changed()
+                app.workspace_tabs.select_tab("icons")
+                app.update()
+                app.update_idletasks()
+
+                # Studio body is active and welcome screen is hidden
+                self.assertFalse(app.welcome_frame.winfo_manager())
+                self.assertTrue(app.studio_body.winfo_manager())
+
+                # Icon card must be compact (not stretched across the full pane)
+                card = app.icons_pane._cards.get("logo_a")
+                self.assertIsNotNone(card)
+                self.assertLessEqual(card.winfo_width(), 200)
+                self.assertGreaterEqual(card.winfo_width(), 120)
+            finally:
+                app.destroy()
 
 
 if __name__ == "__main__":

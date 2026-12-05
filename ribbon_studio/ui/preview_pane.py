@@ -298,62 +298,81 @@ class LivePreviewPane(tk.Frame):
         cards = tk.Frame(self._onboarding_frame, bg=C_SURFACE_SUBTLE)
         cards.pack(side="top", fill="both", expand=True)
 
+        self._onboarding_icons = UIIconVault.get_photos(24, master=self)
         card_specs = (
             (
                 "new_tab",
                 "add_tab",
                 "New Custom Tab",
                 "Create a dedicated tab with your own groups and buttons",
+                "Create Tab →",
             ),
             (
                 "builtin_group",
                 "tab_builtin",
                 "Add to Built-in Tab",
                 "Place a custom group directly inside Home or another built-in tab",
+                "Add Group →",
             ),
             (
                 "template",
                 "star",
                 "Starter Template",
                 "Start from a ready-made Ribbon layout and customize labels & macros",
+                "Apply Template →",
             ),
         )
         self._onboarding_cards: dict[str, tk.Frame] = {}
-        for idx, (action_key, icon_key, title, desc) in enumerate(card_specs):
+        for idx, (action_key, icon_key, title, desc, cta_text) in enumerate(card_specs):
             card = tk.Frame(
                 cards,
                 bg=C_BG_CARD,
                 highlightbackground=C_BORDER,
                 highlightthickness=1,
-                padx=12,
-                pady=10,
+                padx=14,
+                pady=12,
                 cursor="hand2",
             )
-            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
+            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 10, 0))
             cards.columnconfigure(idx, weight=1)
 
             row_top = tk.Frame(card, bg=C_BG_CARD, cursor="hand2")
             row_top.pack(fill="x")
-            ico = tk.Label(row_top, image=self.ui_icons.get(icon_key, ""), bg=C_BG_CARD, cursor="hand2")
-            ico.pack(side="left", padx=(0, 6))
+            ico = tk.Label(
+                row_top,
+                image=self._onboarding_icons.get(icon_key, self.ui_icons.get(icon_key, "")),
+                bg=C_BG_CARD,
+                cursor="hand2",
+            )
+            ico.pack(side="left", padx=(0, 8))
             lbl_t = tk.Label(
-                row_top, text=title, font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_PRIMARY, cursor="hand2"
+                row_top, text=title, font=("Segoe UI", 10, "bold"), bg=C_BG_CARD, fg=C_TEXT_PRIMARY, cursor="hand2"
             )
             lbl_t.pack(side="left")
             lbl_d = tk.Label(
                 card,
                 text=desc,
-                font=FONT_UI_CAPTION,
+                font=FONT_UI_BODY,
                 bg=C_BG_CARD,
                 fg=C_TEXT_MUTED,
                 anchor="w",
                 justify="left",
-                wraplength=240,
+                wraplength=280,
                 cursor="hand2",
             )
-            lbl_d.pack(fill="x", pady=(4, 0))
+            lbl_d.pack(fill="x", pady=(6, 8))
+            lbl_cta = tk.Label(
+                card,
+                text=cta_text,
+                font=FONT_UI_CAPTION_BOLD,
+                bg=C_BG_CARD,
+                fg=C_ACCENT,
+                anchor="w",
+                cursor="hand2",
+            )
+            lbl_cta.pack(fill="x")
 
-            widgets = (card, row_top, ico, lbl_t, lbl_d)
+            widgets = (card, row_top, ico, lbl_t, lbl_d, lbl_cta)
 
             def _enter(_e, c=card, ws=widgets):
                 c.configure(highlightbackground=C_ACCENT, bg=C_RADIO_SELECTED_BG)
@@ -398,15 +417,6 @@ class LivePreviewPane(tk.Frame):
 
         self._tab_right = tk.Frame(self.preview_tab_strip, bg=C_CHIP_BG)
         self._tab_right.pack(side="right", padx=(6, 4))
-
-        self.lbl_summary = tk.Label(
-            self._tab_right,
-            text="",
-            font=FONT_UI_CAPTION,
-            bg=C_CHIP_BG,
-            fg=C_TEXT_MUTED,
-        )
-        self.lbl_summary.pack(side="right", padx=(6, 0))
 
         self._preserved_pill = tk.Label(
             self._tab_right,
@@ -454,13 +464,13 @@ class LivePreviewPane(tk.Frame):
             style="Horizontal.TScrollbar",
         )
         self.preview_canvas.configure(xscrollcommand=self._sb_x.set)
-        # Pack scrollbar FIRST so it is never crushed to 1px when band content is tall.
-        self._sb_x.pack(side="bottom", fill="x")
+        # Pack canvas; horizontal scrollbar is auto-shown ONLY when band overflows canvas width.
         self.preview_canvas.pack(side="top", fill="both", expand=True)
 
-        self.preview_band = tk.Frame(self.preview_canvas, bg=_BG, padx=6, pady=4)
+        self.preview_band = tk.Frame(self.preview_canvas, bg=_BG, padx=8, pady=6)
         self.preview_canvas.create_window((0, 0), window=self.preview_band, anchor="nw")
         self.preview_band.bind("<Configure>", self._sync_scroll)
+        self.preview_canvas.bind("<Configure>", self._sync_scroll)
 
     def _show_view(self, mode: str) -> None:
         self._view_mode = mode
@@ -478,6 +488,16 @@ class LivePreviewPane(tk.Frame):
 
     def _sync_scroll(self, _event=None) -> None:
         self.preview_canvas.configure(scrollregion=self.preview_canvas.bbox("all"))
+        req_w = self.preview_band.winfo_reqwidth()
+        vis_w = self.preview_canvas.winfo_width()
+        needs_scroll = vis_w > 1 and req_w > vis_w + 4
+        if needs_scroll:
+            if not self._sb_x.winfo_manager():
+                self._sb_x.pack(side="bottom", fill="x", before=self.preview_canvas)
+        else:
+            if self._sb_x.winfo_manager():
+                self._sb_x.pack_forget()
+            self.preview_canvas.xview_moveto(0.0)
 
     # ------------------------------------------------------------------ public API
     def update_preview(
@@ -728,11 +748,14 @@ class LivePreviewPane(tk.Frame):
 
         add_ctrl_btn = tk.Label(
             label_row,
-            text="+",
+            text="+ Add",
             font=FONT_UI_CAPTION_BOLD,
-            bg=C_SURFACE_SUBTLE,
+            bg=C_RADIO_SELECTED_BG,
             fg=C_ACCENT,
-            padx=4,
+            highlightbackground="#bae6fd",
+            highlightthickness=1,
+            padx=5,
+            pady=0,
             cursor="hand2",
         )
 
@@ -767,13 +790,16 @@ class LivePreviewPane(tk.Frame):
         add_ctrl_btn.bind(
             "<Enter>",
             lambda e, b=add_ctrl_btn: (
-                b.configure(bg=C_RADIO_SELECTED_BG),
-                self._tooltip.schedule("Add control to this group", x=e.x_root, y=e.y_root),
+                b.configure(bg="#dbeafe", highlightbackground=C_ACCENT),
+                self._tooltip.schedule("Add a new control to this group", x=e.x_root, y=e.y_root),
             ),
         )
         add_ctrl_btn.bind(
             "<Leave>",
-            lambda _e, b=add_ctrl_btn: (b.configure(bg=C_SURFACE_SUBTLE), self._tooltip.hide()),
+            lambda _e, b=add_ctrl_btn: (
+                b.configure(bg=C_RADIO_SELECTED_BG, highlightbackground="#bae6fd"),
+                self._tooltip.hide(),
+            ),
         )
         self._bind_slot_events([box, content, lbl, label_row], slot)
         return slot
@@ -783,7 +809,7 @@ class LivePreviewPane(tk.Frame):
         sep_state = {"tag": "separator", "key": "", "tip": "", "cursor": ""}
         self._bind_slot_events([sep], sep_state)
 
-        col = tk.Frame(content, bg=_BG, highlightbackground=_BG, highlightthickness=1)
+        col = tk.Frame(content, bg=_BG, highlightbackground=_BG, highlightthickness=1, padx=5, pady=2)
         large_img = tk.Label(col, bg=_BG)
         large_lbl = tk.Label(col, bg=_BG, wraplength=LARGE_LABEL_WRAP, justify="center")
         large_state = {"tag": "", "key": "", "tip": "", "cursor": ""}
@@ -813,7 +839,7 @@ class LivePreviewPane(tk.Frame):
         }
 
     def _make_ctrl_slot(self, parent: tk.Frame) -> dict:
-        frame = tk.Frame(parent, bg=_BG, highlightbackground=_BG, highlightthickness=1)
+        frame = tk.Frame(parent, bg=_BG, highlightbackground=_BG, highlightthickness=1, padx=4, pady=1)
         img = tk.Label(frame, bg=_BG)
         lbl = tk.Label(frame, bg=_BG)
         field_box = tk.Frame(frame, bg=_BG, highlightbackground=C_BORDER, highlightthickness=1, height=18)
@@ -855,6 +881,9 @@ class LivePreviewPane(tk.Frame):
                         highlightthickness=2 if active else 1,
                         bg=C_RADIO_SELECTED_BG if active else rest_bg,
                     )
+                    for child in frame.winfo_children():
+                        if isinstance(child, tk.Label):
+                            child.configure(bg=C_RADIO_SELECTED_BG if active else rest_bg)
                 except tk.TclError:
                     pass
 
@@ -869,14 +898,6 @@ class LivePreviewPane(tk.Frame):
             self._render_qat(ribbon)
             tabs = ribbon.tabs
             custom_tabs = [t for t in tabs if not t.builtin]
-            custom_groups = [g for t in tabs for g in t.groups if not g.builtin]
-            n_ctrls = sum(
-                len(row.items) for g in custom_groups for col in g.columns for row in col.rows
-            )
-            self.lbl_summary.config(
-                text=f"{self._host_label} · {len(custom_tabs)} tab(s) · "
-                f"{len(custom_groups)} group(s) · {n_ctrls} control(s)"
-            )
 
             if self._preserved_tags:
                 self._preserved_pill.configure(

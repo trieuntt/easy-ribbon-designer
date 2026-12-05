@@ -42,6 +42,7 @@ from ..core import analyze_callback_links, generate_callback_stub, generate_dyna
 from ..models import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key, node_title, safe_xml_id
 from .dialogs import show_vba_stub_dialog
 from .icons import UIIconVault
+from .preview_pane import _mso_icon_key
 from .widgets import (
     FlatSelector,
     SmartHoverTooltip,
@@ -206,12 +207,14 @@ class PropertiesInspector(tk.Frame):
 
         self._quick_actions = tk.Frame(self.header, bg=C_SURFACE_SUBTLE)
         icons = getattr(self.studio, "ui_icons", {})
+        disabled_icons = getattr(self.studio, "ui_disabled_icons", {})
         self._qa_up = create_studio_button(
             self._quick_actions,
             "",
             lambda: self.studio.on_move_up() if hasattr(self.studio, "on_move_up") else None,
             variant="chip",
             icon=icons.get("move_up"),
+            disabled_icon=disabled_icons.get("move_up"),
             tooltip="Move Up (Alt+Up)",
         )
         self._qa_up.pack(side="left", padx=(0, 4))
@@ -221,22 +224,27 @@ class PropertiesInspector(tk.Frame):
             lambda: self.studio.on_move_down() if hasattr(self.studio, "on_move_down") else None,
             variant="chip",
             icon=icons.get("move_down"),
+            disabled_icon=disabled_icons.get("move_down"),
             tooltip="Move Down (Alt+Down)",
         )
-        self._qa_down.pack(side="left", padx=(0, 4))
+        self._qa_down.pack(side="left", padx=(0, 6))
         self._qa_dup = create_studio_button(
             self._quick_actions,
             "Duplicate",
             lambda: self.studio.on_duplicate_node() if hasattr(self.studio, "on_duplicate_node") else None,
             variant="chip",
+            icon=icons.get("copy"),
+            disabled_icon=disabled_icons.get("copy"),
             tooltip="Duplicate control (Ctrl+D)",
         )
-        self._qa_dup.pack(side="left", padx=(0, 4))
+        self._qa_dup.pack(side="left", padx=(0, 6))
         self._qa_del = create_studio_button(
             self._quick_actions,
             "Delete",
             lambda: self.studio.on_ctx_delete() if hasattr(self.studio, "on_ctx_delete") else None,
-            variant="chip",
+            variant="danger_subtle",
+            icon=icons.get("delete"),
+            disabled_icon=disabled_icons.get("delete"),
             tooltip="Delete control (Del)",
         )
         self._qa_del.pack(side="left")
@@ -266,7 +274,6 @@ class PropertiesInspector(tk.Frame):
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
 
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
 
         self.grid_frame = self._new_grid_frame()
         self._win_id = self.canvas.create_window((0, 0), window=self.grid_frame, anchor="nw")
@@ -275,13 +282,27 @@ class PropertiesInspector(tk.Frame):
         self._bind_mousewheel(self.card)
         self._bind_mousewheel(self.canvas)
 
+    def _sync_scrollbar_visibility(self) -> None:
+        bbox = self.canvas.bbox("all")
+        content_h = (bbox[3] - bbox[1]) if bbox else 0
+        view_h = self.canvas.winfo_height()
+        needs = view_h > 1 and content_h > view_h + 2
+        if needs:
+            if not self.scrollbar.winfo_manager():
+                self.scrollbar.pack(side="right", fill="y")
+        else:
+            if self.scrollbar.winfo_manager():
+                self.scrollbar.pack_forget()
+
     def _on_inner_configure(self, event=None) -> None:
         if event is not None and event.widget is not self.grid_frame:
             return
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self._sync_scrollbar_visibility()
 
     def _on_canvas_configure(self, event) -> None:
         self.canvas.itemconfigure(self._win_id, width=max(1, event.width))
+        self._sync_scrollbar_visibility()
 
     def _on_mousewheel(self, event) -> str | None:
         first, last = self.canvas.yview()
@@ -1203,10 +1224,11 @@ class PropertiesInspector(tk.Frame):
                 elif custom_id:
                     lbl_info.config(text=f"Missing PNG: {custom_id}", fg=C_DANGER)
                 elif mso_name:
-                    photo = UIIconVault.get_photos(32).get("image")
+                    vault_key = _mso_icon_key(mso_name) or "image"
+                    photo = UIIconVault.get_photos(32, master=self).get(vault_key)
                     lbl_info.config(text=f"Built-in: {mso_name}", fg=C_TEXT_PRIMARY)
                 else:
-                    photo = UIIconVault.get_photos(32).get("button")
+                    photo = UIIconVault.get_photos(32, master=self).get("button")
                     lbl_info.config(text="Default (no icon assigned)", fg=C_TEXT_MUTED)
                 self._icon_preview_photo = photo
                 preview_lbl.config(image=photo if photo is not None else "")
@@ -1360,6 +1382,8 @@ class PropertiesInspector(tk.Frame):
         return f"{tabs} tab(s), {ctrls} control(s), {len(self.studio.custom_icons)} icon(s)"
 
     def _populate_file_root(self, row_idx: int) -> int:
+        # Unified Document & Ribbon Settings view (no redundant wrapper node needed in Explorer)
+        row_idx = self._populate_document_root(row_idx)
         studio = self.studio
 
         def _file_name() -> str:

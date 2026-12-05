@@ -194,6 +194,8 @@ class ExplorerPane(tk.Frame):
         self._on_select_node = on_select_node
         self._filter_text: str = ""
         self._filter_var = tk.StringVar(value="")
+        self._showing_placeholder: bool = False
+        self._placeholder_text: str = "Search controls..."
         self._node_map: dict[str, RibbonNode] = {}
         self._item_map: dict[RibbonNode, str] = {}
         self._file_row_id: str = ""
@@ -227,12 +229,14 @@ class ExplorerPane(tk.Frame):
             anchor="w",
         ).pack(side="left", padx=(2, 6))
 
+        disabled_icons = getattr(self.studio, "ui_disabled_icons", {})
         btn_collapse = create_studio_button(
             header,
             "",
             self.collapse_all,
             variant="chip",
             icon=self.studio.ui_icons.get("collapse_all"),
+            disabled_icon=disabled_icons.get("collapse_all"),
             tooltip="Collapse All",
         )
         btn_collapse.pack(side="right")
@@ -242,6 +246,7 @@ class ExplorerPane(tk.Frame):
             self.expand_all,
             variant="chip",
             icon=self.studio.ui_icons.get("expand_all"),
+            disabled_icon=disabled_icons.get("expand_all"),
             tooltip="Expand All",
         )
         btn_expand.pack(side="right", padx=(0, 4))
@@ -299,8 +304,11 @@ class ExplorerPane(tk.Frame):
             cursor="hand2",
         )
         self._btn_clear_filter.bind("<Button-1>", lambda _e: self.clear_filter())
+        self._search_entry.bind("<FocusIn>", self._on_search_focus_in, add="+")
+        self._search_entry.bind("<FocusOut>", self._on_search_focus_out, add="+")
         self._search_entry.bind("<KeyRelease>", self._on_filter_typed)
         self._search_entry.bind("<Escape>", lambda _e: self.clear_filter())
+        self._show_search_placeholder()
 
         # Quick Insert Footer (packed bottom before tree so it stays pinned)
         tk.Frame(self.card, bg=C_BORDER, height=1).pack(side="bottom", fill="x")
@@ -362,6 +370,9 @@ class ExplorerPane(tk.Frame):
         self.tree.tag_configure("row_hover", background=C_TREE_HOVER_BG)
         self.tree.tag_configure("hint", foreground=C_TEXT_MUTED)
         self.tree.tag_configure("preserved", foreground=C_TEXT_SECONDARY)
+        self.tree.tag_configure("file", font=FONT_UI_BODY_BOLD, foreground=C_TEXT_PRIMARY)
+        self.tree.tag_configure("tab", font=FONT_UI_BODY_BOLD, foreground=C_TEXT_PRIMARY)
+        self.tree.tag_configure("group", foreground=C_TEXT_SECONDARY)
         self.hover_tooltip = SmartHoverTooltip(self.tree)
 
         self.tree.bind("<Configure>", lambda _e: self.tree_gutter.schedule_redraw(), add="+")
@@ -412,21 +423,57 @@ class ExplorerPane(tk.Frame):
         menu.popup(x, y)
 
     # ------------------------------------------------------------------ filter API
+    def _show_search_placeholder(self) -> None:
+        if self._filter_text or self._showing_placeholder:
+            return
+        self._showing_placeholder = True
+        self._filter_var.set(self._placeholder_text)
+        self._search_entry.configure(fg=C_TEXT_MUTED)
+
+    def _hide_search_placeholder(self) -> None:
+        if not self._showing_placeholder:
+            return
+        self._showing_placeholder = False
+        self._filter_var.set("")
+        self._search_entry.configure(fg=C_TEXT_PRIMARY)
+
+    def _on_search_focus_in(self, _event=None) -> None:
+        self._hide_search_placeholder()
+
+    def _on_search_focus_out(self, _event=None) -> None:
+        if not self._filter_var.get().strip():
+            self._show_search_placeholder()
+
     def set_filter(self, query: str) -> None:
-        self._filter_text = (query or "").strip()
-        if self._filter_var.get() != self._filter_text:
-            self._filter_var.set(self._filter_text)
-        if self._filter_text:
+        clean = (query or "").strip()
+        if clean == self._placeholder_text and self._showing_placeholder:
+            clean = ""
+        self._filter_text = clean
+        if clean:
+            self._showing_placeholder = False
+            self._search_entry.configure(fg=C_TEXT_PRIMARY)
+            if self._filter_var.get() != clean:
+                self._filter_var.set(clean)
             if not self._btn_clear_filter.winfo_manager():
                 self._btn_clear_filter.pack(side="right")
         else:
-            self._btn_clear_filter.pack_forget()
+            if self._btn_clear_filter.winfo_manager():
+                self._btn_clear_filter.pack_forget()
+            if self.focus_get() is self._search_entry:
+                self._showing_placeholder = False
+                self._filter_var.set("")
+                self._search_entry.configure(fg=C_TEXT_PRIMARY)
+            else:
+                self._showing_placeholder = False
+                self._show_search_placeholder()
         self.refresh()
 
     def clear_filter(self) -> None:
         self.set_filter("")
 
     def _on_filter_typed(self, _event=None) -> None:
+        if self._showing_placeholder:
+            return
         self.set_filter(self._filter_var.get())
 
     def visible_nodes(self) -> list[RibbonNode]:
@@ -506,25 +553,28 @@ class ExplorerPane(tk.Frame):
             icons = getattr(st, "tree_icons", None) or getattr(st, "ui_icons", {})
             host = st._office_host() if hasattr(st, "_office_host") else "excel"
             fname = os.path.basename(getattr(st, "output_path", "") or "Document")
+            # Single clean document root (Tabs sit directly underneath — no redundant wrapper level)
             self._file_row_id = self.tree.insert(
                 "",
                 "end",
                 text=f" {fname}",
                 image=icons.get(f"office_{host}", icons.get("open_file", "")),
                 open=True,
-                tags=("file",),
+                tags=("file", "document"),
             )
-            self._doc_row_id = self.tree.insert(
-                self._file_row_id,
-                "end",
-                text=" Ribbon Design",
-                image=icons.get("shield", ""),
-                open=True,
-                tags=("document",),
-            )
+            self._doc_row_id = self._file_row_id
 
             needle = self._filter_text.lower()
             model = st.ribbon_model
+
+            def _clean_row_label(n: RibbonNode) -> str:
+                if n.node_type == "tab" and "idMso" in n.attributes:
+                    return f"{n.label or n.attributes['idMso']}  [Built-in]"
+                if n.node_type in ("separator", "menuSeparator"):
+                    return "Separator"
+                if n.node_type == "dialogBoxLauncher":
+                    return "Dialog Launcher"
+                return n.label or n.node_id
 
             def insert_node(parent_iid: str, node: RibbonNode) -> None:
                 if needle and not self._subtree_matches(node, needle):
@@ -533,7 +583,7 @@ class ExplorerPane(tk.Frame):
                 iid = self.tree.insert(
                     parent_iid,
                     "end",
-                    text=f" {node.display_text()}",
+                    text=f" {_clean_row_label(node)}",
                     image=self._icon_for_node(node),
                     open=is_open,
                     tags=(node.node_type,),
