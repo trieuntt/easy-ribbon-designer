@@ -18,7 +18,7 @@ from .dialogs import (
 from .icons import UIIconVault
 from .macro_manager import MacroManagerDialog
 from .main_window import RibbonDesignerStudio
-from .preview_pane import LivePreviewDialog, LivePreviewPane
+from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
 from .widgets import (
     FlatDropdownMenu,
@@ -38,7 +38,6 @@ __all__ = [
     "FlatSelector",
     "IconPickerDialog",
     "LineNumberGutter",
-    "LivePreviewDialog",
     "LivePreviewPane",
     "MacroManagerDialog",
     "NewNodeAnswer",

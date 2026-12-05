@@ -112,7 +112,7 @@ from .dialogs import (
     tab_position_choices,
 )
 from .icons import UIIconVault
-from .preview_pane import LivePreviewDialog
+from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
 from .widgets import (
     FlatMenuBar,

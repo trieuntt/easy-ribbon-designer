@@ -1,10 +1,12 @@
 """
-Live Preview window (Tools > Live Preview): draws the Ribbon described by the XML Editor
-(customUI), laid out by `core.ribbon_preview` with Office's RibbonX rules. Clicking a custom
-tab / group / control selects the matching node in the Visual Tree.
+Interactive Full-Width Top Ribbon Canvas (`LivePreviewPane`): permanently docked WYSIWYG
+Office Ribbon designer surface with click-to-select, active selection outline, inline
+ghost `+ Tab` / `+ Add Group` / `+ Control` actions, Smart Onboarding cards, and No-Document Hero.
 """
 
+from collections.abc import Callable
 import io
+import os
 import tkinter as tk
 from tkinter import font as tkfont, ttk
 
@@ -15,33 +17,46 @@ from ..config import (
     C_BG_CARD,
     C_BG_WINDOW,
     C_BORDER,
+    C_BORDER_HOVER,
     C_CHIP_BG,
     C_CHIP_HOVER,
     C_DANGER,
     C_ERROR_BG,
+    C_RADIO_SELECTED_BG,
     C_SUCCESS,
     C_SURFACE_MUTED,
     C_SURFACE_SUBTLE,
     C_TEXT_DISABLED,
     C_TEXT_MUTED,
     C_TEXT_PRIMARY,
+    C_TEXT_SECONDARY,
     C_WARNING,
+    C_WARNING_BG,
     FONT_UI_BODY,
+    FONT_UI_BODY_BOLD,
+    FONT_UI_CAPTION,
+    FONT_UI_CAPTION_BOLD,
 )
+from ..constants import STARTER_TEMPLATES
 from ..core.ribbon_preview import PvColumn, PvControl, PvGroup, PvRibbon, PvRow, PvTab
 from .icons import UIIconVault
-from .widgets import SmartHoverTooltip, set_window_redraw
+from .widgets import SmartHoverTooltip, create_studio_button, set_window_redraw
 
 ROW_H = 22  # one normal-size control row; Office stacks 3 rows per column
-BAND_H = ROW_H * 3 + 6
-LARGE_LABEL_WRAP = 66
+BAND_H = ROW_H * 3 + 8
+CANVAS_BAND_HEIGHT = BAND_H + 34
+LARGE_LABEL_WRAP = 68
 DEFAULT_SIZE_STRING = "WWWWWWWWWW"
 _BG = C_BG_CARD
 _BUILTIN_BG = C_SURFACE_MUTED
 _DISABLED_FG = C_TEXT_DISABLED
 _MENU_LIKE = ("menu", "splitButton", "gallery", "dynamicMenu")
+_HOST_FILE_TAB_COLORS = {
+    "Excel": "#15803d",
+    "Word": "#0369a1",
+    "PowerPoint": "#c2410c",
+}
 
-# Generic icon per control type (UIIconVault key)
 _TYPE_ICON = {
     "button": "button",
     "toggleButton": "togglebutton",
@@ -54,7 +69,7 @@ _TYPE_ICON = {
     "comboBox": "dropdown",
     "editBox": "editbox",
 }
-# imageMso name fragment -> closest generic vault icon (Office's own bitmaps are not available)
+
 _MSO_HINTS = (
     ("filesave", "save"),
     ("fileopen", "open_file"),
@@ -88,143 +103,348 @@ def _display_label(item) -> str:
     return f"{item.label_dynamic}()" if item.label_dynamic else item.label
 
 
-class LivePreviewDialog(tk.Toplevel):
-    """
-    Live Preview in its own non-modal window: a wide, short rectangle that fits the drawn
-    Ribbon. It follows the XML Editor while open; clicking a control selects it in the tree.
-    """
-
-    def __init__(self, studio):
-        super().__init__(studio)
-        self.withdraw()
-        self.title("Live Preview")
-        self.configure(bg=C_BG_WINDOW)
-        self.transient(studio)
-        card = tk.Frame(
-            self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=12, pady=6
-        )
-        card.pack(fill="both", expand=True, padx=10, pady=10)
-        self.pane = LivePreviewPane(
-            card, ui_icons=studio.ui_icons, on_select_key=studio.select_node_by_key
-        )
-        self.pane.pack(fill="both", expand=True)
-        self.bind("<Escape>", lambda _e: self.destroy())
-
-    def fit(self) -> None:
-        """Size the window to the drawn Ribbon (scrolls sideways beyond 85% of the screen)."""
-        self.update_idletasks()
-        scale = self.winfo_fpixels("1i") / 96
-        band_w = self.pane.preview_band.winfo_reqwidth()
-        width = max(int(720 * scale), min(band_w, int(self.winfo_screenwidth() * 0.85)))
-        self.pane.preview_canvas.configure(width=width)
-        self.update_idletasks()
-        master = self.master
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
-        x = master.winfo_rootx() + max(0, (master.winfo_width() - w) // 2)
-        y = master.winfo_rooty() + max(0, (master.winfo_height() - h) // 2)
-        self.geometry(f"+{x}+{y}")  # position only: the window keeps its natural size
-        if self.state() == "withdrawn":
-            self.deiconify()
-
-
-def _pack_ordered(widget: tk.Widget, prev: tk.Widget | None, parent: tk.Misc, **pack_kw) -> tk.Widget:
-    """Pack `widget` cleanly right after `prev` (or first in `parent` when `prev` is None)."""
+def _pack_ordered(widget: tk.Widget, prev: tk.Widget | None, parent: tk.Misc, **opts) -> tk.Widget:
     if prev is not None:
-        pack_kw["after"] = prev
+        opts["after"] = prev
     else:
-        slaves = parent.pack_slaves()
-        if slaves and slaves[0] is not widget:
-            pack_kw["before"] = slaves[0]
-    widget.pack(**pack_kw)
+        packed = parent.pack_slaves()
+        if packed and packed[0] is not widget:
+            opts["before"] = packed[0]
+    widget.pack(**opts)
     return widget
 
 
 class _SlotPool:
-    """Reusable pool of Tk widget slots owned by a fixed parent container."""
+    """Reuses a stable set of Tk widget dicts across renders (zero widget churn)."""
 
-    def __init__(self, factory) -> None:
+    def __init__(self, factory: Callable[[], dict]):
         self._factory = factory
-        self._items: list[dict] = []
+        self._slots: list[dict] = []
         self._used = 0
 
     def reset(self) -> None:
         self._used = 0
 
     def acquire(self) -> dict:
-        idx = self._used
+        if self._used == len(self._slots):
+            self._slots.append(self._factory())
+        slot = self._slots[self._used]
         self._used += 1
-        if idx < len(self._items):
-            return self._items[idx]
-        slot = self._factory()
-        self._items.append(slot)
         return slot
 
     def hide_unused(self) -> None:
-        for slot in self._items[self._used :]:
+        for slot in self._slots[self._used :]:
             slot["hide"]()
         self._used = 0
 
 
 class LivePreviewPane(tk.Frame):
-    """Simulated Office Ribbon built from the XML Editor content using pooled widget slots."""
+    """Docked interactive full-width Office Ribbon Canvas with Hero, Onboarding, and WYSIWYG Ribbon views."""
 
-    def __init__(self, master, ui_icons: dict, on_select_key):
-        super().__init__(master, bg=C_BG_CARD)
+    def __init__(
+        self,
+        master,
+        ui_icons: dict,
+        on_select_key: Callable[[str, str], None],
+        *,
+        on_open_file: Callable[[], None] | None = None,
+        on_open_recent: Callable[[str], None] | None = None,
+        on_add_tab: Callable[[], None] | None = None,
+        on_add_builtin_group: Callable[[], None] | None = None,
+        on_add_group: Callable[[str], None] | None = None,
+        on_add_control: Callable[[str], None] | None = None,
+        on_apply_template: Callable[[str], None] | None = None,
+    ):
+        super().__init__(
+            master,
+            bg=C_BG_CARD,
+            highlightbackground=C_BORDER,
+            highlightthickness=1,
+        )
         self.ui_icons = ui_icons
         self.on_select_key = on_select_key
+        self._on_open_file = on_open_file
+        self._on_open_recent = on_open_recent
+        self._on_add_tab = on_add_tab
+        self._on_add_builtin_group = on_add_builtin_group
+        self._on_add_group = on_add_group
+        self._on_add_control = on_add_control
+        self._on_apply_template = on_apply_template
+
         self._shown: PvRibbon | None = None
         self._custom_images: dict[str, bytes] = {}
         self._host_label = "Excel"
         self._active_tab_key: str = ""
+        self._selected_key: str | None = None
+        self._preserved_tags: list[str] = []
+        self._view_mode: str = "hero"
         self._photo_cache: dict[tuple, ImageTk.PhotoImage] = {}
+        self._slot_highlights: dict[str, list[tuple[tk.Frame, str, str]]] = {}
         self._font = tkfont.Font(family="Segoe UI", size=9)
         self._tooltip = SmartHoverTooltip(self)
+
         self._build()
         self._init_pools()
+        self.bind("<Destroy>", self._on_destroy)
 
-    # ------------------------------------------------------------------ frame
+    # ------------------------------------------------------------------ lifecycle
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        self._tooltip.hide()
+
+    # ------------------------------------------------------------------ state accessors
+    def current_view_mode(self) -> str:
+        return self._view_mode
+
+    def selected_key(self) -> str | None:
+        return self._selected_key
+
+    def preserved_badge_text(self) -> str:
+        return str(self._preserved_pill.cget("text")) if self._preserved_pill.winfo_manager() else ""
+
+    def trigger_onboarding_action(self, action_key: str) -> None:
+        if action_key == "new_tab" and self._on_add_tab:
+            self._on_add_tab()
+        elif action_key == "builtin_group" and self._on_add_builtin_group:
+            self._on_add_builtin_group()
+        elif action_key == "template" and self._on_apply_template:
+            first_key = next(iter(STARTER_TEMPLATES.keys()), "business_tools")
+            self._on_apply_template(first_key)
+
+    def trigger_inline_add_tab(self) -> None:
+        if self._on_add_tab:
+            self._on_add_tab()
+
+    def trigger_inline_add_group(self, tab_key: str | None = None) -> None:
+        if self._on_add_group:
+            self._on_add_group(tab_key or self._active_tab_key)
+
+    def trigger_inline_add_control(self, group_key: str) -> None:
+        if self._on_add_control:
+            self._on_add_control(group_key)
+
+    # ------------------------------------------------------------------ build UI
     def _build(self) -> None:
-        info_bar = tk.Frame(self, bg=C_BG_CARD, pady=4)
-        info_bar.pack(fill="x")
+        # Container with stable minimum height so switching between hero / onboarding / ribbon never jumps.
+        self._stage = tk.Frame(self, bg=C_BG_CARD, height=CANVAS_BAND_HEIGHT + 44)
+        self._stage.pack(fill="both", expand=True)
+        self._stage.pack_propagate(False)
+
+        self._build_hero_view()
+        self._build_onboarding_view()
+        self._build_ribbon_view()
+        self._show_view("hero")
+
+    def _build_hero_view(self) -> None:
+        self._hero_frame = tk.Frame(self._stage, bg=C_SURFACE_SUBTLE, padx=20, pady=14)
+
+        inner = tk.Frame(self._hero_frame, bg=C_SURFACE_SUBTLE)
+        inner.place(relx=0.5, rely=0.5, anchor="center")
+
+        top = tk.Frame(inner, bg=C_SURFACE_SUBTLE)
+        top.pack(side="top")
         tk.Label(
-            info_bar,
-            text="Ribbon drawn from the XML Editor (customUI) with Office layout rules:",
-            font=("Segoe UI", 9),
-            bg=C_BG_CARD,
-            fg=C_TEXT_MUTED,
+            top,
+            image=self.ui_icons.get("office_excel", ""),
+            bg=C_SURFACE_SUBTLE,
+        ).pack(side="left", padx=(0, 8))
+        tk.Label(
+            top,
+            text="Visual Office Ribbon Designer",
+            font=("Segoe UI", 12, "bold"),
+            bg=C_SURFACE_SUBTLE,
+            fg=C_TEXT_PRIMARY,
         ).pack(side="left")
-        self.lbl_summary = tk.Label(
-            info_bar, text="", font=("Segoe UI", 9), bg=C_BG_CARD, fg=C_TEXT_MUTED
+
+        tk.Label(
+            inner,
+            text="Open an Excel, Word, or PowerPoint file to design its Custom Ribbon visually — no XML coding needed.",
+            font=FONT_UI_BODY,
+            bg=C_SURFACE_SUBTLE,
+            fg=C_TEXT_MUTED,
+        ).pack(side="top", pady=(4, 10))
+
+        action_row = tk.Frame(inner, bg=C_SURFACE_SUBTLE)
+        action_row.pack(side="top")
+        self._hero_open_btn = create_studio_button(
+            action_row,
+            "Open Office File...",
+            lambda: self._on_open_file() if self._on_open_file else None,
+            primary=True,
+            icon=self.ui_icons.get("open_file"),
         )
-        self.lbl_summary.pack(side="right")
+        self._hero_open_btn.pack(side="left", padx=(0, 8))
+
+        self._hero_recents_row = tk.Frame(action_row, bg=C_SURFACE_SUBTLE)
+        self._hero_recents_row.pack(side="left")
+
+    def _build_onboarding_view(self) -> None:
+        self._onboarding_frame = tk.Frame(self._stage, bg=C_SURFACE_SUBTLE, padx=16, pady=10)
+
+        hdr = tk.Frame(self._onboarding_frame, bg=C_SURFACE_SUBTLE)
+        hdr.pack(side="top", fill="x", pady=(0, 8))
+        self._onboarding_title = tk.Label(
+            hdr,
+            text="This document has no Custom Ribbon yet — pick a quick way to start:",
+            font=FONT_UI_BODY_BOLD,
+            bg=C_SURFACE_SUBTLE,
+            fg=C_TEXT_PRIMARY,
+            anchor="w",
+        )
+        self._onboarding_title.pack(side="left")
+
+        cards = tk.Frame(self._onboarding_frame, bg=C_SURFACE_SUBTLE)
+        cards.pack(side="top", fill="both", expand=True)
+
+        card_specs = (
+            (
+                "new_tab",
+                "add_tab",
+                "New Custom Tab",
+                "Create a dedicated tab with your own groups and buttons",
+            ),
+            (
+                "builtin_group",
+                "tab_builtin",
+                "Add to Built-in Tab",
+                "Place a custom group directly inside Home or another built-in tab",
+            ),
+            (
+                "template",
+                "star",
+                "Starter Template",
+                "Start from a ready-made Ribbon layout and customize labels & macros",
+            ),
+        )
+        self._onboarding_cards: dict[str, tk.Frame] = {}
+        for idx, (action_key, icon_key, title, desc) in enumerate(card_specs):
+            card = tk.Frame(
+                cards,
+                bg=C_BG_CARD,
+                highlightbackground=C_BORDER,
+                highlightthickness=1,
+                padx=12,
+                pady=10,
+                cursor="hand2",
+            )
+            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
+            cards.columnconfigure(idx, weight=1)
+
+            row_top = tk.Frame(card, bg=C_BG_CARD, cursor="hand2")
+            row_top.pack(fill="x")
+            ico = tk.Label(row_top, image=self.ui_icons.get(icon_key, ""), bg=C_BG_CARD, cursor="hand2")
+            ico.pack(side="left", padx=(0, 6))
+            lbl_t = tk.Label(
+                row_top, text=title, font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_PRIMARY, cursor="hand2"
+            )
+            lbl_t.pack(side="left")
+            lbl_d = tk.Label(
+                card,
+                text=desc,
+                font=FONT_UI_CAPTION,
+                bg=C_BG_CARD,
+                fg=C_TEXT_MUTED,
+                anchor="w",
+                justify="left",
+                wraplength=240,
+                cursor="hand2",
+            )
+            lbl_d.pack(fill="x", pady=(4, 0))
+
+            widgets = (card, row_top, ico, lbl_t, lbl_d)
+
+            def _enter(_e, c=card, ws=widgets):
+                c.configure(highlightbackground=C_ACCENT, bg=C_RADIO_SELECTED_BG)
+                for w in ws[1:]:
+                    w.configure(bg=C_RADIO_SELECTED_BG)
+
+            def _leave(_e, c=card, ws=widgets):
+                c.configure(highlightbackground=C_BORDER, bg=C_BG_CARD)
+                for w in ws[1:]:
+                    w.configure(bg=C_BG_CARD)
+
+            def _click(_e, ak=action_key):
+                self.trigger_onboarding_action(ak)
+
+            for w in widgets:
+                w.bind("<Enter>", _enter, add="+")
+                w.bind("<Leave>", _leave, add="+")
+                w.bind("<Button-1>", _click, add="+")
+            self._onboarding_cards[action_key] = card
+
+        cards.rowconfigure(0, weight=1)
+
+    def _build_ribbon_view(self) -> None:
+        self._ribbon_frame = tk.Frame(self._stage, bg=C_SURFACE_SUBTLE, padx=8, pady=6)
 
         self.banner = tk.Label(
-            self,
+            self._ribbon_frame,
             text="",
             font=FONT_UI_BODY,
             bg=C_ERROR_BG,
             fg=C_DANGER,
             anchor="w",
-            justify="left",
             padx=8,
-            pady=4,
+            pady=3,
         )
 
-        self.preview_card = tk.Frame(
-            self, bg=C_SURFACE_SUBTLE, highlightbackground=C_BORDER, highlightthickness=1, padx=8, pady=8
-        )
-        self.preview_card.pack(fill="both", expand=True)
+        self.qat_bar = tk.Frame(self._ribbon_frame, bg=C_SURFACE_SUBTLE)
 
-        self.qat_bar = tk.Frame(self.preview_card, bg=C_SURFACE_SUBTLE)
-        self.preview_tab_strip = tk.Frame(self.preview_card, bg=C_CHIP_BG, height=28)
+        # Tab strip: [File] [Home] [Insert] [Custom Tab] [+ Tab]  ... [Preserved] [Summary]
+        self.preview_tab_strip = tk.Frame(self._ribbon_frame, bg=C_CHIP_BG, height=28)
         self.preview_tab_strip.pack(fill="x")
 
-        band_outer = tk.Frame(
-            self.preview_card, bg=_BG, highlightbackground=C_CHIP_HOVER, highlightthickness=1
+        self._tab_right = tk.Frame(self.preview_tab_strip, bg=C_CHIP_BG)
+        self._tab_right.pack(side="right", padx=(6, 4))
+
+        self.lbl_summary = tk.Label(
+            self._tab_right,
+            text="",
+            font=FONT_UI_CAPTION,
+            bg=C_CHIP_BG,
+            fg=C_TEXT_MUTED,
         )
-        band_outer.pack(fill="x", pady=(2, 0))
+        self.lbl_summary.pack(side="right", padx=(6, 0))
+
+        self._preserved_pill = tk.Label(
+            self._tab_right,
+            text="",
+            font=FONT_UI_CAPTION_BOLD,
+            bg=C_WARNING_BG,
+            fg=C_WARNING,
+            highlightbackground=C_WARNING,
+            highlightthickness=1,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        )
+        self._preserved_pill.bind(
+            "<Enter>",
+            lambda e: self._tooltip.schedule(
+                "Advanced RibbonX blocks present in this file are preserved losslessly on Save.\n"
+                "Use File ▸ XML Exchange to inspect or edit them externally.",
+                x=e.x_root,
+                y=e.y_root,
+            ),
+            add="+",
+        )
+        self._preserved_pill.bind("<Leave>", lambda _e: self._tooltip.hide(), add="+")
+
+        band_outer = tk.Frame(
+            self._ribbon_frame,
+            bg=_BG,
+            highlightbackground=C_CHIP_HOVER,
+            highlightthickness=1,
+        )
+        band_outer.pack(fill="both", expand=True, pady=(2, 0))
+
         self.preview_canvas = tk.Canvas(
-            band_outer, bg=_BG, bd=0, highlightthickness=0, height=BAND_H + 40
+            band_outer,
+            bg=_BG,
+            bd=0,
+            highlightthickness=0,
+            height=CANVAS_BAND_HEIGHT,
         )
         sb_x = ttk.Scrollbar(
             band_outer,
@@ -233,42 +453,134 @@ class LivePreviewPane(tk.Frame):
             style="Horizontal.TScrollbar",
         )
         self.preview_canvas.configure(xscrollcommand=sb_x.set)
-        self.preview_canvas.pack(side="top", fill="x")
+        self.preview_canvas.pack(side="top", fill="both", expand=True)
         sb_x.pack(side="bottom", fill="x")
 
         self.preview_band = tk.Frame(self.preview_canvas, bg=_BG, padx=6, pady=4)
         self.preview_canvas.create_window((0, 0), window=self.preview_band, anchor="nw")
         self.preview_band.bind("<Configure>", self._sync_scroll)
 
-        self.badges = tk.Frame(self.preview_card, bg=C_SURFACE_SUBTLE)
-        self.badges.pack(fill="x", pady=(6, 0))
+    def _show_view(self, mode: str) -> None:
+        self._view_mode = mode
+        for key, frame in (
+            ("hero", self._hero_frame),
+            ("onboarding", self._onboarding_frame),
+            ("ribbon", self._ribbon_frame),
+        ):
+            if key == mode:
+                if not frame.winfo_manager():
+                    frame.pack(fill="both", expand=True)
+            else:
+                if frame.winfo_manager():
+                    frame.pack_forget()
 
     def _sync_scroll(self, _event=None) -> None:
         self.preview_canvas.configure(scrollregion=self.preview_canvas.bbox("all"))
-        self.preview_canvas.configure(height=max(BAND_H + 40, self.preview_band.winfo_reqheight()))
 
-    # ------------------------------------------------------------------ public
+    # ------------------------------------------------------------------ public API
     def update_preview(
-        self, ribbon: PvRibbon, custom_images: dict[str, bytes], host_label: str = "Excel"
+        self,
+        ribbon: PvRibbon,
+        custom_images: dict[str, bytes],
+        host_label: str = "Excel",
+        *,
+        has_document: bool = True,
+        selected_key: str | None = None,
+        preserved_tags: list[str] | None = None,
+        recent_files: list[str] | None = None,
     ) -> None:
-        """Draw `ribbon`; on XML errors keep the last valid drawing under a red banner."""
-        self._custom_images = custom_images
-        self._host_label = host_label
+        """Render Hero, Onboarding, or active Interactive Ribbon Canvas."""
+        self._custom_images = custom_images or {}
+        self._host_label = host_label or "Excel"
+        self._preserved_tags = list(preserved_tags or ())
+        if selected_key is not None:
+            self._selected_key = selected_key
+
+        if not has_document:
+            self._shown = None
+            self._populate_hero_recents(recent_files or [])
+            self._show_view("hero")
+            return
+
+        has_custom_content = any(
+            (not t.builtin) or any(not g.builtin for g in t.groups) for t in ribbon.tabs
+        ) or bool(self._preserved_tags) or bool(ribbon.start_from_scratch)
+
+        if not has_custom_content and not ribbon.errors:
+            self._shown = ribbon
+            self._onboarding_title.configure(
+                text=f"{self._host_label} document has no Custom Ribbon yet — pick a quick way to start:"
+            )
+            self._show_view("onboarding")
+            return
+
+        self._show_view("ribbon")
         if ribbon.errors:
-            kept = " - showing the last valid XML." if self._shown is not None else ""
-            self.banner.config(text=f"{ribbon.errors[0]}{kept}")
-            self.banner.pack(fill="x", pady=(0, 4), before=self.preview_card)
+            self.banner.config(text=ribbon.errors[0])
+            self.banner.pack(fill="x", pady=(0, 4), before=self.preview_tab_strip)
             if self._shown is None:
                 self._render(PvRibbon())
             return
+
         self.banner.pack_forget()
         self._shown = ribbon
+        self._focus_tab_for_key(ribbon, self._selected_key)
         self._render(ribbon)
 
-    # ------------------------------------------------------------------ pools & render
+    def set_selected_key(self, key: str | None) -> None:
+        """Highlight the slot matching `key` (and switch tab if needed)."""
+        self._selected_key = key
+        if self._view_mode != "ribbon" or self._shown is None:
+            return
+        prev_tab = self._active_tab_key
+        self._focus_tab_for_key(self._shown, key)
+        if self._active_tab_key != prev_tab:
+            self._render(self._shown)
+        else:
+            self._apply_selection_highlights()
+
+    def _populate_hero_recents(self, recent_files: list[str]) -> None:
+        for child in self._hero_recents_row.winfo_children():
+            child.destroy()
+        for path in recent_files[:3]:
+            name = os.path.basename(path)
+            chip = create_studio_button(
+                self._hero_recents_row,
+                name,
+                lambda p=path: self._on_open_recent(p) if self._on_open_recent else None,
+                variant="chip",
+                tooltip=path,
+            )
+            chip.pack(side="left", padx=(0, 6))
+
+    def _focus_tab_for_key(self, ribbon: PvRibbon, key: str | None) -> None:
+        if not key:
+            return
+        for tab in ribbon.tabs:
+            if tab.key == key:
+                self._active_tab_key = tab.key
+                return
+            for grp in tab.groups:
+                if grp.key == key:
+                    self._active_tab_key = tab.key
+                    return
+                if grp.launcher and grp.launcher.key == key:
+                    self._active_tab_key = tab.key
+                    return
+                for col in grp.columns:
+                    if col.key == key:
+                        self._active_tab_key = tab.key
+                        return
+                    for row in col.rows:
+                        for ctrl in row.items:
+                            if ctrl.key == key:
+                                self._active_tab_key = tab.key
+                                return
+
+    # ------------------------------------------------------------------ pools & slots
     def _init_pools(self) -> None:
         self._qat_header = tk.Label(
-            self.qat_bar, text="Quick Access:", font=("Segoe UI", 8), bg="#f1f5f9", fg=C_TEXT_MUTED
+            self.qat_bar, text="Quick Access:", font=FONT_UI_CAPTION, bg=C_SURFACE_SUBTLE, fg=C_TEXT_MUTED
         )
         self._qat_header.pack(side="left", padx=(0, 4))
         self._qat_pool = _SlotPool(self._make_qat_slot)
@@ -276,7 +588,7 @@ class LivePreviewPane(tk.Frame):
         self._file_tab_lbl = tk.Label(
             self.preview_tab_strip,
             text="  File  ",
-            font=("Segoe UI", 9),
+            font=FONT_UI_BODY,
             bg=C_SUCCESS,
             fg="#ffffff",
             padx=6,
@@ -285,11 +597,75 @@ class LivePreviewPane(tk.Frame):
         self._file_tab_lbl.pack(side="left")
         self._tab_pool = _SlotPool(self._make_tab_slot)
 
+        self._add_tab_chip = tk.Label(
+            self.preview_tab_strip,
+            text=" + Tab ",
+            font=FONT_UI_CAPTION_BOLD,
+            bg=C_SURFACE_SUBTLE,
+            fg=C_ACCENT,
+            highlightbackground=C_BORDER,
+            highlightthickness=1,
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self._add_tab_chip.bind("<Button-1>", lambda _e: self.trigger_inline_add_tab())
+        self._add_tab_chip.bind(
+            "<Enter>",
+            lambda e: (
+                self._add_tab_chip.configure(bg=C_RADIO_SELECTED_BG, highlightbackground=C_ACCENT),
+                self._tooltip.schedule("Add a new custom tab", x=e.x_root, y=e.y_root),
+            ),
+        )
+        self._add_tab_chip.bind(
+            "<Leave>",
+            lambda _e: (
+                self._add_tab_chip.configure(bg=C_SURFACE_SUBTLE, highlightbackground=C_BORDER),
+                self._tooltip.hide(),
+            ),
+        )
+
         self._msg_label = tk.Label(
-            self.preview_band, text="", font=("Segoe UI", 9), bg=_BG, fg=C_TEXT_MUTED
+            self.preview_band, text="", font=FONT_UI_BODY, bg=_BG, fg=C_TEXT_MUTED
         )
         self._group_pool = _SlotPool(self._make_group_slot)
-        self._badge_pool = _SlotPool(self._make_badge_slot)
+
+        # Ghost "+ Add Group" card placed at the right end of the active tab band
+        self._add_group_card = tk.Frame(
+            self.preview_band,
+            bg=C_SURFACE_SUBTLE,
+            highlightbackground=C_BORDER,
+            highlightthickness=1,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        ag_inner = tk.Frame(self._add_group_card, bg=C_SURFACE_SUBTLE, cursor="hand2")
+        ag_inner.place(relx=0.5, rely=0.5, anchor="center")
+        ag_ico = tk.Label(ag_inner, image=self.ui_icons.get("add_group", ""), bg=C_SURFACE_SUBTLE, cursor="hand2")
+        ag_ico.pack(side="top", pady=(0, 2))
+        ag_lbl = tk.Label(
+            ag_inner, text="+ Add Group", font=FONT_UI_CAPTION_BOLD, bg=C_SURFACE_SUBTLE, fg=C_ACCENT, cursor="hand2"
+        )
+        ag_lbl.pack(side="top")
+        self._add_group_card.configure(width=92, height=BAND_H + 16)
+        self._add_group_card.pack_propagate(False)
+        for w in (self._add_group_card, ag_inner, ag_ico, ag_lbl):
+            w.bind("<Button-1>", lambda _e: self.trigger_inline_add_group())
+            w.bind(
+                "<Enter>",
+                lambda _e, c=self._add_group_card, ws=(ag_inner, ag_ico, ag_lbl): (
+                    c.configure(bg=C_RADIO_SELECTED_BG, highlightbackground=C_ACCENT),
+                    [x.configure(bg=C_RADIO_SELECTED_BG) for x in ws],
+                ),
+            )
+            w.bind(
+                "<Leave>",
+                lambda _e, c=self._add_group_card, ws=(ag_inner, ag_ico, ag_lbl): (
+                    c.configure(bg=C_SURFACE_SUBTLE, highlightbackground=C_BORDER),
+                    [x.configure(bg=C_SURFACE_SUBTLE) for x in ws],
+                ),
+            )
 
     def _bind_slot_events(self, widgets, state: dict, on_click=None) -> None:
         tip = self._tooltip
@@ -303,7 +679,9 @@ class LivePreviewPane(tk.Frame):
             w.bind("<ButtonPress>", lambda _e: tip.hide(), add="+")
             w.bind(
                 "<Button-1>",
-                on_click if on_click is not None else (
+                on_click
+                if on_click is not None
+                else (
                     lambda _e, s=state: self.on_select_key(s["tag"], s["key"]) if s["key"] else None
                 ),
                 add="+",
@@ -321,32 +699,20 @@ class LivePreviewPane(tk.Frame):
                 w.configure(cursor=cursor)
 
     def _make_qat_slot(self) -> dict:
-        lbl = tk.Label(self.qat_bar, bg="#f1f5f9", padx=2)
+        lbl = tk.Label(self.qat_bar, bg=C_SURFACE_SUBTLE, padx=2)
         slot = {"lbl": lbl, "tag": "", "key": "", "tip": "", "cursor": "", "hide": lbl.pack_forget}
         self._bind_slot_events([lbl], slot)
         return slot
 
     def _make_tab_slot(self) -> dict:
-        lbl = tk.Label(self.preview_tab_strip, padx=6, pady=3, cursor="hand2")
+        lbl = tk.Label(self.preview_tab_strip, padx=8, pady=3, cursor="hand2")
         slot = {"lbl": lbl, "tab": None, "hide": lbl.pack_forget}
         lbl.bind("<Button-1>", lambda _e, s=slot: self._on_tab_click(s["tab"]) if s["tab"] else None)
         return slot
 
-    def _make_badge_slot(self) -> dict:
-        lbl = tk.Label(
-            self.badges,
-            font=("Segoe UI", 8),
-            bg="#ffffff",
-            highlightbackground="#cbd5e1",
-            highlightthickness=1,
-            padx=6,
-            pady=1,
-        )
-        return {"lbl": lbl, "hide": lbl.pack_forget}
-
     def _make_group_slot(self) -> dict:
         box = tk.Frame(
-            self.preview_band, bg=_BG, highlightbackground="#e2e8f0", highlightthickness=1, padx=4
+            self.preview_band, bg=_BG, highlightbackground="#e2e8f0", highlightthickness=1, padx=4, pady=1
         )
         content = tk.Frame(box, bg=_BG)
         content.pack(side="top", fill="both", expand=True)
@@ -355,13 +721,23 @@ class LivePreviewPane(tk.Frame):
 
         label_row = tk.Frame(box, bg=_BG)
         label_row.pack(side="bottom", fill="x")
-        lbl = tk.Label(label_row, font=("Segoe UI", 8), bg=_BG, fg=C_TEXT_MUTED)
+        lbl = tk.Label(label_row, font=FONT_UI_CAPTION, bg=_BG, fg=C_TEXT_MUTED)
         lbl.pack(side="left", expand=True)
+
+        add_ctrl_btn = tk.Label(
+            label_row,
+            text="+",
+            font=FONT_UI_CAPTION_BOLD,
+            bg=C_SURFACE_SUBTLE,
+            fg=C_ACCENT,
+            padx=4,
+            cursor="hand2",
+        )
 
         note = tk.Label(
             content, text="built-in", font=("Segoe UI", 8, "italic"), bg=_BUILTIN_BG, fg=_DISABLED_FG
         )
-        launcher = tk.Label(label_row, text="↘", font=("Segoe UI", 8), bg=_BG, fg=C_TEXT_MUTED)
+        launcher = tk.Label(label_row, text="↘", font=FONT_UI_CAPTION, bg=_BG, fg=C_TEXT_MUTED)
         launcher_state = {"tag": "dialogBoxLauncher", "key": "", "tip": "", "cursor": ""}
         self._bind_slot_events([launcher], launcher_state)
 
@@ -371,6 +747,7 @@ class LivePreviewPane(tk.Frame):
             "spacer": spacer,
             "label_row": label_row,
             "lbl": lbl,
+            "add_ctrl_btn": add_ctrl_btn,
             "note": note,
             "launcher": launcher,
             "launcher_state": launcher_state,
@@ -381,6 +758,21 @@ class LivePreviewPane(tk.Frame):
             "col_pool": _SlotPool(lambda c=content: self._make_col_slot(c)),
             "hide": box.pack_forget,
         }
+        add_ctrl_btn.bind(
+            "<Button-1>",
+            lambda _e, s=slot: (self.trigger_inline_add_control(s["key"]), "break")[1] if s["key"] else None,
+        )
+        add_ctrl_btn.bind(
+            "<Enter>",
+            lambda e, b=add_ctrl_btn: (
+                b.configure(bg=C_RADIO_SELECTED_BG),
+                self._tooltip.schedule("Add control to this group", x=e.x_root, y=e.y_root),
+            ),
+        )
+        add_ctrl_btn.bind(
+            "<Leave>",
+            lambda _e, b=add_ctrl_btn: (b.configure(bg=C_SURFACE_SUBTLE), self._tooltip.hide()),
+        )
         self._bind_slot_events([box, content, lbl, label_row], slot)
         return slot
 
@@ -389,7 +781,7 @@ class LivePreviewPane(tk.Frame):
         sep_state = {"tag": "separator", "key": "", "tip": "", "cursor": ""}
         self._bind_slot_events([sep], sep_state)
 
-        col = tk.Frame(content, bg=_BG)
+        col = tk.Frame(content, bg=_BG, highlightbackground=_BG, highlightthickness=1)
         large_img = tk.Label(col, bg=_BG)
         large_lbl = tk.Label(col, bg=_BG, wraplength=LARGE_LABEL_WRAP, justify="center")
         large_state = {"tag": "", "key": "", "tip": "", "cursor": ""}
@@ -419,13 +811,13 @@ class LivePreviewPane(tk.Frame):
         }
 
     def _make_ctrl_slot(self, parent: tk.Frame) -> dict:
-        frame = tk.Frame(parent, bg=_BG)
+        frame = tk.Frame(parent, bg=_BG, highlightbackground=_BG, highlightthickness=1)
         img = tk.Label(frame, bg=_BG)
         lbl = tk.Label(frame, bg=_BG)
         field_box = tk.Frame(frame, bg=_BG, highlightbackground=C_BORDER, highlightthickness=1, height=18)
         field_box.pack_propagate(False)
-        field_lbl = tk.Label(field_box, font=("Segoe UI", 9), anchor="w")
-        field_arrow = tk.Label(field_box, text="▾", font=("Segoe UI", 8), fg=C_TEXT_MUTED)
+        field_lbl = tk.Label(field_box, font=FONT_UI_BODY, anchor="w")
+        field_arrow = tk.Label(field_box, text="▾", font=FONT_UI_CAPTION, fg=C_TEXT_MUTED)
         slot = {
             "frame": frame,
             "img": img,
@@ -442,10 +834,36 @@ class LivePreviewPane(tk.Frame):
         self._bind_slot_events([frame, img, lbl, field_box], slot)
         return slot
 
+    # ------------------------------------------------------------------ rendering
+    def _register_highlight_target(self, key: str, frame: tk.Frame, rest_bg: str, rest_border: str) -> None:
+        if not key:
+            return
+        self._slot_highlights.setdefault(key, []).append((frame, rest_bg, rest_border))
+
+    def _apply_selection_highlights(self) -> None:
+        sel = self._selected_key
+        for key, targets in self._slot_highlights.items():
+            active = bool(sel and key == sel)
+            for frame, rest_bg, rest_border in targets:
+                try:
+                    if not frame.winfo_exists():
+                        continue
+                    frame.configure(
+                        highlightbackground=C_ACCENT if active else rest_border,
+                        highlightthickness=2 if active else 1,
+                        bg=C_RADIO_SELECTED_BG if active else rest_bg,
+                    )
+                except tk.TclError:
+                    pass
+
     def _render(self, ribbon: PvRibbon) -> None:
         self._tooltip.hide()
-        set_window_redraw(self.preview_card, False)
+        self._slot_highlights.clear()
+        set_window_redraw(self._ribbon_frame, False)
         try:
+            self._file_tab_lbl.configure(
+                bg=_HOST_FILE_TAB_COLORS.get(self._host_label, C_SUCCESS)
+            )
             self._render_qat(ribbon)
             tabs = ribbon.tabs
             custom_tabs = [t for t in tabs if not t.builtin]
@@ -454,9 +872,17 @@ class LivePreviewPane(tk.Frame):
                 len(row.items) for g in custom_groups for col in g.columns for row in col.rows
             )
             self.lbl_summary.config(
-                text=f"{self._host_label} · {len(custom_tabs)} custom tab(s) · "
-                f"{len(custom_groups)} custom group(s) · {n_ctrls} control(s)"
+                text=f"{self._host_label} · {len(custom_tabs)} tab(s) · "
+                f"{len(custom_groups)} group(s) · {n_ctrls} control(s)"
             )
+
+            if self._preserved_tags:
+                self._preserved_pill.configure(
+                    text="Preserved: " + ", ".join(self._preserved_tags)
+                )
+                self._preserved_pill.pack(side="right", padx=(4, 0))
+            else:
+                self._preserved_pill.pack_forget()
 
             active = next((t for t in tabs if t.key == self._active_tab_key), None)
             if active is None:
@@ -466,25 +892,30 @@ class LivePreviewPane(tk.Frame):
             self._render_tab_strip(ribbon, active)
 
             self._group_pool.reset()
+            self._add_group_card.pack_forget()
             if active is None:
-                self._message(
-                    "No visible tab: the XML Editor is empty, has no <tab>, or startFromScratch hides "
-                    "every built-in tab. New Tab (right-click the file row) starts a design."
-                )
-            elif not active.groups:
-                self._message("This tab has no visible group.")
+                self._message("No visible tab — click '+ Tab' above to create your first Ribbon tab.")
             else:
                 self._msg_label.pack_forget()
                 prev_box = None
                 for group in active.groups:
                     prev_box = self._render_group(group, prev_box)
+                if self._on_add_group is not None:
+                    _pack_ordered(
+                        self._add_group_card,
+                        prev_box,
+                        self.preview_band,
+                        side="left",
+                        fill="y",
+                        padx=(2, 4),
+                    )
             self._group_pool.hide_unused()
 
-            self._render_badges(ribbon)
+            self._apply_selection_highlights()
             self.preview_band.update_idletasks()
             self._sync_scroll()
         finally:
-            set_window_redraw(self.preview_card, True)
+            set_window_redraw(self._ribbon_frame, True)
 
     def _message(self, text: str) -> None:
         self._msg_label.configure(text=text)
@@ -496,7 +927,7 @@ class LivePreviewPane(tk.Frame):
             self._qat_pool.hide_unused()
             self.qat_bar.pack_forget()
             return
-        self.qat_bar.pack(fill="x", pady=(0, 4), before=self.preview_tab_strip)
+        self.qat_bar.pack(fill="x", pady=(0, 3), before=self.preview_tab_strip)
         prev: tk.Widget = self._qat_header
         for ctrl in ribbon.qat:
             slot = self._qat_pool.acquire()
@@ -509,6 +940,7 @@ class LivePreviewPane(tk.Frame):
 
     def _render_tab_strip(self, ribbon: PvRibbon, active: PvTab | None) -> None:
         self._tab_pool.reset()
+        self._add_tab_chip.pack_forget()
         prev: tk.Widget = self._file_tab_lbl
         for tab in ribbon.tabs:
             slot = self._tab_pool.acquire()
@@ -523,17 +955,20 @@ class LivePreviewPane(tk.Frame):
             slot["tab"] = tab
             lbl = slot["lbl"]
             lbl.configure(
-                text=f"  {text}  ",
+                text=f" {text} ",
                 font=("Segoe UI", 9, "bold" if is_active else "normal"),
-                bg=_BG if is_active else "#e2e8f0",
+                bg=_BG if is_active else C_CHIP_BG,
                 fg=fg,
             )
             prev = _pack_ordered(lbl, prev, self.preview_tab_strip, side="left", padx=(2, 0))
+        if self._on_add_tab is not None:
+            _pack_ordered(self._add_tab_chip, prev, self.preview_tab_strip, side="left", padx=(6, 0), pady=2)
         self._tab_pool.hide_unused()
 
     def _on_tab_click(self, tab: PvTab) -> None:
         self._active_tab_key = tab.key
         if not tab.builtin:
+            self._selected_key = tab.key
             self.on_select_key("tab", tab.key)
         if self._shown is not None:
             self._render(self._shown)
@@ -545,8 +980,9 @@ class LivePreviewPane(tk.Frame):
         content = slot["content"]
         label_row = slot["label_row"]
         lbl = slot["lbl"]
+        add_btn = slot["add_ctrl_btn"]
 
-        box.configure(bg=bg)
+        box.configure(bg=bg, highlightbackground="#e2e8f0", highlightthickness=1)
         content.configure(bg=bg)
         slot["spacer"].configure(bg=bg)
         label_row.configure(bg=bg)
@@ -563,6 +999,7 @@ class LivePreviewPane(tk.Frame):
 
         if group.builtin:
             slot["launcher"].pack_forget()
+            add_btn.pack_forget()
             slot["note"].pack(side="left", padx=10, after=slot["spacer"])
             self._set_slot_meta(slot, [box, content, lbl, label_row], "group", "", "")
             col_pool.hide_unused()
@@ -582,14 +1019,20 @@ class LivePreviewPane(tk.Frame):
         else:
             slot["launcher"].pack_forget()
 
+        if self._on_add_control is not None:
+            add_btn.pack(side="right", padx=(2, 0))
+        else:
+            add_btn.pack_forget()
+
         prev_col: tk.Widget = slot["spacer"]
         for column in group.columns:
             prev_col = self._render_column(col_pool, content, column, prev_col)
         col_pool.hide_unused()
 
         self._set_slot_meta(
-            slot, [box, content, lbl, label_row], "group", group.key, f"Group '{title}'\nid: {group.key}"
+            slot, [box, content, lbl, label_row], "group", group.key, f"Group '{title}'\nClick to edit properties"
         )
+        self._register_highlight_target(group.key, box, bg, "#e2e8f0")
         return _pack_ordered(box, prev_box, self.preview_band, side="left", fill="y", padx=(0, 4))
 
     def _render_column(
@@ -600,13 +1043,14 @@ class LivePreviewPane(tk.Frame):
             slot["col"].pack_forget()
             sep = slot["sep"]
             if column.key:
-                self._set_slot_meta(slot["sep_state"], [sep], "separator", column.key, "separator")
+                self._set_slot_meta(slot["sep_state"], [sep], "separator", column.key, "Separator")
             else:
                 self._set_slot_meta(slot["sep_state"], [sep], "separator", "", "")
             return _pack_ordered(sep, prev_col, content, side="left", fill="y", padx=4, pady=2)
 
         slot["sep"].pack_forget()
         col = slot["col"]
+        col.configure(bg=_BG, highlightbackground=_BG, highlightthickness=1)
         if column.kind == "large":
             for row_slot in slot["rows"]:
                 row_slot["hide"]()
@@ -650,16 +1094,16 @@ class LivePreviewPane(tk.Frame):
             prev_ctrl = self._render_normal(normal_pool, row_slot["row_frame"], item, prev=prev_ctrl)
         normal_pool.hide_unused()
 
-    # ------------------------------------------------------------------ controls
     def _render_large(self, col_slot: dict, ctrl: PvControl) -> None:
         fg = C_TEXT_PRIMARY if ctrl.enabled else _DISABLED_FG
-        widgets = [col_slot["col"]]
+        col = col_slot["col"]
+        widgets = [col]
         img = col_slot["large_img"]
         lbl = col_slot["large_lbl"]
 
         photo = (self._icon(ctrl, 32) or self._type_icon(ctrl, 32)) if ctrl.show_image else None
         if photo is not None:
-            img.configure(image=photo)
+            img.configure(image=photo, bg=_BG)
             img.pack(side="top", pady=(2, 1))
             widgets.append(img)
         else:
@@ -673,6 +1117,7 @@ class LivePreviewPane(tk.Frame):
                 text=text,
                 font=("Segoe UI", 9, "italic" if ctrl.label_dynamic else "normal"),
                 fg=fg,
+                bg=_BG,
             )
             lbl.pack(side="top", after=img if photo is not None else None)
             widgets.append(lbl)
@@ -680,6 +1125,7 @@ class LivePreviewPane(tk.Frame):
             lbl.pack_forget()
 
         self._set_slot_meta(col_slot["large_state"], widgets, ctrl.tag, ctrl.key, self._control_tip(ctrl))
+        self._register_highlight_target(ctrl.key, col, _BG, _BG)
 
     def _render_normal(
         self, pool: _SlotPool, parent: tk.Frame, ctrl: PvControl, pad: int = 2, prev: tk.Widget | None = None
@@ -687,6 +1133,7 @@ class LivePreviewPane(tk.Frame):
         slot = pool.acquire()
         fg = C_TEXT_PRIMARY if ctrl.enabled else _DISABLED_FG
         frame = slot["frame"]
+        frame.configure(bg=_BG, highlightbackground=_BG, highlightthickness=1)
         img = slot["img"]
         lbl = slot["lbl"]
         field_box = slot["field_box"]
@@ -703,7 +1150,7 @@ class LivePreviewPane(tk.Frame):
         elif ctrl.show_image:
             photo = self._icon(ctrl, 16)
         if photo is not None:
-            img.configure(image=photo)
+            img.configure(image=photo, bg=_BG)
             prev_inner: tk.Widget | None = _pack_ordered(img, None, frame, side="left")
             widgets.append(img)
         else:
@@ -712,7 +1159,7 @@ class LivePreviewPane(tk.Frame):
 
         if ctrl.tag in ("dropDown", "comboBox", "editBox"):
             if ctrl.show_label and text:
-                lbl.configure(text=text, font=font, fg=fg)
+                lbl.configure(text=text, font=font, fg=fg, bg=_BG)
                 prev_inner = _pack_ordered(lbl, prev_inner, frame, side="left", padx=(2, 4))
                 widgets.append(lbl)
             else:
@@ -738,52 +1185,27 @@ class LivePreviewPane(tk.Frame):
             if ctrl.tag in _MENU_LIKE:
                 text = f"{text} ▾" if text else "▾"
             if (ctrl.show_label or photo is None) and text:
-                lbl.configure(text=text, font=font, fg=fg)
+                lbl.configure(text=text, font=font, fg=fg, bg=_BG)
                 _pack_ordered(lbl, prev_inner, frame, side="left", padx=(2, 0))
                 widgets.append(lbl)
             else:
                 lbl.pack_forget()
 
         self._set_slot_meta(slot, widgets, ctrl.tag, ctrl.key, self._control_tip(ctrl))
+        self._register_highlight_target(ctrl.key, frame, _BG, _BG)
         return _pack_ordered(frame, prev, parent, side="left", padx=pad, pady=1)
 
-    def _render_badges(self, ribbon: PvRibbon) -> None:
-        self._badge_pool.reset()
-        chips: list[tuple[str, str]] = []
-        if ribbon.start_from_scratch:
-            chips.append(("startFromScratch: built-in tabs hidden", C_WARNING))
-        for id_mso, action in ribbon.commands:
-            chips.append((f"<command idMso=\"{id_mso}\"> → {action or 'repurposed'}", C_ACCENT))
-        if ribbon.has_backstage:
-            chips.append(("<backstage> customized (File tab)", C_ACCENT))
-        for note in ribbon.notes:
-            chips.append((note, C_WARNING))
-        prev: tk.Widget | None = None
-        for text, color in chips:
-            slot = self._badge_pool.acquire()
-            lbl = slot["lbl"]
-            lbl.configure(text=text, fg=color)
-            prev = _pack_ordered(lbl, prev, self.badges, side="left", padx=(0, 4))
-        self._badge_pool.hide_unused()
-
     # ------------------------------------------------------------------ helpers
-
     @staticmethod
     def _control_tip(ctrl: PvControl) -> str:
-        lines = [f"<{ctrl.tag}> {_display_label(ctrl) or ''}".rstrip()]
-        if ctrl.key:
-            lines.append(f"{'idMso' if ctrl.builtin else 'id'}: {ctrl.key}")
-        for attr in ("onAction", "onChange", "getPressed", "screentip", "supertip", "keytip"):
-            if ctrl.attrs.get(attr):
-                lines.append(f"{attr}: {ctrl.attrs[attr]}")
-        if ctrl.image:
-            kind, name = ctrl.image
-            lines.append(
-                {"custom": f"image: {name} (custom PNG)", "mso": f"imageMso: {name} (generic icon)",
-                 "dynamic": f"getImage: {name}"}[kind]
-            )
+        lines = [f"{ctrl.tag}: {_display_label(ctrl) or ctrl.key}".rstrip()]
+        macro = ctrl.attrs.get("onAction") or ctrl.attrs.get("onChange")
+        if macro:
+            lines.append(f"Macro: {macro}()")
+        if ctrl.attrs.get("supertip"):
+            lines.append(f"Tooltip: {ctrl.attrs['supertip']}")
         if not ctrl.enabled:
-            lines.append("enabled: false")
+            lines.append("State: Disabled")
         return "\n".join(lines)
 
     def _type_icon(self, ctrl: PvControl, size: int):
@@ -791,7 +1213,6 @@ class LivePreviewPane(tk.Frame):
         return self._vault_photo(key, size, ctrl.enabled) if key else None
 
     def _icon(self, ctrl: PvControl, size: int):
-        """Icon for a control at `size` px, or None when Office would draw none."""
         if ctrl.image is None:
             return None
         kind, name = ctrl.image
