@@ -17,10 +17,12 @@ from .dialogs import (
 )
 from .explorer_pane import ExplorerPane
 from .icons import UIIconVault
+from .icons_pane import CustomIconsPane
 from .macro_manager import MacroManagerDialog, MacroManagerPane
 from .main_window import RibbonDesignerStudio
 from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
+from .workspace_tabs import WorkspaceTabsPane
 from .widgets import (
     FlatDropdownMenu,
     FlatSelector,
@@ -34,6 +36,7 @@ from .widgets import (
 
 __all__ = [
     "CustomIconManagerDialog",
+    "CustomIconsPane",
     "DropdownItemsDialog",
     "ExplorerPane",
     "FlatDropdownMenu",
@@ -50,6 +53,7 @@ __all__ = [
     "SmartHoverTooltip",
     "SyntaxHighlighter",
     "UIIconVault",
+    "WorkspaceTabsPane",
     "attach_tooltip",
     "bind_flat_combobox",
     "bind_hover",

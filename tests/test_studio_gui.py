@@ -388,5 +388,67 @@ class TestEmbeddedMacroManagerPane(unittest.TestCase):
             root.destroy()
 
 
+class TestIconsPaneAndWorkspaceTabs(unittest.TestCase):
+    def test_workspace_tabs_switches_and_calls_before_switch_hook(self) -> None:
+        from ribbon_studio.ui.workspace_tabs import WorkspaceTabsPane
+
+        root = tk.Tk()
+        root.withdraw()
+        flushed = []
+        try:
+            tabs = WorkspaceTabsPane(root, on_before_switch=lambda: flushed.append(True))
+            tabs.pack(fill="both", expand=True)
+            f1 = tk.Frame(tabs.content_area)
+            f2 = tk.Frame(tabs.content_area)
+            f3 = tk.Frame(tabs.content_area)
+            tabs.add_tab("properties", "Properties", f1)
+            tabs.add_tab("vba", "VBA Macros", f2)
+            tabs.add_tab("icons", "Icons", f3)
+            root.update_idletasks()
+
+            self.assertEqual(tabs.active_tab(), "properties")
+            tabs.select_tab("vba")
+            root.update_idletasks()
+            self.assertEqual(tabs.active_tab(), "vba")
+            self.assertEqual(len(flushed), 1)
+
+            tabs.set_badge("vba", "3/4", "warning")
+            self.assertEqual(tabs.badge_text("vba"), "3/4")
+        finally:
+            root.destroy()
+
+    def test_icons_pane_displays_custom_pngs_and_tracks_usage(self) -> None:
+        import io
+        from PIL import Image
+        from ribbon_studio.ui.icons_pane import CustomIconsPane
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            studio = _FakeStudioForTask4(root)
+            tab = RibbonNode("tab", "tab_1", "Tools")
+            grp = RibbonNode("group", "grp_1", "Main")
+            b1 = RibbonNode("button", "btn_1", "Logo Action")
+            b1.attributes["image"] = "brand_logo"
+            grp.add_child(b1)
+            tab.add_child(grp)
+            studio.ribbon_model.add_child(tab)
+            studio.selected_node = b1
+
+            buf = io.BytesIO()
+            Image.new("RGBA", (32, 32), (3, 105, 161, 255)).save(buf, format="PNG")
+            studio.custom_icons["brand_logo"] = buf.getvalue()
+
+            pane = CustomIconsPane(root, studio=studio)
+            pane.pack(fill="both", expand=True)
+            pane.refresh()
+            root.update_idletasks()
+
+            self.assertEqual(pane.icon_count(), 1)
+            self.assertEqual(pane.usage_count("brand_logo"), 1)
+        finally:
+            root.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()
