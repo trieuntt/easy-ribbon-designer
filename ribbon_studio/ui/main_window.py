@@ -35,8 +35,8 @@ from ..config import (
     C_TREE_HOVER_BG,
     C_TREE_SEL_BG,
     C_TREE_SEL_FG,
-    C_XML_ATTR,
-    C_XML_STRING,
+    C_SUCCESS_TEXT,
+    C_WARNING_TEXT,
     FONT_UI_BODY,
     FONT_UI_BODY_BOLD,
     FONT_UI_BODY_ITALIC,
@@ -76,7 +76,6 @@ from ..core import (
     detect_office_host,
     extract_ribbon_callbacks,
     find_leftover_work_copy,
-    find_validation_error_lines,
     format_xml_string,
     generate_dynamic_callback_stub,
     inject_office_package,
@@ -98,7 +97,6 @@ from ..models import (
     node_title,
     safe_xml_id,
 )
-from .code_panes import XmlEditorPane
 from .context_menu import show_document_context_menu, show_tree_context_menu
 from .dialogs import (
     CustomIconManagerDialog,
@@ -368,8 +366,8 @@ class RibbonDesignerStudio(tk.Tk):
     _MESSAGE_COLORS = {
         "idle": C_TEXT_SECONDARY,
         "active": C_ACCENT,
-        "success": C_XML_STRING,
-        "warning": C_XML_ATTR,
+        "success": C_SUCCESS_TEXT,
+        "warning": C_WARNING_TEXT,
         "error": C_DANGER,
     }
 

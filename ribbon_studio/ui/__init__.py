@@ -3,7 +3,6 @@
 from .code_panes import (
     LineNumberGutter,
     SyntaxHighlighter,
-    XmlEditorPane,
     build_code_editor_surface,
 )
 from .dialogs import (
@@ -49,7 +48,6 @@ __all__ = [
     "SmartHoverTooltip",
     "SyntaxHighlighter",
     "UIIconVault",
-    "XmlEditorPane",
     "attach_tooltip",
     "bind_flat_combobox",
     "bind_hover",
