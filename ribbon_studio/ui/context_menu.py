@@ -40,7 +40,8 @@ def _select_row_for_menu(studio, item_id: str) -> None:
     # Rows that are not controls (file, preserved blocks) must not keep acting on the
     # previously selected control; control rows get their node right away.
     studio.selected_node = studio._node_map.get(item_id)
-    studio._update_action_glyphs()
+    if hasattr(studio, "_update_action_glyphs"):
+        studio._update_action_glyphs()
     if hasattr(studio, "properties_inspector"):
         if studio.selected_node is None and "preserved" not in tree.item(item_id, "tags"):
             studio.properties_inspector.set_preserved_block(None)
@@ -154,14 +155,16 @@ def show_tree_context_menu(studio, event) -> None:
     dropdown_menu = getattr(studio, "_flat_dropdown_menu", None)
     if dropdown_menu is not None:
         dropdown_menu.close()
-    studio._clear_tree_hover()
+    if hasattr(studio, "_clear_tree_hover"):
+        studio._clear_tree_hover()
     item_id = studio.tree.identify_row(event.y)
     if not item_id:
         studio.tree.selection_set(())
         studio.tree.focus("")
         studio.tree.focus_set()
         studio.selected_node = None
-        studio._update_action_glyphs()
+        if hasattr(studio, "_update_action_glyphs"):
+            studio._update_action_glyphs()
         if hasattr(studio, "properties_inspector"):
             studio.properties_inspector.set_preserved_block(None)
         show_document_context_menu(studio, event.x_root, event.y_root)
@@ -181,7 +184,8 @@ def show_tree_context_menu(studio, event) -> None:
             studio.tree.focus("")
             studio.tree.focus_set()
             studio.selected_node = None
-            studio._update_action_glyphs()
+            if hasattr(studio, "_update_action_glyphs"):
+                studio._update_action_glyphs()
             if hasattr(studio, "properties_inspector"):
                 studio.properties_inspector.set_preserved_block(None)
         show_document_context_menu(studio, event.x_root, event.y_root)
@@ -192,12 +196,13 @@ def show_tree_context_menu(studio, event) -> None:
         studio.hover_tooltip.hide()
         menu = _make_menu(studio.tree, relief="flat")
         studio._active_ctx_menu = menu
-        menu.add_command(
-            label="View / Edit in XML Editor",
-            image=studio.ui_icons["jump_xml"],
-            compound="left",
-            command=studio.txt_xml.focus_set,  # the block is already highlighted there
-        )
+        if hasattr(studio, "on_export_xml_file"):
+            menu.add_command(
+                label="Export XML File...",
+                image=studio.ui_icons["save"],
+                compound="left",
+                command=studio.on_export_xml_file,
+            )
         menu.tk_popup(event.x_root, event.y_root)
         return
 
@@ -316,13 +321,6 @@ def show_tree_context_menu(studio, event) -> None:
         compound="left",
         accelerator="Alt+Down",
         command=studio.on_move_down,
-    )
-    menu.add_separator()
-    menu.add_command(
-        label="Jump to Line in XML Editor",
-        image=studio.ui_icons["jump_xml"],
-        compound="left",
-        command=studio.on_ctx_jump_to_xml,
     )
     menu.add_separator()
     menu.add_command(

@@ -144,5 +144,194 @@ class TestInteractiveRibbonCanvas(unittest.TestCase):
             root.destroy()
 
 
+class _FakeStudioForTask4:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.work_copy = object()
+        self.output_path = r"C:\Temp\Sales.xlsm"
+        self._xml_namespace = "http://schemas.microsoft.com/office/2009/07/customui"
+        self._xml_part_label = "customUI14.xml"
+        self.custom_icons: dict[str, bytes] = {}
+        self.vba_snapshot = None
+        self.ribbon_model = RibbonNode("root", "customUI")
+        self.selected_node: RibbonNode | None = None
+        self.ui_icons = UIIconVault.get_photos(16)
+        self.tree_icons = UIIconVault.get_photos(16)
+        self.calls: list[tuple] = []
+
+    def _office_host(self) -> str:
+        return "excel"
+
+    def apply_node_label(self, node: RibbonNode, val: str) -> bool:
+        node.label = val
+        self.calls.append(("label", node.node_id, val))
+        return True
+
+    def apply_node_attr(self, node: RibbonNode, key: str, val: str) -> bool:
+        if val:
+            node.attributes[key] = val
+        else:
+            node.attributes.pop(key, None)
+        self.calls.append(("attr", node.node_id, key, val))
+        return True
+
+    def apply_node_id(self, node: RibbonNode, val: str) -> bool:
+        node.node_id = val
+        self.calls.append(("id", val))
+        return True
+
+    def apply_node_macro(self, node: RibbonNode, val: str) -> bool:
+        node.attributes["onAction"] = val
+        self.calls.append(("macro", node.node_id, val))
+        return True
+
+    def apply_node_dynamic_callback(self, node: RibbonNode, attr: str, val: str, show_stub: bool = False) -> bool:
+        node.attributes[attr] = val
+        return True
+
+    def apply_node_icon_mso(self, node: RibbonNode, val: str) -> bool:
+        node.attributes["imageMso"] = val
+        node.attributes.pop("image", None)
+        return True
+
+    def apply_node_custom_image(self, node: RibbonNode, val: str) -> bool:
+        node.attributes["image"] = val
+        node.attributes.pop("imageMso", None)
+        return True
+
+    def clear_node_icon(self, node: RibbonNode) -> bool:
+        node.attributes.pop("imageMso", None)
+        node.attributes.pop("image", None)
+        return True
+
+    def apply_node_position(self, node: RibbonNode, attr, target: str) -> bool:
+        return True
+
+    def builtin_tabs(self):
+        return [("TabHome", "Home", [])]
+
+    def builtin_groups_of(self, tab):
+        return []
+
+    def select_node_in_tree(self, node: RibbonNode) -> None:
+        self.selected_node = node
+
+    def on_ctx_open_icon_picker(self) -> None:
+        self.calls.append(("icon_picker",))
+
+    def on_open_custom_icons(self) -> None:
+        self.calls.append(("custom_icons",))
+
+    def open_macro_manager(self, node=None) -> None:
+        self.calls.append(("macro_tab", node.node_id if node else None))
+
+    def on_move_up(self) -> None:
+        self.calls.append(("move_up",))
+
+    def on_move_down(self) -> None:
+        self.calls.append(("move_down",))
+
+    def on_duplicate_node(self) -> None:
+        self.calls.append(("duplicate",))
+
+    def on_ctx_delete(self) -> None:
+        self.calls.append(("delete",))
+
+    def on_add_tab(self, after=None) -> None:
+        self.calls.append(("add_tab",))
+
+    def on_add_group(self) -> None:
+        self.calls.append(("add_group",))
+
+    def on_add_button(self) -> None:
+        self.calls.append(("add_button",))
+
+    def on_export_xml_file(self) -> bool:
+        self.calls.append(("export_xml",))
+        return True
+
+    def notify_model_changed(self, *_args, **_kwargs) -> None:
+        pass
+
+
+class TestExplorerAndVisualInspector(unittest.TestCase):
+    def test_explorer_filter_narrows_tree_and_restores_on_clear(self) -> None:
+        from ribbon_studio.ui.explorer_pane import ExplorerPane
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            studio = _FakeStudioForTask4(root)
+            tab1 = RibbonNode("tab", "tab_Ops", "Operations")
+            grp1 = RibbonNode("group", "grp_Rep", "Reports")
+            b1 = RibbonNode("button", "btn_Export", "Export PDF")
+            b2 = RibbonNode("button", "btn_Refresh", "Refresh Data")
+            grp1.add_child(b1)
+            grp1.add_child(b2)
+            tab1.add_child(grp1)
+            studio.ribbon_model.add_child(tab1)
+
+            pane = ExplorerPane(root, studio=studio)
+            pane.pack(fill="both", expand=True)
+            pane.refresh()
+            root.update_idletasks()
+            self.assertEqual(len(pane.visible_nodes()), 4)  # tab + group + 2 buttons
+
+            pane.set_filter("Export")
+            root.update_idletasks()
+            visible_ids = {n.node_id for n in pane.visible_nodes()}
+            self.assertIn("btn_Export", visible_ids)
+            self.assertNotIn("btn_Refresh", visible_ids)
+
+            pane.clear_filter()
+            root.update_idletasks()
+            self.assertEqual(len(pane.visible_nodes()), 4)
+        finally:
+            root.destroy()
+
+    def test_inspector_shows_breadcrumb_size_toggle_and_collapsible_advanced(self) -> None:
+        from ribbon_studio.ui.properties_inspector import PropertiesInspector
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            studio = _FakeStudioForTask4(root)
+            tab = RibbonNode("tab", "tab_Tools", "My Tools")
+            grp = RibbonNode("group", "grp_Main", "Main Actions")
+            btn = RibbonNode("button", "btn_Run", "Run Report")
+            btn.attributes["size"] = "large"
+            btn.attributes["imageMso"] = "HappyFace"
+            grp.add_child(btn)
+            tab.add_child(grp)
+            studio.ribbon_model.add_child(tab)
+            studio.selected_node = btn
+
+            inspector = PropertiesInspector(root, studio=studio)
+            inspector.pack(fill="both", expand=True)
+            root.update_idletasks()
+
+            self.assertIn("My Tools", inspector.breadcrumb_text())
+            self.assertIn("Main Actions", inspector.breadcrumb_text())
+            self.assertFalse(inspector.is_advanced_expanded())
+
+            inspector.set_size_value("normal")
+            self.assertEqual(btn.attributes.get("size"), "normal")
+
+            inspector.set_advanced_expanded(True)
+            root.update_idletasks()
+            self.assertTrue(inspector.is_advanced_expanded())
+        finally:
+            root.destroy()
+
+    def test_context_menu_has_no_jump_to_xml(self) -> None:
+        import inspect
+        from ribbon_studio.ui import context_menu
+
+        src = inspect.getsource(context_menu)
+        self.assertNotIn("Jump to Line in XML Editor", src)
+        self.assertNotIn("txt_xml", src)
+        self.assertNotIn("on_ctx_jump_to_xml", src)
+
+
 if __name__ == "__main__":
     unittest.main()

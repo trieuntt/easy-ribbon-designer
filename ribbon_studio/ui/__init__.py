@@ -15,6 +15,7 @@ from .dialogs import (
     prompt_text_dialog,
     show_vba_stub_dialog,
 )
+from .explorer_pane import ExplorerPane
 from .icons import UIIconVault
 from .macro_manager import MacroManagerDialog
 from .main_window import RibbonDesignerStudio
@@ -34,6 +35,7 @@ from .widgets import (
 __all__ = [
     "CustomIconManagerDialog",
     "DropdownItemsDialog",
+    "ExplorerPane",
     "FlatDropdownMenu",
     "FlatSelector",
     "IconPickerDialog",
