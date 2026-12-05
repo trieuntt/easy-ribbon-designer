@@ -201,6 +201,7 @@ class ExplorerPane(tk.Frame):
         self._hovered_row: str = ""
         self._drag_source: str | None = None
         self._suppress_select: bool = False
+        self._programmatic_sel_iid: str | None = None
 
         self._build()
         self.bind("<Destroy>", self._on_destroy)
@@ -567,12 +568,15 @@ class ExplorerPane(tk.Frame):
                         tags=("preserved", f"preserved:{clean}"),
                     )
 
-            # Restore selection
+            # Restore selection without firing a stale async <<TreeviewSelect>> bounce-back
             if prev_selected is not None and prev_selected in self._item_map:
                 target_iid = self._item_map[prev_selected]
+                self._programmatic_sel_iid = target_iid
                 self.tree.selection_set(target_iid)
                 self.tree.focus(target_iid)
                 self.tree.see(target_iid)
+            else:
+                self._programmatic_sel_iid = None
         finally:
             self._suppress_select = False
 
@@ -596,6 +600,7 @@ class ExplorerPane(tk.Frame):
             parent = self.tree.parent(parent)
         self._suppress_select = True
         try:
+            self._programmatic_sel_iid = iid
             self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.see(iid)
@@ -636,6 +641,11 @@ class ExplorerPane(tk.Frame):
         if self._suppress_select:
             return
         sel = self.tree.selection()
+        if sel and self._programmatic_sel_iid is not None and sel[0] == self._programmatic_sel_iid:
+            self._programmatic_sel_iid = None
+            self.tree_gutter.schedule_redraw()
+            return
+        self._programmatic_sel_iid = None
         if not sel:
             if self._on_select_node:
                 self._on_select_node(None, None)

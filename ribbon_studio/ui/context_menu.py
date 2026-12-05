@@ -39,14 +39,24 @@ def _select_row_for_menu(studio, item_id: str) -> None:
     tree.focus_set()
     # Rows that are not controls (file, preserved blocks) must not keep acting on the
     # previously selected control; control rows get their node right away.
+    if hasattr(studio, "_flush_inspector_edits"):
+        studio._flush_inspector_edits()
+    tags = tree.item(item_id, "tags")
     studio.selected_node = studio._node_map.get(item_id)
     if hasattr(studio, "_update_action_glyphs"):
         studio._update_action_glyphs()
     if hasattr(studio, "properties_inspector"):
-        if studio.selected_node is None and "preserved" not in tree.item(item_id, "tags"):
-            studio.properties_inspector.set_preserved_block(None)
-        else:
+        if studio.selected_node is not None:
             studio.properties_inspector.refresh()
+        elif "file" in tags:
+            studio.properties_inspector.set_file_selected(True)
+        elif "document" in tags:
+            studio.properties_inspector.set_document_selected(True)
+        elif "preserved" in tags:
+            block = next((t.split(":", 1)[1] for t in tags if t.startswith("preserved:")), "preserved")
+            studio.properties_inspector.set_preserved_block(block)
+        else:
+            studio.properties_inspector.clear_selection()
     tree.update_idletasks()
 
 

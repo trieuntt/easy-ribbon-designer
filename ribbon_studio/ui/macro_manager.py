@@ -93,6 +93,7 @@ class MacroManagerPane(tk.Frame):
         self._on_close = on_close
         self._controls: list[RibbonNode] = []
         self._node: RibbonNode | None = None
+        self._last_node_macro: str = ""
         self._snapshot = None
         self._proc_by_key: dict[str, VbaProcedureInfo] = {}
         # (proc, assign_name, node) while the signature Before/After preview is shown
@@ -337,13 +338,13 @@ class MacroManagerPane(tk.Frame):
             color = C_SUCCESS_TEXT
         elif wc is not None:
             text, color = (
-                "VBA not read yet - click Scan VBA, or use Macro ▸ Enter Macro Name... in the Explorer.",
+                "VBA not read yet - click Scan VBA, or type a macro name in the Properties tab.",
                 C_TEXT_MUTED,
             )
         else:
             text, color = (
                 "Open a macro-enabled document, then click Scan VBA to list its Subs "
-                "(or Macro ▸ Enter Macro Name... in the Explorer).",
+                "(or type a macro name in the Properties tab).",
                 C_TEXT_MUTED,
             )
         self.lbl_vba.config(text=text, fg=color)
@@ -366,9 +367,11 @@ class MacroManagerPane(tk.Frame):
             self.cbo_control.set("")
         else:
             self.cbo_control.current(shown.index(target))
-        if target is not self._node:
+        cur_macro = self._node_macro(target) if target is not None else ""
+        if target is not self._node or (self._pending is None and cur_macro != self._last_node_macro):
             self._node = target
-            self.cbo_sub.set(self._node_macro(target) if target is not None else "")
+            self._last_node_macro = cur_macro
+            self.cbo_sub.set(cur_macro)
 
     @staticmethod
     def _node_macro(node: RibbonNode) -> str:

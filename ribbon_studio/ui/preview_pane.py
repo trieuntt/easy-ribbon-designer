@@ -185,7 +185,7 @@ class LivePreviewPane(tk.Frame):
 
         self._build()
         self._init_pools()
-        self.bind("<Destroy>", self._on_destroy)
+        self.bind("<Destroy>", self._on_destroy, add="+")
 
     # ------------------------------------------------------------------ lifecycle
     def _on_destroy(self, event=None) -> None:
@@ -226,8 +226,9 @@ class LivePreviewPane(tk.Frame):
 
     # ------------------------------------------------------------------ build UI
     def _build(self) -> None:
-        # Container with stable minimum height so switching between hero / onboarding / ribbon never jumps.
-        self._stage = tk.Frame(self, bg=C_BG_CARD, height=CANVAS_BAND_HEIGHT + 44)
+        # Container with comfortable fixed height so ribbon + scrollbar never clip or crush.
+        self._base_stage_height = CANVAS_BAND_HEIGHT + 72
+        self._stage = tk.Frame(self, bg=C_BG_CARD, height=self._base_stage_height)
         self._stage.pack(fill="both", expand=True)
         self._stage.pack_propagate(False)
 
@@ -417,7 +418,7 @@ class LivePreviewPane(tk.Frame):
             highlightthickness=1,
             padx=6,
             pady=1,
-            cursor="hand2",
+            cursor="arrow",
         )
         self._preserved_pill.bind(
             "<Enter>",
@@ -446,15 +447,16 @@ class LivePreviewPane(tk.Frame):
             highlightthickness=0,
             height=CANVAS_BAND_HEIGHT,
         )
-        sb_x = ttk.Scrollbar(
+        self._sb_x = ttk.Scrollbar(
             band_outer,
             orient="horizontal",
             command=self.preview_canvas.xview,
             style="Horizontal.TScrollbar",
         )
-        self.preview_canvas.configure(xscrollcommand=sb_x.set)
+        self.preview_canvas.configure(xscrollcommand=self._sb_x.set)
+        # Pack scrollbar FIRST so it is never crushed to 1px when band content is tall.
+        self._sb_x.pack(side="bottom", fill="x")
         self.preview_canvas.pack(side="top", fill="both", expand=True)
-        sb_x.pack(side="bottom", fill="x")
 
         self.preview_band = tk.Frame(self.preview_canvas, bg=_BG, padx=6, pady=4)
         self.preview_canvas.create_window((0, 0), window=self.preview_band, anchor="nw")
@@ -542,7 +544,7 @@ class LivePreviewPane(tk.Frame):
     def _populate_hero_recents(self, recent_files: list[str]) -> None:
         for child in self._hero_recents_row.winfo_children():
             child.destroy()
-        for path in recent_files[:3]:
+        for path in recent_files[:4]:
             name = os.path.basename(path)
             chip = create_studio_button(
                 self._hero_recents_row,
@@ -926,7 +928,9 @@ class LivePreviewPane(tk.Frame):
         if not ribbon.qat:
             self._qat_pool.hide_unused()
             self.qat_bar.pack_forget()
+            self._stage.configure(height=self._base_stage_height)
             return
+        self._stage.configure(height=self._base_stage_height + 26)
         self.qat_bar.pack(fill="x", pady=(0, 3), before=self.preview_tab_strip)
         prev: tk.Widget = self._qat_header
         for ctrl in ribbon.qat:

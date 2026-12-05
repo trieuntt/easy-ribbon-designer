@@ -603,5 +603,248 @@ class TestPureGuiStudioEndToEnd(unittest.TestCase):
             app.destroy()
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def _make_studio(self):
+        from ribbon_studio.ui.main_window import RibbonDesignerStudio
+
+        app = RibbonDesignerStudio()
+        app.withdraw()
+        app.update_idletasks()
+        return app
+
+    def test_add_tab_group_control_rename_and_dropdown_dialogs_match_real_signatures(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from ribbon_studio.ui.dialogs import DropdownItemsDialog, NewNodeDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "DialogCheck.xlsm")
+            _create_temp_xlsm(xlsm)
+            app = self._make_studio()
+            try:
+                app.load_office_file(xlsm)
+                app.update_idletasks()
+
+                # Patch wait_window so REAL NewNodeDialog / prompt_text_dialog / DropdownItemsDialog
+                # are constructed with the exact arguments main_window passes, then confirmed cleanly.
+                def _auto_confirm_new_node(dlg):
+                    if isinstance(dlg, NewNodeDialog):
+                        ent_label = dlg._entries[0]
+                        ent_label.delete(0, tk.END)
+                        ent_label.insert(0, "Alpha")
+                        dlg._on_label_change()
+                        dlg._on_confirm()
+                    elif isinstance(dlg, DropdownItemsDialog):
+                        dlg.destroy()
+                    else:
+                        # prompt_text_dialog Toplevel
+                        dlg.destroy()
+
+                with patch.object(app, "wait_window", side_effect=_auto_confirm_new_node):
+                    app.on_add_tab()
+                    self.assertEqual(len(app.ribbon_model.children), 1)
+                    self.assertEqual(app.ribbon_model.children[0].label, "Alpha")
+
+                    app.on_add_builtin_group()
+                    self.assertEqual(len(app.ribbon_model.children), 2)
+                    self.assertIn("idMso", app.ribbon_model.children[1].attributes)
+
+                    app.on_add_group()
+                    app.on_add_button()
+                    app.on_add_dropdown()
+                    app.on_ctx_rename()
+
+                    dd = next(
+                        n for n in app.explorer_pane.visible_nodes() if n.node_type == "dropDown"
+                    )
+                    app.select_node_in_tree(dd)
+                    # Directly exercise DropdownItemsDialog with real on_update callback
+                    called = []
+                    orig_notify = app.notify_model_changed
+
+                    def _spy_notify():
+                        called.append(True)
+                        orig_notify()
+
+                    with patch.object(app, "notify_model_changed", side_effect=_spy_notify):
+                        def _add_one_item(dlg):
+                            with patch("ribbon_studio.ui.dialogs.prompt_text_dialog", return_value="Opt X"):
+                                dlg.on_add_item()
+                            dlg.destroy()
+
+                        with patch.object(app, "wait_window", side_effect=_add_one_item):
+                            app.on_ctx_manage_items()
+                    self.assertTrue(called)
+            finally:
+                app.destroy()
+
+    def test_macro_pane_rescan_and_clear_callbacks_and_in_place_macro_sync(self) -> None:
+        from unittest.mock import patch
+        from ribbon_studio.core.vba_com import VbaModuleInfo, VbaProjectSnapshot, parse_vba_procedures
+
+        app = self._make_studio()
+        try:
+            self.assertTrue(hasattr(app, "on_macro_manager_rescan"))
+            self.assertTrue(hasattr(app, "confirm_clear_macro"))
+
+            tab = RibbonNode("tab", "tab_1", "Tools")
+            grp = RibbonNode("group", "grp_1", "Main")
+            btn = RibbonNode("button", "btn_1", "Run")
+            grp.add_child(btn)
+            tab.add_child(grp)
+            app.ribbon_model.add_child(tab)
+
+            code = "Public Sub RunNow(control As IRibbonControl)\nEnd Sub\n"
+            mod = VbaModuleInfo("modMain", 1, source_code=code, procedures=parse_vba_procedures(code, "modMain"))
+            app.vba_snapshot = VbaProjectSnapshot("C:/a.xlsm", "Excel", [mod])
+            app.select_node_in_tree(btn)
+            app.workspace_tabs.select_tab("vba")
+            app.update_idletasks()
+            self.assertEqual(app.macro_pane.cbo_sub.get(), "")
+
+            # Edit macro in place on the SAME node via PropertiesInspector / studio
+            app.apply_node_macro(btn, "RunNow")
+            app.workspace_tabs.select_tab("vba")
+            app.update_idletasks()
+            self.assertEqual(app.macro_pane.cbo_sub.get(), "RunNow")
+
+            with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True):
+                self.assertTrue(app.confirm_clear_macro(btn, parent=app.macro_pane))
+        finally:
+            app.destroy()
+
+    def test_explorer_selection_does_not_snap_back_after_flushing_pending_edit(self) -> None:
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="First"/><button id="btn_2" label="Second"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "Flush.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.load_office_file(xlsm)
+                app.update()
+                btn1 = app._find_node_by_key("btn_1")
+                btn2 = app._find_node_by_key("btn_2")
+                app.select_node_in_tree(btn1)
+                app.update()
+
+                # Type a new label in the inspector Entry without pressing Enter
+                entry_slot = app.properties_inspector._pools["entry"][0]
+                ent = entry_slot["ent"]
+                ent.delete(0, tk.END)
+                ent.insert(0, "First Renamed")
+
+                # Click btn2 in Explorer -> triggers _on_explorer_selection
+                iid2 = app.explorer_pane._item_map[btn2]
+                app.explorer_pane.tree.selection_set(iid2)
+                app.update()
+
+                self.assertEqual(btn1.label, "First Renamed")
+                self.assertIs(app.selected_node, btn2)
+                self.assertIs(app.properties_inspector._active_node, btn2)
+            finally:
+                app.destroy()
+
+    def test_ribbon_canvas_scrollbar_not_crushed_and_qat_not_clipped(self) -> None:
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon>'
+            '<qat><sharedControls><button idMso="FileSave"/></sharedControls></qat>'
+            '<tabs><tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Run Report" size="large"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "QatLayout.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.load_office_file(xlsm)
+                app.update()
+                self.assertGreaterEqual(app.ribbon_canvas._sb_x.winfo_height(), 10)
+                self.assertGreaterEqual(
+                    app.ribbon_canvas.preview_canvas.winfo_height(),
+                    app.ribbon_canvas.preview_band.winfo_reqheight(),
+                )
+            finally:
+                app.destroy()
+
+    def test_undo_restores_deleted_icon_and_rename_icon_updates_references(self) -> None:
+        import io
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from PIL import Image
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Brand" image="logo_a"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "Icons.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.load_office_file(xlsm)
+                buf = io.BytesIO()
+                Image.new("RGBA", (32, 32), (3, 105, 161, 255)).save(buf, format="PNG")
+                app.register_custom_icon("logo_a", buf.getvalue())
+                app.notify_model_changed()
+
+                self.assertTrue(app.icons_pane.rename_icon("logo_a", "logo_b"))
+                self.assertIn("logo_b", app.custom_icons)
+                self.assertNotIn("logo_a", app.custom_icons)
+                btn = app._find_node_by_key("btn_1")
+                self.assertEqual(btn.attributes.get("image"), "logo_b")
+
+                app.icons_pane._select_icon("logo_b")
+                with patch("ribbon_studio.ui.icons_pane.messagebox.askyesno", return_value=True):
+                    app.icons_pane._on_delete_selected()
+                self.assertNotIn("logo_b", app.custom_icons)
+                self.assertNotIn("image", btn.attributes)
+
+                self.assertTrue(app.on_tree_undo())
+                self.assertIn("logo_b", app.custom_icons)
+                btn_after = app._find_node_by_key("btn_1")
+                self.assertEqual(btn_after.attributes.get("image"), "logo_b")
+            finally:
+                app.destroy()
+
+    def test_invalid_node_id_rejected_and_no_doc_template_guarded(self) -> None:
+        from unittest.mock import patch
+        from ribbon_studio.core import validate_ribbon_model
+
+        root = RibbonNode("root", "customUI")
+        tab = RibbonNode("tab", "123 bad id", "Tools")
+        root.add_child(tab)
+        issues = validate_ribbon_model(root)
+        self.assertTrue(any("[Invalid ID]" in m for m in issues), issues)
+
+        app = self._make_studio()
+        try:
+            self.assertFalse(app.on_apply_template("business_tools"))
+            self.assertEqual(len(app.ribbon_model.children), 0)
+            with patch("ribbon_studio.ui.main_window.messagebox.showwarning"):
+                self.assertFalse(app.apply_node_id(tab, "123 bad"))
+        finally:
+            app.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

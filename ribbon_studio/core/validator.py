@@ -5,7 +5,7 @@ Model and XML schema validation engine for Office customUI / customUI14 Ribbon d
 import xml.etree.ElementTree as ET
 
 from ..constants import RE_MACRO_VALID
-from ..models.ribbon_node import RibbonNode
+from ..models.ribbon_node import RE_NODE_ID, RibbonNode
 from .xml_engine import strip_xml_namespace
 
 # Containers with no onAction / onChange in the customUI schema (their inner buttons have them).
@@ -31,14 +31,18 @@ def validate_ribbon_model(
             is_builtin = "idMso" in attrs or "idQ" in attrs
             if not is_builtin and tag != "dialogBoxLauncher":
                 nid = (node.node_id or "").strip()
-                if nid:
-                    if nid in seen_ids:
-                        issues.append(
-                            f"[Duplicate ID] Found duplicate ID: '{nid}' in <{seen_ids[nid]}> and <{tag}>. "
-                            "Every control ID must be strictly unique!"
-                        )
-                    else:
-                        seen_ids[nid] = tag
+                if not nid or not RE_NODE_ID.match(nid):
+                    issues.append(
+                        f"[Invalid ID] Control <{tag}> has invalid ID '{nid}'. "
+                        "IDs must start with a letter or '_' and contain only letters, digits, and '_'."
+                    )
+                elif nid in seen_ids:
+                    issues.append(
+                        f"[Duplicate ID] Found duplicate ID: '{nid}' in <{seen_ids[nid]}> and <{tag}>. "
+                        "Every control ID must be strictly unique!"
+                    )
+                else:
+                    seen_ids[nid] = tag
 
             for macro_attr in ("onAction", "onChange"):
                 macro = attrs.get(macro_attr)

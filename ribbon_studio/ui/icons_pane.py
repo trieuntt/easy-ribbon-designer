@@ -23,7 +23,8 @@ from ..config import (
     FONT_UI_CAPTION,
     FONT_UI_CAPTION_BOLD,
 )
-from ..models import RibbonNode, safe_xml_id
+from ..models import RE_NODE_ID, RibbonNode, safe_xml_id
+from .dialogs import prompt_text_dialog
 from .widgets import create_studio_button
 
 _ICON_CAPABLE_TYPES = ("button", "toggleButton", "menu", "splitButton")
@@ -66,6 +67,15 @@ class CustomIconsPane(tk.Frame):
         )
         self._btn_assign.pack(side="left", padx=(0, 6))
 
+        self._btn_rename = create_studio_button(
+            bar,
+            "Rename ID...",
+            self._on_rename_selected,
+            variant="chip",
+            tooltip="Rename this icon's ID and update all controls referencing it",
+        )
+        self._btn_rename.pack(side="left", padx=(0, 6))
+
         self._btn_delete = create_studio_button(
             bar,
             "Delete Icon",
@@ -98,6 +108,16 @@ class CustomIconsPane(tk.Frame):
         self._win_id = self._canvas.create_window((0, 0), window=self._grid_host, anchor="nw")
         self._grid_host.bind("<Configure>", lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
         self._canvas.bind("<Configure>", self._on_canvas_resize)
+        self._canvas.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._grid_host.bind("<MouseWheel>", self._on_mousewheel, add="+")
+
+    def _on_mousewheel(self, event) -> str | None:
+        first, last = self._canvas.yview()
+        if first <= 0.0 and last >= 1.0:
+            return None
+        delta = -1 if event.delta > 0 else 1
+        self._canvas.yview_scroll(delta, "units")
+        return "break"
 
     def _on_canvas_resize(self, event) -> None:
         self._canvas.itemconfigure(self._win_id, width=max(1, event.width))
@@ -225,6 +245,7 @@ class CustomIconsPane(tk.Frame):
             for w in (card, lbl_img, lbl_id, lbl_use):
                 w.bind("<Button-1>", lambda _e, iid=icon_id: self._select_icon(iid))
                 w.bind("<Double-Button-1>", lambda _e, iid=icon_id: (self._select_icon(iid), self._on_assign_selected()))
+                w.bind("<MouseWheel>", self._on_mousewheel, add="+")
 
             self._cards[icon_id] = card
 
@@ -259,7 +280,56 @@ class CustomIconsPane(tk.Frame):
         node = getattr(self.studio, "selected_node", None)
         can_assign = has_sel and node is not None and node.node_type in _ICON_CAPABLE_TYPES
         self._btn_assign.config(state="normal" if can_assign else "disabled")
+        self._btn_rename.config(state="normal" if has_sel else "disabled")
         self._btn_delete.config(state="normal" if has_sel else "disabled")
+
+    def rename_icon(self, old_id: str, new_id: str) -> bool:
+        """Rename `old_id` to `new_id` in `custom_icons` and update all Ribbon control references."""
+        clean = (new_id or "").strip()
+        if old_id not in self.studio.custom_icons or not clean or clean == old_id:
+            return False
+        if not RE_NODE_ID.match(clean):
+            messagebox.showwarning(
+                "Invalid Icon ID",
+                "Icon ID must start with a letter or '_' and contain only letters, digits, and '_'.",
+                parent=self,
+            )
+            return False
+        if clean in self.studio.custom_icons:
+            messagebox.showwarning(
+                "Duplicate Icon ID",
+                f"An icon with ID '{clean}' already exists.",
+                parent=self,
+            )
+            return False
+        if hasattr(self.studio, "_push_tree_undo"):
+            self.studio._push_tree_undo(f"Rename Icon '{old_id}'")
+        data = self.studio.custom_icons.pop(old_id)
+        self.studio.custom_icons[clean] = data
+
+        def _retarget(node: RibbonNode) -> None:
+            if node.attributes.get("image") == old_id:
+                node.attributes["image"] = clean
+            for ch in node.children:
+                _retarget(ch)
+
+        _retarget(self.studio.ribbon_model)
+        self._selected_icon_id = clean
+        if hasattr(self.studio, "notify_model_changed"):
+            self.studio.notify_model_changed()
+        else:
+            self.refresh()
+        if hasattr(self.studio, "set_message"):
+            self.studio.set_message(f"Renamed icon '{old_id}' → '{clean}'.", level="success")
+        return True
+
+    def _on_rename_selected(self) -> None:
+        icon_id = self._selected_icon_id
+        if not icon_id or icon_id not in self.studio.custom_icons:
+            return
+        new_id = prompt_text_dialog(self, "Rename Custom Icon ID", "New Icon ID:", initial_val=icon_id)
+        if new_id and new_id != icon_id:
+            self.rename_icon(icon_id, new_id)
 
     # ------------------------------------------------------------------ actions
     def _on_import_png(self) -> None:
@@ -339,6 +409,8 @@ class CustomIconsPane(tk.Frame):
             if hasattr(self.studio, "_push_tree_undo"):
                 self.studio._push_tree_undo(f"Delete Icon '{icon_id}'")
             self._clear_icon_references(icon_id)
+        elif hasattr(self.studio, "_push_tree_undo"):
+            self.studio._push_tree_undo(f"Delete Icon '{icon_id}'")
         if hasattr(self.studio, "remove_custom_icon"):
             self.studio.remove_custom_icon(icon_id)
         else:
