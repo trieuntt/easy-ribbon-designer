@@ -204,6 +204,7 @@ class ExplorerPane(tk.Frame):
         self._drag_source: str | None = None
         self._suppress_select: bool = False
         self._programmatic_sel_iid: str | None = None
+        self._more_menu: FlatPopupMenu | None = None
 
         self._build()
         self.bind("<Destroy>", self._on_destroy)
@@ -214,6 +215,12 @@ class ExplorerPane(tk.Frame):
             return
         if hasattr(self, "hover_tooltip"):
             self.hover_tooltip.hide()
+        if self._more_menu is not None:
+            try:
+                self._more_menu.close()
+            except tk.TclError:
+                pass
+            self._more_menu = None
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
@@ -395,32 +402,31 @@ class ExplorerPane(tk.Frame):
         st = self.studio
         if getattr(st, "work_copy", None) is None:
             return
-        menu = FlatPopupMenu(self)
-        icons = st.ui_icons
-        items = (
-            ("Group in Built-in Tab...", "tab_builtin", getattr(st, "on_add_builtin_group", None)),
-            None,
-            ("DropDown...", "dropdown", getattr(st, "on_add_dropdown", None)),
-            ("EditBox...", "editbox", getattr(st, "on_add_editbox", None)),
-            ("Menu...", "menu", getattr(st, "on_add_menu", None)),
-            ("CheckBox...", "checkbox", lambda: st.on_add_special_control("checkBox")),
-            ("ToggleButton...", "togglebutton", lambda: st.on_add_special_control("toggleButton")),
-            ("Separator", "separator", getattr(st, "on_add_separator", None)),
-        )
-        for entry in items:
-            if entry is None:
-                menu.add_separator()
-            else:
-                label, ico_key, cmd = entry
-                if callable(cmd):
-                    menu.add_command(
-                        label=label,
-                        image=icons.get(ico_key),
-                        command=cmd,
-                    )
-        x = self._btn_add_more.winfo_rootx()
-        y = self._btn_add_more.winfo_rooty() - 4
-        menu.popup(x, y)
+        if self._more_menu is None or not self._more_menu.winfo_exists():
+            self._more_menu = FlatPopupMenu(self.winfo_toplevel())
+            icons = st.ui_icons
+            items = (
+                ("Group in Built-in Tab...", "tab_builtin", getattr(st, "on_add_builtin_group", None)),
+                None,
+                ("DropDown...", "dropdown", getattr(st, "on_add_dropdown", None)),
+                ("EditBox...", "editbox", getattr(st, "on_add_editbox", None)),
+                ("Menu...", "menu", getattr(st, "on_add_menu", None)),
+                ("CheckBox...", "checkbox", lambda: st.on_add_special_control("checkBox")),
+                ("ToggleButton...", "togglebutton", lambda: st.on_add_special_control("toggleButton")),
+                ("Separator", "separator", getattr(st, "on_add_separator", None)),
+            )
+            for entry in items:
+                if entry is None:
+                    self._more_menu.add_separator()
+                else:
+                    label, ico_key, cmd = entry
+                    if callable(cmd):
+                        self._more_menu.add_command(
+                            label=label,
+                            image=icons.get(ico_key),
+                            command=cmd,
+                        )
+        self._more_menu.popup_for_widget(self._btn_add_more, prefer_above=True)
 
     # ------------------------------------------------------------------ filter API
     def _show_search_placeholder(self) -> None:

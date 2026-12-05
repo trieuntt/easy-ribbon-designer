@@ -1448,6 +1448,8 @@ class FlatPopupMenu(_BaseFlatPopup):
         self._row_widgets: dict[int, tk.Widget] = {}
         self._parent_menu: FlatPopupMenu | None = None
         self._root_closer: Callable[[], None] | None = None
+        self._standalone_anchor: tk.Widget | None = None
+        self._standalone_bound: bool = False
 
         self.bind("<Escape>", lambda _e: self._close_tree())
         self.bind("<Down>", lambda _e: self._move_hover(1))
@@ -1621,6 +1623,7 @@ class FlatPopupMenu(_BaseFlatPopup):
             self.close()
 
     def close(self) -> None:
+        self._standalone_anchor = None
         self._clear_hover()
         self._close_child()
         if self.winfo_ismapped():
@@ -1793,12 +1796,97 @@ class FlatPopupMenu(_BaseFlatPopup):
                 part.bind("<Leave>", on_leave)
                 part.bind("<ButtonRelease-1>", on_click)
 
-    def popup_at(self, x: int, y: int, *, flip_anchor_x: int | None = None) -> None:
+    def popup_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        flip_anchor_x: int | None = None,
+        above_anchor_y: int | None = None,
+    ) -> None:
         self._close_child()
         if callable(self._postcommand):
             self._postcommand()
         self._rebuild_rows()
-        self._place_popup(x, y, min_width=180, flip_anchor_x=flip_anchor_x)
+        self._place_popup(
+            x,
+            y,
+            min_width=180,
+            flip_anchor_x=flip_anchor_x,
+            above_anchor_y=above_anchor_y,
+        )
+
+    def _ensure_standalone_bindings(self) -> None:
+        if self._standalone_bound:
+            return
+        self._standalone_bound = True
+        self._root_win.bind("<ButtonPress-1>", self._on_standalone_root_click, add="+")
+        self._root_win.bind("<ButtonPress-3>", self._on_standalone_root_click, add="+")
+        self._root_win.bind("<Configure>", self._on_standalone_root_configure, add="+")
+        self._root_win.bind("<FocusOut>", self._on_standalone_root_focus_out, add="+")
+
+    def _on_standalone_root_click(self, event) -> None:
+        if not self.winfo_ismapped():
+            return
+        w = event.widget
+        if self.contains_widget(w):
+            return
+        anchor = self._standalone_anchor
+        if anchor is not None and (w is anchor or str(w).startswith(f"{anchor}.")):
+            return
+        self.close()
+
+    def _on_standalone_root_configure(self, event) -> None:
+        if event.widget is self._root_win and self.winfo_ismapped():
+            self.close()
+
+    def _on_standalone_root_focus_out(self, _event) -> None:
+        if not self.winfo_ismapped():
+            return
+        self.after(20, self._verify_standalone_focus)
+
+    def _verify_standalone_focus(self) -> None:
+        if not self.winfo_ismapped():
+            return
+        try:
+            focused = self._root_win.focus_get()
+        except (tk.TclError, KeyError):
+            focused = None
+        if focused is None or not self.contains_widget(focused):
+            self.close()
+
+    def popup_for_widget(self, anchor: tk.Widget, *, prefer_above: bool = False) -> None:
+        """Open this popup anchored to a button/widget with toggle and click-outside dismissal."""
+        menu_bar = getattr(self._root_win, "_flat_menu_bar", None)
+        if menu_bar is not None:
+            menu_bar.close_all()
+        dropdown = getattr(self._root_win, "_flat_dropdown_menu", None)
+        if dropdown is not None:
+            dropdown.close()
+
+        if self.winfo_ismapped() and self._standalone_anchor is anchor:
+            self.close()
+            return
+
+        self._ensure_standalone_bindings()
+        self._standalone_anchor = anchor
+        self._close_child()
+        if callable(self._postcommand):
+            self._postcommand()
+        self._rebuild_rows()
+        self.update_idletasks()
+
+        ax = anchor.winfo_rootx()
+        ay = anchor.winfo_rooty()
+        ah = anchor.winfo_height()
+        req_h = self.container.winfo_reqheight() + 2
+        if prefer_above and ay - req_h - 4 >= 8:
+            y = ay - req_h - 4
+            above_y = None
+        else:
+            y = ay + ah + 2
+            above_y = ay - 2
+        self._place_popup(ax, y, min_width=190, above_anchor_y=above_y)
 
 
 class FlatMenuBar(tk.Frame):

@@ -920,6 +920,47 @@ class TestReviewRegressions(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_properties_has_no_tree_action_buttons_and_more_menu_opens(self) -> None:
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs>'
+            '<tab id="tab_T" label="Tools"><group id="grp_M" label="Main">'
+            '<button id="btn_1" label="Run"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "MoreMenu.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.deiconify()
+                app.load_office_file(xlsm)
+                app.update()
+
+                # Tree manipulation buttons removed from Properties Inspector header
+                self.assertFalse(hasattr(app.properties_inspector, "_quick_actions"))
+
+                # Clicking "+ More ▾" opens the standalone FlatPopupMenu without error
+                app.explorer_pane._btn_add_more.invoke()
+                app.update()
+                menu = app.explorer_pane._more_menu
+                self.assertIsNotNone(menu)
+                self.assertTrue(menu.winfo_ismapped())
+                labels = [e.get("label") for e in menu._entries if e.get("type") == "command"]
+                self.assertIn("DropDown...", labels)
+                self.assertIn("Separator", labels)
+
+                # Clicking "+ More ▾" again toggles it closed and reuses the same instance
+                app.explorer_pane._btn_add_more.invoke()
+                app.update()
+                self.assertFalse(menu.winfo_ismapped())
+                self.assertIs(app.explorer_pane._more_menu, menu)
+            finally:
+                app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

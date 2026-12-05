@@ -48,7 +48,6 @@ from .widgets import (
     SmartHoverTooltip,
     bind_flat_entry_box,
     bind_hover,
-    create_studio_button,
     set_flat_box_error,
     set_window_redraw,
 )
@@ -186,8 +185,8 @@ class PropertiesInspector(tk.Frame):
         widget.bind("<ButtonPress>", lambda _e: tip.hide(), add="+")
 
     def _build_ui(self) -> None:
-        # Contextual header bar: Node Icon + Breadcrumb on left, Quick Action chips on right
-        self.header = tk.Frame(self, bg=C_SURFACE_SUBTLE, padx=10, pady=6, cursor="arrow")
+        # Contextual header bar: Node Icon + Breadcrumb
+        self.header = tk.Frame(self, bg=C_SURFACE_SUBTLE, padx=10, pady=7, cursor="arrow")
         self.header.pack(side="top", fill="x")
         tk.Frame(self, bg=C_BORDER, height=1).pack(side="top", fill="x")
 
@@ -204,50 +203,6 @@ class PropertiesInspector(tk.Frame):
             cursor="arrow",
         )
         self.lbl_target.pack(side="left", fill="x", expand=True)
-
-        self._quick_actions = tk.Frame(self.header, bg=C_SURFACE_SUBTLE)
-        icons = getattr(self.studio, "ui_icons", {})
-        disabled_icons = getattr(self.studio, "ui_disabled_icons", {})
-        self._qa_up = create_studio_button(
-            self._quick_actions,
-            "",
-            lambda: self.studio.on_move_up() if hasattr(self.studio, "on_move_up") else None,
-            variant="chip",
-            icon=icons.get("move_up"),
-            disabled_icon=disabled_icons.get("move_up"),
-            tooltip="Move Up (Alt+Up)",
-        )
-        self._qa_up.pack(side="left", padx=(0, 4))
-        self._qa_down = create_studio_button(
-            self._quick_actions,
-            "",
-            lambda: self.studio.on_move_down() if hasattr(self.studio, "on_move_down") else None,
-            variant="chip",
-            icon=icons.get("move_down"),
-            disabled_icon=disabled_icons.get("move_down"),
-            tooltip="Move Down (Alt+Down)",
-        )
-        self._qa_down.pack(side="left", padx=(0, 6))
-        self._qa_dup = create_studio_button(
-            self._quick_actions,
-            "Duplicate",
-            lambda: self.studio.on_duplicate_node() if hasattr(self.studio, "on_duplicate_node") else None,
-            variant="chip",
-            icon=icons.get("copy"),
-            disabled_icon=disabled_icons.get("copy"),
-            tooltip="Duplicate control (Ctrl+D)",
-        )
-        self._qa_dup.pack(side="left", padx=(0, 6))
-        self._qa_del = create_studio_button(
-            self._quick_actions,
-            "Delete",
-            lambda: self.studio.on_ctx_delete() if hasattr(self.studio, "on_ctx_delete") else None,
-            variant="danger_subtle",
-            icon=icons.get("delete"),
-            disabled_icon=disabled_icons.get("delete"),
-            tooltip="Delete control (Del)",
-        )
-        self._qa_del.pack(side="left")
 
         self.card = tk.Frame(
             self,
@@ -492,7 +447,6 @@ class PropertiesInspector(tk.Frame):
         if getattr(self.studio, "work_copy", None) is None:
             txt = "Open an Office document to inspect and edit Ribbon properties"
             ico = icons.get("open_file", "")
-            show_qa = False
         elif node is not None:
             txt = f"{node_title(node.node_type)}: {self._build_breadcrumb(node)}"
             key_map = {
@@ -509,38 +463,24 @@ class PropertiesInspector(tk.Frame):
                 "item": "item",
             }
             ico = icons.get(key_map.get(node.node_type, "button"), "")
-            show_qa = True
         elif self._file_selected:
             fname = os.path.basename(getattr(self.studio, "output_path", "") or "") or "No File"
             txt = f"Office File: {fname}"
             host = self.studio._office_host() if hasattr(self.studio, "_office_host") else "excel"
             ico = icons.get(f"office_{host}", "")
-            show_qa = False
         elif self._doc_selected:
             txt = "Ribbon Design Settings"
             ico = icons.get("shield", "")
-            show_qa = False
         elif self._preserved_kind:
             txt = f"Preserved Advanced Block: <{self._preserved_kind}>"
             ico = icons.get("shield", "")
-            show_qa = False
         else:
             txt = "Select an item on the Ribbon or Structure tree to edit"
             ico = icons.get("group", "")
-            show_qa = False
 
         if self.lbl_target.cget("text") != txt:
             self.lbl_target.config(text=txt)
         self._hdr_icon.config(image=ico)
-
-        if show_qa:
-            if not self._quick_actions.winfo_manager():
-                self._quick_actions.pack(side="right", padx=(8, 0))
-            builtin_tab = node is not None and node.node_type == "tab" and "idMso" in node.attributes
-            self._qa_dup.config(state="disabled" if builtin_tab else "normal")
-        else:
-            if self._quick_actions.winfo_manager():
-                self._quick_actions.pack_forget()
 
     # ------------------------------------------------------------------
     # Pooled row builders (2-column uniform property grid)
