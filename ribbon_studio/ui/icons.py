@@ -63,9 +63,10 @@ class UIIconVault:
         images: dict,
         cache: dict[int, dict],
         root_cache: dict[int, object],
+        master=None,
     ) -> dict:
         photos = cache.get(size)
-        active_root = getattr(tk, "_default_root", None)
+        active_root = master if master is not None else getattr(tk, "_default_root", None)
         cache_valid = photos is not None and root_cache.get(size) is active_root
         if cache_valid and photos:
             try:
@@ -74,24 +75,28 @@ class UIIconVault:
                 cache_valid = False
 
         if not cache_valid:
-            photos = {k: ImageTk.PhotoImage(img) for k, img in images.items()}
+            if active_root is not None:
+                photos = {k: ImageTk.PhotoImage(img, master=active_root) for k, img in images.items()}
+            else:
+                photos = {k: ImageTk.PhotoImage(img) for k, img in images.items()}
             cache[size] = photos
             root_cache[size] = active_root
         return photos
 
     @classmethod
-    def get_photos(cls, size: int = 16) -> dict:
+    def get_photos(cls, size: int = 16, master=None) -> dict:
         return cls._resolve_photo_cache(
-            size, cls.get_images(size), cls._photos, cls._photos_root
+            size, cls.get_images(size), cls._photos, cls._photos_root, master=master
         )
 
     @classmethod
-    def get_disabled_photos(cls, size: int = 16) -> dict:
+    def get_disabled_photos(cls, size: int = 16, master=None) -> dict:
         return cls._resolve_photo_cache(
             size,
             cls.get_disabled_images(size),
             cls._disabled_photos,
             cls._disabled_photos_root,
+            master=master,
         )
 
     @classmethod

@@ -450,5 +450,158 @@ class TestIconsPaneAndWorkspaceTabs(unittest.TestCase):
             root.destroy()
 
 
+def _create_temp_xlsm(path: str, customui_xml: str | None = None) -> None:
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr("xl/vbaProject.bin", b"FAKEVBA")
+    if customui_xml:
+        import tempfile as _tf
+        from ribbon_studio.core import inject_office_package
+
+        tmp = path + ".seed"
+        inject_office_package(path, tmp, customui_xml)
+        import os
+
+        os.replace(tmp, path)
+
+
+class TestPureGuiStudioEndToEnd(unittest.TestCase):
+    def _make_studio(self):
+        from ribbon_studio.ui.main_window import RibbonDesignerStudio
+
+        app = RibbonDesignerStudio()
+        app.withdraw()
+        app.update_idletasks()
+        return app
+
+    def test_studio_has_no_xml_editor_or_xml_menu(self) -> None:
+        app = self._make_studio()
+        try:
+            self.assertFalse(hasattr(app, "xml_pane"))
+            self.assertFalse(hasattr(app, "txt_xml"))
+            self.assertNotIn("XML", app._menus)
+            self.assertEqual(app.workspace_tabs.active_tab(), "properties")
+            self.assertEqual(app.ribbon_canvas.current_view_mode(), "hero")
+        finally:
+            app.destroy()
+
+    def test_open_edit_undo_redo_and_save_roundtrip_with_preserved_blocks(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from ribbon_studio.constants import OFFICE_2010_NS
+        from ribbon_studio.core import read_office_package
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}">'
+            "<ribbon>"
+            '<qat><sharedControls><button idMso="FileSave"/></sharedControls></qat>'
+            '<tabs><tab id="tab_Tools" label="My Tools">'
+            '<group id="grp_Main" label="Main">'
+            '<button id="btn_Run" label="Run Old" size="large" onAction="RunMacro"/>'
+            "</group></tab></tabs>"
+            "</ribbon></customUI>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "Sales.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                with patch("ribbon_studio.ui.main_window.messagebox.showinfo"), patch(
+                    "ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True
+                ):
+                    app.load_office_file(xlsm)
+                    app.update_idletasks()
+
+                    self.assertFalse(app.is_dirty())
+                    self.assertEqual(app.ribbon_canvas.current_view_mode(), "ribbon")
+                    self.assertIn("<qat>", app.ribbon_canvas.preserved_badge_text())
+
+                    # Select button from Ribbon Canvas and edit visually
+                    app.select_node_by_key("button", "btn_Run")
+                    self.assertIsNotNone(app.selected_node)
+                    self.assertEqual(app.selected_node.node_id, "btn_Run")
+
+                    app.apply_node_label(app.selected_node, "Run New")
+                    app.apply_node_attr(app.selected_node, "size", "normal")
+                    self.assertTrue(app.is_dirty())
+
+                    # Pure-model Undo & Redo preserve QAT and restore state cleanly
+                    self.assertTrue(app.on_tree_undo())
+                    btn = app.ribbon_model.children[0].children[0].children[0]
+                    self.assertEqual(btn.attributes.get("size"), "large")
+                    self.assertEqual(app.ribbon_model.active_preserved_tags(), ["<qat>"])
+
+                    self.assertTrue(app.on_tree_redo())
+                    btn = app.ribbon_model.children[0].children[0].children[0]
+                    self.assertEqual(btn.label, "Run New")
+                    self.assertEqual(btn.attributes.get("size"), "normal")
+
+                    # Save and verify round-trip in saved .xlsm
+                    self.assertTrue(app.on_save())
+                    self.assertFalse(app.is_dirty())
+
+                saved = read_office_package(xlsm)
+                self.assertIn('label="Run New"', saved.xml_content)
+                self.assertIn('size="normal"', saved.xml_content)
+                self.assertIn("<qat>", saved.xml_content)
+                work_path = app.work_copy.path if app.work_copy else ""
+            finally:
+                app.destroy()
+            if work_path:
+                self.assertFalse(os.path.exists(work_path))
+
+    def test_import_malformed_xml_preserves_existing_model(self) -> None:
+        from unittest.mock import patch
+
+        app = self._make_studio()
+        try:
+            tab = RibbonNode("tab", "tab_Keep", "Keep Me")
+            app.ribbon_model.add_child(tab)
+            with patch("ribbon_studio.ui.main_window.messagebox.showerror"):
+                ok = app._apply_imported_xml("<customUI><broken")
+            self.assertFalse(ok)
+            self.assertEqual(len(app.ribbon_model.children), 1)
+            self.assertEqual(app.ribbon_model.children[0].node_id, "tab_Keep")
+        finally:
+            app.destroy()
+
+    def test_export_and_copy_xml_generate_valid_customui(self) -> None:
+        app = self._make_studio()
+        try:
+            tab = RibbonNode("tab", "tab_Tools", "My Tools")
+            grp = RibbonNode("group", "grp_Main", "Main")
+            btn = RibbonNode("button", "btn_Export", "Export")
+            grp.add_child(btn)
+            tab.add_child(grp)
+            app.ribbon_model.add_child(tab)
+            xml_text = app._serialize_current_xml()
+            self.assertIn('id="btn_Export"', xml_text)
+            self.assertIn('label="Export"', xml_text)
+        finally:
+            app.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()
