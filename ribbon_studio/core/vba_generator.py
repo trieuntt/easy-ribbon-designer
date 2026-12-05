@@ -6,9 +6,11 @@ so extracted callback signatures can be compared against or injected into
 live Office `VBProject.VBComponents`.
 """
 
+from dataclasses import dataclass
+
 from ..config import __app_name__, __version__
 from ..constants import RE_MACRO_VALID
-from ..models.ribbon_node import RibbonNode
+from ..models.ribbon_node import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key
 
 DYNAMIC_CALLBACK_ATTRS = (
     "getEnabled",
@@ -17,7 +19,24 @@ DYNAMIC_CALLBACK_ATTRS = (
     "getPressed",
     "getImage",
     "getSupertip",
+    "getText",
 )
+
+
+@dataclass(frozen=True)
+class CallbackBinding:
+    """Unified descriptor for any RibbonX callback (`onAction`, `onChange`, `onLoad`, `get*`)."""
+
+    node: RibbonNode
+    attr_name: str
+    macro_name: str
+    control_label: str
+    control_type: str
+    category: str  # "action" | "dynamic"
+
+    @property
+    def binding_key(self) -> tuple[int, str]:
+        return (id(self.node), self.attr_name)
 
 # Control types sharing the same RibbonX callback signature.
 _SIGNATURE_GROUP = {
@@ -182,6 +201,7 @@ def generate_dynamic_callback_stub(attr_name: str, macro_name: str, label: str =
         "getPressed": "False",
         "getLabel": f'"{safe_label}"',
         "getSupertip": f'"{safe_label}"',
+        "getText": f'"{safe_label}"',
         "getImage": '"HappyFace"',
     }.get(attr_name, "True")
     return "\n".join(
@@ -192,6 +212,80 @@ def generate_dynamic_callback_stub(attr_name: str, macro_name: str, label: str =
             "End Sub",
         ]
     )
+
+
+def extract_all_callback_bindings(
+    root_node: RibbonNode, *, include_unassigned: bool = True
+) -> list[CallbackBinding]:
+    """
+    Return every RibbonX callback binding in tree order:
+    - `onLoad` on `<customUI>` when configured
+    - Primary action (`onAction` / `onChange`) on interactive controls (even when empty if `include_unassigned`)
+    - Every configured dynamic callback (`getEnabled`, `getVisible`, `getLabel`, `getPressed`, `getImage`, `getSupertip`, `getText`)
+    """
+    bindings: list[CallbackBinding] = []
+    on_load = (
+        root_node.attributes.get("onLoad")
+        or root_node.preserved_blocks.get("customui_attribs", {}).get("onLoad")
+        or ""
+    ).strip()
+    if on_load:
+        bindings.append(
+            CallbackBinding(
+                node=root_node,
+                attr_name="onLoad",
+                macro_name=on_load,
+                control_label="Ribbon (customUI)",
+                control_type="customUI",
+                category="dynamic",
+            )
+        )
+
+    def scan(node: RibbonNode) -> None:
+        if node.node_type != "root":
+            label = node.label or node.attributes.get("idMso") or node.node_id
+            if node.node_type in MACRO_CONTROL_TYPES:
+                primary_attr = macro_attr_key(node.node_type)
+                val = (node.attributes.get(primary_attr) or "").strip()
+                if val or include_unassigned:
+                    bindings.append(
+                        CallbackBinding(
+                            node=node,
+                            attr_name=primary_attr,
+                            macro_name=val,
+                            control_label=label,
+                            control_type=node.node_type,
+                            category="action",
+                        )
+                    )
+            for d_attr in DYNAMIC_CALLBACK_ATTRS:
+                val = (node.attributes.get(d_attr) or "").strip()
+                if val:
+                    bindings.append(
+                        CallbackBinding(
+                            node=node,
+                            attr_name=d_attr,
+                            macro_name=val,
+                            control_label=label,
+                            control_type=node.node_type,
+                            category="dynamic",
+                        )
+                    )
+        for child in node.children:
+            scan(child)
+
+    scan(root_node)
+    return bindings
+
+
+def generate_binding_stub(binding: CallbackBinding, *, macro_override: str = "") -> str:
+    """Generate a ready-to-paste or COM-insertable VBA callback stub for any `CallbackBinding`."""
+    macro = (macro_override or binding.macro_name or "").strip()
+    if not macro:
+        return ""
+    if binding.attr_name in ("onAction", "onChange"):
+        return generate_callback_stub(macro, binding.control_type, binding.control_label)
+    return generate_dynamic_callback_stub(binding.attr_name, macro, binding.control_label)
 
 
 def generate_vba_code(root_node: RibbonNode) -> str:

@@ -1,16 +1,16 @@
 """
-Macro Manager: one non-modal window that links Ribbon controls to VBA Subs.
-
-Block 1: [Control ID] > [Sub · file VBA] > [Assign]; below it the control's ID, label and
-current macro (state coloured) with [Clear Macro].
-Block 2 shows the VBA module holding that Sub, read from the studio working copy
-(read-only, the Sub highlighted), a generated stub when the Sub is not in the file,
-and the Before/After preview of a signature update before it is written.
+Unified VBA Callback Workbench (`MacroManagerPane`):
+Master-detail workbench managing ALL RibbonX callbacks (`onAction`, `onChange`, `onLoad`,
+`getEnabled`, `getVisible`, `getLabel`, `getPressed`, `getImage`, `getSupertip`, `getText`)
+with live status filtering, direct COM signature updates, direct COM Sub stub insertion,
+and single-session batch Sync All into the studio working copy.
 """
+
+from __future__ import annotations
 
 import os
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 from ..config import (
     C_ACCENT,
@@ -19,79 +19,106 @@ from ..config import (
     C_CODE_FOCUS_BG,
     C_DANGER,
     C_ERROR_BG,
-    C_SUCCESS,
+    C_RADIO_SELECTED_BG,
     C_SUCCESS_BG,
+    C_SUCCESS_TEXT,
+    C_SURFACE_SUBTLE,
     C_TEXT_MUTED,
     C_TEXT_PRIMARY,
+    C_TEXT_SECONDARY,
     C_WARNING,
     C_WARNING_BG,
-    C_SUCCESS_TEXT,
+    C_WARNING_TEXT,
     FONT_UI_BODY,
+    FONT_UI_BODY_BOLD,
+    FONT_UI_CAPTION,
+    FONT_UI_CAPTION_BOLD,
 )
 from ..constants import RE_MACRO_VALID
 from ..core.vba_com import (
+    DEFAULT_CALLBACK_MODULE,
+    CallbackStatusItem,
+    VbaBatchSyncResult,
     VbaProcedureInfo,
-    VbaSignatureUpdatePlan,
-    VbaSignatureUpdateResult,
-    analyze_callback_links,
-    plan_vba_signature_update,
-    update_vba_procedure_signature_com,
+    VbaSyncOperation,
+    analyze_all_callbacks,
+    sync_vba_callbacks_com,
 )
-from ..core.vba_generator import extract_ribbon_callbacks, generate_callback_stub, signature_group
-from ..models.ribbon_node import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key
+from ..core.vba_generator import (
+    extract_all_callback_bindings,
+    generate_binding_stub,
+)
+from ..models.ribbon_node import RibbonNode, safe_xml_id
 from .code_panes import build_code_editor_surface
 from .dialogs import run_vba_scan_async, show_vba_scan_error
 from .icons import UIIconVault
-from .widgets import FlatSelector, create_studio_button
+from .widgets import FlatPopupMenu, FlatSelector, create_studio_button
 
+_STATUS_BADGE: dict[str, tuple[str, str, str, str]] = {
+    # status -> (short_cell, pill_text, fg, bg)
+    "ready": ("✓ OK", "✓ Signature OK", C_SUCCESS_TEXT, C_SUCCESS_BG),
+    "sig_mismatch": ("⚠ Sig", "⚠ Signature mismatch", C_WARNING_TEXT, C_WARNING_BG),
+    "missing": ("✕ Missing", "✕ Not found in VBA", C_DANGER, C_ERROR_BG),
+    "invalid": ("✕ Invalid", "✕ Invalid Sub name", C_DANGER, C_ERROR_BG),
+    "unscanned": ("⚡ Unscanned", "⚡ Click Scan VBA", C_ACCENT, C_RADIO_SELECTED_BG),
+    "unassigned": ("○ None", "○ Unassigned", C_TEXT_MUTED, C_SURFACE_SUBTLE),
+}
 
-def _iter_macro_controls(node: RibbonNode):
-    for child in node.children:
-        if child.node_type in MACRO_CONTROL_TYPES:
-            yield child
-        yield from _iter_macro_controls(child)
+_ICON_NODE_TYPES = ("button", "toggleButton", "menu", "splitButton")
+_NO_DYNAMIC_NODE_TYPES = ("root", "separator", "menuSeparator", "item")
 
 
 class MacroManagerPane(tk.Frame):
-    """
-    Embeddable Macro Manager workspace pane bound to a `RibbonDesignerStudio`.
-    Links Ribbon controls to VBA Subs, previews module code & signature diffs,
-    and performs 1-click COM signature updates on the hidden working copy.
-    """
+    """Unified Master-Detail VBA Callback Workbench embedded inside `WorkspaceTabsPane`."""
 
     def __init__(
         self,
         master,
         studio,
-        *,
         node: RibbonNode | None = None,
-        update_sig_fn=None,
+        sync_fn=None,
         on_close=None,
-    ):
+    ) -> None:
         super().__init__(master, bg=C_BG_CARD)
         self.studio = studio
-        self._update_sig_fn = update_sig_fn or update_vba_procedure_signature_com
+        self._sync_fn = sync_fn or sync_vba_callbacks_com
         self._on_close = on_close
-        self._controls: list[RibbonNode] = []
-        self._node: RibbonNode | None = None
-        self._last_node_macro: str = ""
+
         self._snapshot = None
         self._proc_by_key: dict[str, VbaProcedureInfo] = {}
-        # (proc, assign_name, node) while the signature Before/After preview is shown
-        self._pending: tuple[VbaProcedureInfo, str, RibbonNode] | None = None
-        # True while COM writes the working copy; closing then would drop the result.
-        self._writing_vba = False
+        self._items: list[CallbackStatusItem] = []
+        self._visible_items: list[CallbackStatusItem] = []
+        self._iid_to_item: dict[str, CallbackStatusItem] = {}
+        self._selected_key: tuple[int, str] | None = None
+        self._node: RibbonNode | None = node
+        self._filter_mode: str = "all"  # "all" | "issues" | "action" | "dynamic"
+        self._writing_vba: bool = False
+        self._batch_preview_ops: list[VbaSyncOperation] | None = None
+        self._suppress_tree_select: bool = False
+        self._add_cb_menu: FlatPopupMenu | None = None
 
+        self._icons = UIIconVault.get_photos(16, master=self)
         self._build_ui()
+        self.bind("<Destroy>", self._on_destroy)
         self.refresh(select=node)
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        if self._add_cb_menu is not None:
+            try:
+                self._add_cb_menu.close()
+            except tk.TclError:
+                pass
+            self._add_cb_menu = None
 
     def is_writing_vba(self) -> bool:
         return self._writing_vba
 
     def badge_summary(self) -> tuple[str, str]:
-        """Return `(badge_text, level)` summarizing callback links for the workspace tab."""
-        callbacks = extract_ribbon_callbacks(self.studio.ribbon_model)
-        total = len(callbacks)
+        """Return `(badge_text, level)` covering ALL assigned callbacks (`onAction`, `onChange`, `onLoad`, `get*`)."""
+        bindings = extract_all_callback_bindings(self.studio.ribbon_model, include_unassigned=False)
+        total = len(bindings)
         if total == 0:
             return ("", "idle")
         snap = (
@@ -101,688 +128,1063 @@ class MacroManagerPane(tk.Frame):
         )
         if snap is None:
             return (str(total), "idle")
-        report = analyze_callback_links(callbacks, snap)
-        text = f"{report.ready}/{report.total}"
-        if report.missing or report.incompatible:
+        evaluated = analyze_all_callbacks(bindings, snap)
+        ready = sum(1 for it in evaluated if it.status == "ready")
+        text = f"{ready}/{total}"
+        if ready < total:
             return (text, "warning")
         return (text, "success")
 
-    # ------------------------------------------------------------------ layout
+    # ------------------------------------------------------------------ UI build
     def _build_ui(self) -> None:
-        card = tk.Frame(self, bg=C_BG_CARD, padx=12, pady=10)
-        card.pack(fill="both", expand=True)
+        # 1. Top Header Bar
+        head = tk.Frame(self, bg=C_SURFACE_SUBTLE, padx=10, pady=7)
+        head.pack(side="top", fill="x")
+        tk.Frame(self, bg=C_BORDER, height=1).pack(side="top", fill="x")
 
-        # Footer first so only the code block shrinks when the pane gets small.
-        footer = tk.Frame(card, bg=C_BG_CARD)
-        footer.pack(side="bottom", fill="x", pady=(8, 0))
-        if self._on_close is not None:
-            self.btn_close = create_studio_button(footer, "Close", self._request_close)
-            self.btn_close.pack(side="right")
-        else:
-            self.btn_close = None
-        self.lbl_status = tk.Label(
-            footer, text="", font=("Segoe UI", 9), bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w",
-            justify="left",
-        )
-        self.lbl_status.pack(side="left", fill="x", expand=True)
-        self.lbl_status.bind(
-            "<Configure>", lambda e: self.lbl_status.config(wraplength=max(200, e.width - 4))
-        )
-
-        # Header: document + VBA scan state + Scan VBA
-        header = tk.Frame(card, bg=C_BG_CARD)
-        header.pack(side="top", fill="x", pady=(0, 8))
-        info = tk.Frame(header, bg=C_BG_CARD)
-        info.pack(side="left", fill="x", expand=True)
+        head_left = tk.Frame(head, bg=C_SURFACE_SUBTLE)
+        head_left.pack(side="left", fill="x", expand=True)
         self.lbl_source = tk.Label(
-            info, text="", font=("Segoe UI", 10, "bold"), bg=C_BG_CARD, fg=C_TEXT_PRIMARY, anchor="w"
+            head_left, text="", font=FONT_UI_BODY_BOLD, bg=C_SURFACE_SUBTLE, fg=C_TEXT_PRIMARY, anchor="w"
         )
-        self.lbl_source.pack(anchor="w", fill="x")
-        self.lbl_vba = tk.Label(
-            info, text="", font=("Segoe UI", 9), bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w"
+        self.lbl_source.pack(fill="x")
+        self.lbl_com_info = tk.Label(
+            head_left, text="", font=FONT_UI_CAPTION, bg=C_SURFACE_SUBTLE, fg=C_TEXT_MUTED, anchor="w"
         )
-        self.lbl_vba.pack(anchor="w", fill="x")
-        self.btn_scan = create_studio_button(
-            header,
-            "Scan VBA",
-            self._on_rescan,
-            primary=True,
+        self.lbl_com_info.pack(fill="x")
+
+        head_right = tk.Frame(head, bg=C_SURFACE_SUBTLE)
+        head_right.pack(side="right", padx=(8, 0))
+        self.btn_sync_all = create_studio_button(
+            head_right, "Sync All", self._on_sync_all_clicked, primary=True
         )
-        self.btn_scan.pack(side="right", padx=(8, 0))
-
-        # Block 1
-        #   row 1: [Control ID ▾] [Sub · file VBA ▾] [Assign]
-        #   row 2: ID · Label · Macro: <state> <name>          [Clear Macro]
-        assign = tk.Frame(
-            card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=12, pady=10
+        self.btn_rescan = create_studio_button(
+            head_right, "Scan VBA", self._on_rescan, primary=True
         )
-        assign.pack(side="top", fill="x", pady=(0, 8))
-        assign.columnconfigure(0, weight=1, uniform="pair")
-        assign.columnconfigure(1, weight=1, uniform="pair")
-        assign.columnconfigure(2, weight=0)
+        self.btn_rescan.pack(side="right")
 
-        for col, text in ((0, "CONTROL ID"), (1, "SUB  ·  FILE VBA")):
-            tk.Label(
-                assign, text=text, font=("Segoe UI", 8, "bold"), bg=C_BG_CARD, fg=C_TEXT_MUTED
-            ).grid(row=0, column=col, sticky="w", pady=(0, 3), padx=(0 if col == 0 else 8, 0))
+        # 2. Filter & Target Module Strip
+        strip = tk.Frame(self, bg=C_BG_CARD, padx=10, pady=5)
+        strip.pack(side="top", fill="x")
+        tk.Frame(self, bg=C_BORDER, height=1).pack(side="top", fill="x")
 
-        self.cbo_control = _combobox(assign, state="readonly")
-        self.cbo_control.grid(row=1, column=0, sticky="ew", ipady=2)
-        self.cbo_control.bind("<<ComboboxSelected>>", self._on_control_selected)
-        _bind_type_ahead(self.cbo_control)
-
-        # Pure dropdown: only Subs read from the file VBA can be picked (type a letter to jump).
-        self.cbo_sub = _combobox(assign, state="readonly")
-        self.cbo_sub.grid(row=1, column=1, sticky="ew", ipady=2, padx=(8, 0))
-        _bind_type_ahead(self.cbo_sub)
-        self.cbo_sub.bind("<Return>", lambda _e: (self._on_assign(), "break")[1])
-        self.cbo_sub.bind("<<ComboboxSelected>>", lambda _e: self._show_code())
-
-        self.btn_assign = create_studio_button(
-            assign, "Assign", self._on_assign
-        )
-        self.btn_assign.grid(row=1, column=2, sticky="ew", padx=(8, 0))
-
-        # Row 2: information about the selected control + its current macro
-        info = tk.Frame(assign, bg=C_BG_CARD)
-        info.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        info_font = ("Segoe UI", 9)
-        key_font = ("Segoe UI", 9, "bold")
-
-        def _pair(caption: str) -> tk.Label:
-            tk.Label(info, text=caption, font=key_font, bg=C_BG_CARD, fg=C_TEXT_MUTED).pack(
-                side="left"
+        filter_bar = tk.Frame(strip, bg=C_BG_CARD)
+        filter_bar.pack(side="left")
+        self._filter_btns: dict[str, tk.Label] = {}
+        for key, title in (("all", "All"), ("issues", "Issues"), ("action", "Action"), ("dynamic", "Dynamic")):
+            lbl = tk.Label(
+                filter_bar,
+                text=title,
+                font=FONT_UI_CAPTION_BOLD,
+                bg=C_BG_CARD,
+                fg=C_TEXT_SECONDARY,
+                padx=8,
+                pady=3,
+                cursor="hand2",
             )
-            value = tk.Label(info, text="", font=info_font, bg=C_BG_CARD, fg=C_TEXT_PRIMARY)
-            value.pack(side="left", padx=(3, 14))
-            return value
+            lbl.pack(side="left", padx=(0, 4))
+            lbl.bind("<Button-1>", lambda _e, k=key: self.set_filter(k))
+            self._filter_btns[key] = lbl
 
-        self.lbl_ctrl_id = _pair("ID:")
-        self.lbl_ctrl_label = _pair("Label:")
-        tk.Label(info, text="Macro:", font=key_font, bg=C_BG_CARD, fg=C_TEXT_MUTED).pack(
-            side="left"
+        mod_box = tk.Frame(strip, bg=C_BG_CARD)
+        mod_box.pack(side="right")
+        tk.Label(
+            mod_box, text="Target Module:", font=FONT_UI_CAPTION_BOLD, bg=C_BG_CARD, fg=C_TEXT_MUTED
+        ).pack(side="left", padx=(0, 6))
+        self.cbo_target_module = FlatSelector(
+            mod_box,
+            values=(DEFAULT_CALLBACK_MODULE,),
+            editable=True,
+            font=FONT_UI_BODY,
         )
-        self.lbl_macro_state = tk.Label(
-            info, text="", font=("Segoe UI", 9, "bold"), bg=C_BG_CARD, fg=C_TEXT_MUTED,
-            compound="left", padx=0,
-        )
-        self.lbl_macro_state.pack(side="left", padx=(3, 6))
-        self.lbl_macro_name = tk.Label(
-            info, text="", font=("Consolas", 9, "bold"), bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w"
-        )
-        self.lbl_macro_name.pack(side="left", fill="x", expand=True)
+        if self.cbo_target_module.entry is not None:
+            self.cbo_target_module.entry.configure(width=22)
+        self.cbo_target_module.set(DEFAULT_CALLBACK_MODULE)
+        self.cbo_target_module.pack(side="left")
 
+        # 3. Master-Detail Workbench Body
+        body = tk.Frame(self, bg=C_BG_CARD)
+        body.pack(side="top", fill="both", expand=True)
+
+        # Left Master Pane: Callback List + Footer
+        left = tk.Frame(body, bg=C_BG_CARD, width=292)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        tk.Frame(body, bg=C_BORDER, width=1).pack(side="left", fill="y")
+
+        # Left Footer pinned at bottom
+        tk.Frame(left, bg=C_BORDER, height=1).pack(side="bottom", fill="x")
+        left_footer = tk.Frame(left, bg=C_SURFACE_SUBTLE, padx=8, pady=5)
+        left_footer.pack(side="bottom", fill="x")
+        self.btn_add_callback = create_studio_button(
+            left_footer,
+            "+ Add Callback ▾",
+            self._open_add_callback_menu,
+            variant="chip",
+        )
+        self.btn_add_callback.pack(side="left")
+
+        # Callback Treeview
+        tree_wrap = tk.Frame(left, bg=C_BG_CARD)
+        tree_wrap.pack(side="top", fill="both", expand=True)
+
+        style = ttk.Style(self)
+        style.configure(
+            "VbaList.Treeview",
+            background=C_BG_CARD,
+            fieldbackground=C_BG_CARD,
+            foreground=C_TEXT_PRIMARY,
+            rowheight=26,
+            font=FONT_UI_BODY,
+            borderwidth=0,
+        )
+        style.configure(
+            "VbaList.Treeview.Heading",
+            background=C_SURFACE_SUBTLE,
+            foreground=C_TEXT_MUTED,
+            font=FONT_UI_CAPTION_BOLD,
+            relief="flat",
+            borderwidth=0,
+            padding=(6, 4),
+        )
+        style.map(
+            "VbaList.Treeview",
+            background=[("selected", C_RADIO_SELECTED_BG)],
+            foreground=[("selected", C_TEXT_PRIMARY)],
+        )
+
+        self.cb_tree = ttk.Treeview(
+            tree_wrap,
+            columns=("control", "event", "status"),
+            show="headings",
+            selectmode="browse",
+            style="VbaList.Treeview",
+        )
+        self.cb_tree.heading("control", text="Control", anchor="w")
+        self.cb_tree.heading("event", text="Event", anchor="w")
+        self.cb_tree.heading("status", text="Status", anchor="w")
+        self.cb_tree.column("control", width=118, minwidth=72, stretch=True)
+        self.cb_tree.column("event", width=82, minwidth=64, stretch=False)
+        self.cb_tree.column("status", width=78, minwidth=64, stretch=False)
+
+        self._tree_scroll = ttk.Scrollbar(
+            tree_wrap, orient="vertical", command=self.cb_tree.yview, style="Vertical.TScrollbar"
+        )
+        self.cb_tree.configure(yscrollcommand=self._on_tree_yscroll)
+        self.cb_tree.pack(side="left", fill="both", expand=True)
+        self.cb_tree.bind("<<TreeviewSelect>>", self._on_list_select)
+
+        self.cb_tree.tag_configure("ready", foreground=C_SUCCESS_TEXT)
+        self.cb_tree.tag_configure("sig_mismatch", foreground=C_WARNING_TEXT)
+        self.cb_tree.tag_configure("missing", foreground=C_DANGER)
+        self.cb_tree.tag_configure("invalid", foreground=C_DANGER)
+        self.cb_tree.tag_configure("unscanned", foreground=C_ACCENT)
+        self.cb_tree.tag_configure("unassigned", foreground=C_TEXT_MUTED)
+
+        # Right Detail Pane
+        right = tk.Frame(body, bg=C_BG_CARD, padx=12, pady=10)
+        right.pack(side="left", fill="both", expand=True)
+
+        # Detail Title + Status Pill (pack right-aligned pill BEFORE expanding title)
+        detail_head = tk.Frame(right, bg=C_BG_CARD)
+        detail_head.pack(side="top", fill="x", pady=(0, 8))
+        self.lbl_status_pill = tk.Label(
+            detail_head,
+            text="",
+            font=FONT_UI_CAPTION_BOLD,
+            bg=C_SURFACE_SUBTLE,
+            fg=C_TEXT_MUTED,
+            padx=8,
+            pady=2,
+        )
+        self.lbl_status_pill.pack(side="right", padx=(8, 0))
+        self.lbl_detail_title = tk.Label(
+            detail_head, text="Select a callback", font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_PRIMARY, anchor="w"
+        )
+        self.lbl_detail_title.pack(side="left", fill="x", expand=True)
+
+        # Sub Assignment Row
+        self.link_row = tk.Frame(right, bg=C_BG_CARD)
+        self.link_row.pack(side="top", fill="x", pady=(0, 8))
+        tk.Label(
+            self.link_row, text="VBA Sub:", font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_SECONDARY
+        ).pack(side="left", padx=(0, 6))
         self.btn_clear = create_studio_button(
-            assign, "Clear Macro", self._on_clear
+            self.link_row, "Clear", self._on_clear_binding, variant="danger_subtle"
         )
-        self.btn_clear.grid(row=2, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self.btn_clear.pack(side="right")
+        self.btn_link = create_studio_button(self.link_row, "Link", self._on_link_sub, variant="chip")
+        self.btn_link.pack(side="right", padx=(0, 4))
+        self.cbo_sub = FlatSelector(self.link_row, values=(), editable=True, font=FONT_UI_BODY)
+        self.cbo_sub.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.cbo_sub.bind("<Return>", lambda _e: (self._on_link_sub(), "break")[1])
+        self.cbo_sub.bind("<<ComboboxSelected>>", lambda _e: self._on_sub_picked())
 
-        # Keep Scan VBA the same rendered width as Assign and Clear Macro.
-        target_w = max(b.winfo_reqwidth() for b in (self.btn_scan, self.btn_assign, self.btn_clear))
-        overhead = 2 * (
-            int(str(self.btn_scan.cget("padx")))
-            + int(str(self.btn_scan.cget("highlightthickness")))
-            + int(str(self.btn_scan.cget("bd")))
+        # Context Action Banner (pack right-aligned buttons BEFORE expanding message label)
+        self.action_banner = tk.Frame(
+            right,
+            bg=C_WARNING_BG,
+            highlightbackground=C_WARNING,
+            highlightthickness=1,
+            padx=10,
+            pady=7,
         )
-        self.btn_scan.configure(width=max(0, target_w - overhead))
-        assign.columnconfigure(2, minsize=target_w)
-
-        # Block 2: VBA code (read-only) + signature preview bar
-        code_head = tk.Frame(card, bg=C_BG_CARD)
-        code_head.pack(side="top", fill="x", pady=(0, 4))
-        self.lbl_code_title = tk.Label(
-            code_head, text="", font=("Segoe UI", 9, "bold"), bg=C_BG_CARD, fg=C_TEXT_PRIMARY,
+        self.banner_btns = tk.Frame(self.action_banner, bg=C_WARNING_BG)
+        self.banner_btns.pack(side="right", padx=(10, 0))
+        self.btn_banner_primary = create_studio_button(
+            self.banner_btns, "Apply", self._on_banner_primary_clicked, primary=True
+        )
+        self.btn_banner_secondary = create_studio_button(
+            self.banner_btns, "Cancel", self._cancel_batch_preview, variant="chip"
+        )
+        self.btn_banner_primary.pack(side="right")
+        self.lbl_banner = tk.Label(
+            self.action_banner,
+            text="",
+            font=FONT_UI_BODY,
+            bg=C_WARNING_BG,
+            fg=C_TEXT_PRIMARY,
             anchor="w",
+            justify="left",
+            wraplength=360,
         )
-        self.lbl_code_title.pack(side="left", fill="x", expand=True)
+        self.lbl_banner.pack(side="left", fill="x", expand=True)
+        self.action_banner.bind("<Configure>", self._on_banner_configure)
+
+        # Code Header Row
+        self.code_head = tk.Frame(right, bg=C_BG_CARD)
+        self.code_head.pack(side="top", fill="x", pady=(2, 4))
         self.btn_copy_code = create_studio_button(
-            code_head,
+            self.code_head,
             "Copy Code",
             self._on_copy_code,
             variant="chip",
-            icon=getattr(self.studio, "ui_icons", {}).get("copy"),
+            icon=self._icons.get("copy"),
         )
         self.btn_copy_code.pack(side="right", padx=(8, 0))
-        # Signature check of the Sub shown in the code block (same font as the macro state)
-        self.lbl_badge = tk.Label(
-            code_head, text="", font=("Segoe UI", 9, "bold"), bg=C_BG_CARD, fg=C_TEXT_MUTED,
-            anchor="e", compound="left", padx=0,
+        self.lbl_code_title = tk.Label(
+            self.code_head, text="", font=FONT_UI_CAPTION_BOLD, bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w"
         )
-        self.lbl_badge.pack(side="right", padx=(8, 0))
+        self.lbl_code_title.pack(side="left", fill="x", expand=True)
 
-        self.preview_bar = tk.Frame(
-            card, bg=C_WARNING_BG, highlightbackground=C_WARNING, highlightthickness=1, padx=8, pady=6
-        )
-        self.btn_preview_cancel = create_studio_button(
-            self.preview_bar, "Cancel", self._on_preview_cancel
-        )
-        self.btn_preview_cancel.pack(side="right", padx=(6, 0))
-        self.btn_preview_apply = create_studio_button(
-            self.preview_bar, "Update & Assign", self._on_preview_apply, primary=True,
-        )
-        self.btn_preview_apply.pack(side="right")
-        self.lbl_preview = tk.Label(
-            self.preview_bar, text="", font=FONT_UI_BODY, bg=C_WARNING_BG, fg=C_TEXT_PRIMARY,
-            anchor="w", justify="left", wraplength=560,
-        )
-        self.lbl_preview.pack(side="left", fill="x", expand=True)
-
+        # Code / Diff Viewer
         self.code_card = tk.Frame(
-            card, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1
+            right, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1
         )
         self.code_card.pack(side="top", fill="both", expand=True)
         self.txt_code, self.code_gutter, self.code_highlighter = build_code_editor_surface(
-            self.code_card, language="vba", readonly=True, height=14
+            self.code_card, language="vba", readonly=True, height=12
         )
-        # The picked Sub uses the same band as the XML Editor's tree-selected node.
         for tag, bg in (("sub_focus", C_CODE_FOCUS_BG), ("sig_old", C_ERROR_BG), ("sig_new", C_SUCCESS_BG)):
             self.txt_code.tag_configure(tag, background=bg)
 
-    # ------------------------------------------------------------------ state from the studio
-    def refresh(self, select: RibbonNode | None = None) -> None:
-        """Re-read the design and the VBA snapshot from the studio."""
+        # Bottom inline feedback line
+        self.lbl_feedback = tk.Label(
+            right, text="", font=FONT_UI_CAPTION, bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w"
+        )
+        self.lbl_feedback.pack(side="bottom", fill="x", pady=(4, 0))
+
+    # ------------------------------------------------------------------ state & refresh
+    def _on_tree_yscroll(self, first: str, last: str) -> None:
+        self._tree_scroll.set(first, last)
+        try:
+            needs = float(first) > 0.0 or float(last) < 1.0
+        except (TypeError, ValueError):
+            needs = False
+        if needs:
+            if not self._tree_scroll.winfo_manager():
+                self._tree_scroll.pack(side="right", fill="y")
+        elif self._tree_scroll.winfo_manager():
+            self._tree_scroll.pack_forget()
+
+    def set_filter(self, mode: str) -> None:
+        if mode not in ("all", "issues", "action", "dynamic"):
+            return
+        self._filter_mode = mode
+        self._batch_preview_ops = None
+        self._populate_callback_list()
+        self._render_detail()
+
+    def select_binding(self, node: RibbonNode, attr_name: str) -> None:
+        self._selected_key = (id(node), attr_name)
+        self._node = node
+        self._batch_preview_ops = None
+        self._populate_callback_list()
+        self._render_detail()
+
+    def refresh(self, select: RibbonNode | None = None, *, select_attr: str | None = None) -> None:
+        """Re-read all Ribbon callbacks & live VBA snapshot and refresh the Workbench."""
         if not self.winfo_exists():
             return
-        self._snapshot = self.studio._get_cached_vba_snapshot_for_active_file()
+        self._snapshot = (
+            self.studio._get_cached_vba_snapshot_for_active_file()
+            if hasattr(self.studio, "_get_cached_vba_snapshot_for_active_file")
+            else getattr(self.studio, "vba_snapshot", None)
+        )
         self._proc_by_key.clear()
         if self._snapshot is not None:
             for proc in self._snapshot.all_procedures:
                 self._proc_by_key.setdefault(proc.name.lower(), proc)
                 self._proc_by_key.setdefault(f"{proc.module_name}.{proc.name}".lower(), proc)
-        self._update_header()
-        self._rebuild_controls(select or self._node)
-        if self._pending is not None and self._pending[2] not in self._controls:
-            self._hide_preview()  # the previewed control left the design
-        if self._pending is None:
-            self._refresh_sub_values()
-            self._show_code()
 
-    def select_control(self, node: RibbonNode | None) -> None:
-        """Select `node` in the Control dropdown and focus the VBA Sub selector."""
-        self.refresh(select=node)
-        self.cbo_sub.focus_set()
+        bindings = extract_all_callback_bindings(self.studio.ribbon_model, include_unassigned=True)
+        self._items = analyze_all_callbacks(bindings, self._snapshot)
+
+        if select is not None:
+            match = None
+            if select_attr:
+                match = next(
+                    (it for it in self._items if it.binding.node is select and it.binding.attr_name == select_attr),
+                    None,
+                )
+            elif self._selected_key is not None and self._selected_key[0] == id(select):
+                match = next(
+                    (it for it in self._items if it.binding.binding_key == self._selected_key),
+                    None,
+                )
+            if match is None:
+                match = next((it for it in self._items if it.binding.node is select), None)
+            if match is not None:
+                self._selected_key = match.binding.binding_key
+                self._node = match.binding.node
+
+        self._update_header()
+        self._update_target_modules()
+        self._update_sub_choices()
+        self._populate_callback_list()
+        self._render_detail()
+
+    def _collect_sync_all_operations(self) -> list[VbaSyncOperation]:
+        if self._snapshot is None:
+            return []
+        target_mod = self._target_module_name()
+        ops: list[VbaSyncOperation] = []
+        seen_updates: set[tuple[str, str]] = set()
+        seen_inserts: set[tuple[str, str]] = set()
+
+        for it in self._items:
+            b = it.binding
+            if it.status == "sig_mismatch" and it.update_plan is not None and it.update_plan.can_update:
+                if not it.update_plan.already_compatible and not it.conflict_note:
+                    key = (it.update_plan.module_name.lower(), it.update_plan.procedure_name.lower())
+                    if key not in seen_updates:
+                        seen_updates.add(key)
+                        ops.append(
+                            VbaSyncOperation(
+                                action="update_signature",
+                                module_name=it.update_plan.module_name,
+                                procedure_name=it.update_plan.procedure_name,
+                                callback_attr=b.attr_name,
+                                control_type=b.control_type,
+                                control_label=b.control_label,
+                            )
+                        )
+            elif it.status == "missing" and not it.conflict_note:
+                macro = b.macro_name.strip()
+                if "." in macro:
+                    mod_name, proc_name = macro.rsplit(".", 1)
+                else:
+                    mod_name, proc_name = target_mod, macro
+                key = (mod_name.lower(), proc_name.lower())
+                if key not in seen_inserts:
+                    seen_inserts.add(key)
+                    ops.append(
+                        VbaSyncOperation(
+                            action="insert_sub",
+                            module_name=mod_name,
+                            procedure_name=proc_name,
+                            callback_attr=b.attr_name,
+                            control_type=b.control_type,
+                            control_label=b.control_label,
+                            stub_code=generate_binding_stub(b),
+                        )
+                    )
+        return ops
+
+    def _target_module_name(self) -> str:
+        raw = (self.cbo_target_module.get() or "").strip()
+        return safe_xml_id(raw, prefix="mod") if raw else DEFAULT_CALLBACK_MODULE
 
     def _update_header(self) -> None:
-        studio = self.studio
-        wc = getattr(studio, "work_copy", None)
+        st = self.studio
+        wc = getattr(st, "work_copy", None)
         if wc is not None:
             self.lbl_source.config(text=f"File: {os.path.basename(wc.source_path)}")
         else:
-            self.lbl_source.config(text="File: no document open - names and stubs only")
+            self.lbl_source.config(text="No Office document open")
 
-        scanning = bool(getattr(studio, "_vba_scanning", False))
+        scanning = bool(getattr(st, "_vba_scanning", False))
         if self._writing_vba:
-            proc_name = self._pending[0].name if self._pending else "VBA"
-            doc = os.path.basename(wc.source_path) if wc is not None else "the document"
-            text, color = f"Updating '{proc_name}' signature in '{doc}' via COM...", C_ACCENT
+            info, fg = "Writing VBA updates into working copy via Office COM...", C_ACCENT
         elif scanning:
-            text, color = "Scanning VBA project via Office COM...", C_ACCENT
-        elif getattr(studio, "_vba_scan_error", None):
-            text, color = f"VBA scan failed: {studio._vba_scan_error} - click Scan VBA.", C_DANGER
+            info, fg = "Scanning VBA project via Office COM...", C_ACCENT
+        elif getattr(st, "_vba_scan_error", None):
+            info, fg = f"VBA scan failed: {st._vba_scan_error}", C_DANGER
         elif self._snapshot is not None:
-            text = (
-                f"{self._snapshot.host_app} COM: {len(self._snapshot.modules)} module(s) · "
-                f"{len(self._assignable_procs())} Sub(s) that can be assigned"
-            )
-            color = C_SUCCESS_TEXT
+            std_mods = sum(1 for m in self._snapshot.modules if m.module_type == 1)
+            subs = sum(1 for p in self._snapshot.all_procedures if p.is_assignable)
+            info = f"{self._snapshot.host_app} COM · {std_mods} Standard Module(s) · {subs} assignable Sub(s)"
+            fg = C_SUCCESS_TEXT
         elif wc is not None:
-            text, color = (
-                "VBA not read yet - click Scan VBA, or type a macro name in the Properties tab.",
-                C_TEXT_MUTED,
-            )
+            info = "VBA not scanned yet — click Scan VBA to inspect, update signatures, or insert Subs."
+            fg = C_TEXT_MUTED
         else:
-            text, color = (
-                "Open a macro-enabled document, then click Scan VBA to list its Subs "
-                "(or type a macro name in the Properties tab).",
-                C_TEXT_MUTED,
-            )
-        self.lbl_vba.config(text=text, fg=color)
-        busy = scanning or self._writing_vba
-        self.btn_scan.set_variant("primary" if (self._snapshot is None and wc is not None) else "chip")
-        self.btn_scan.config(
-            state="disabled" if busy or self._pending else "normal",
-            text="Scanning..." if scanning else ("Rescan VBA" if self._snapshot is not None else "Scan VBA"),
-        )
+            info, fg = "Open an Office document (.xlsm, .docm, .pptm) to manage VBA callbacks.", C_TEXT_MUTED
+        self.lbl_com_info.config(text=info, fg=fg)
 
-    def _rebuild_controls(self, target: RibbonNode | None) -> None:
-        shown = list(_iter_macro_controls(self.studio.ribbon_model))
-        if target not in shown:
-            # A model rebuilt from XML has new node objects: match by ID, else take the first.
-            target_id = target.node_id if target is not None else None
-            target = next((n for n in shown if n.node_id == target_id), shown[0] if shown else None)
-
-        self._controls = shown
-        self.cbo_control.configure(values=[n.node_id for n in shown])
-        if target is None:
-            self.cbo_control.set("")
+        busy = scanning or self._writing_vba or wc is None
+        if self._snapshot is None and wc is not None:
+            self.btn_rescan.config(text="Scan VBA", state="disabled" if busy else "normal")
+            self.btn_rescan.set_variant("primary")
         else:
-            self.cbo_control.current(shown.index(target))
-        cur_macro = self._node_macro(target) if target is not None else ""
-        if target is not self._node or (self._pending is None and cur_macro != self._last_node_macro):
-            self._node = target
-            self._last_node_macro = cur_macro
-            self.cbo_sub.set(cur_macro)
+            self.btn_rescan.config(text="Rescan VBA", state="disabled" if busy else "normal")
+            self.btn_rescan.set_variant("chip")
 
-    @staticmethod
-    def _node_macro(node: RibbonNode) -> str:
-        return node.attributes.get(macro_attr_key(node.node_type), "").strip()
+        sync_ops = self._collect_sync_all_operations()
+        if self._snapshot is not None and sync_ops and not busy:
+            self.btn_sync_all.config(text=f"Sync All ({len(sync_ops)})", state="normal")
+            self.btn_sync_all.set_variant("primary")
+            if not self.btn_sync_all.winfo_manager():
+                self.btn_sync_all.pack(side="right", padx=(0, 6))
+        else:
+            if self.btn_sync_all.winfo_manager():
+                self.btn_sync_all.pack_forget()
 
-    def _macro_state(self, node: RibbonNode) -> tuple[str, str, str]:
-        """(state caption, colour, vault icon key) of the macro currently assigned to `node`."""
-        current = self._node_macro(node)
-        if not current:
-            return "none", C_TEXT_MUTED, ""
+        self.btn_add_callback.config(state="disabled" if busy else "normal")
+
+    def _update_target_modules(self) -> None:
+        mods: list[str] = []
+        if self._snapshot is not None:
+            mods = [m.name for m in self._snapshot.modules if m.module_type == 1]
+        if DEFAULT_CALLBACK_MODULE not in mods:
+            mods.append(DEFAULT_CALLBACK_MODULE)
+        self.cbo_target_module.configure(values=tuple(mods))
+        if not self.cbo_target_module.get().strip():
+            self.cbo_target_module.set(mods[0] if mods else DEFAULT_CALLBACK_MODULE)
+
+    def _update_sub_choices(self) -> None:
         if self._snapshot is None:
-            return "not verified", C_ACCENT, "macro_pending"
-        proc = self._proc_by_key.get(current.lower())
-        if proc is None or not proc.is_assignable:
-            return "not in file VBA", C_DANGER, "macro_err"
-        if self._signature_conflicts(proc, node):
-            return "signature conflict", C_DANGER, "macro_err"
-        plan = self._plan_for(proc, node)
-        if plan.already_compatible:
-            return "linked", C_SUCCESS, "macro_ok"
-        if plan.can_update:
-            return "needs signature update", C_WARNING, "macro_warn"
-        return "not usable", C_DANGER, "macro_err"
-
-    def _status_icon(self, key: str):
-        """Vector status icon from UIIconVault, same size/look as the Explorer tree icons."""
-        if not key:
-            return ""
-        icons = getattr(self.studio, "tree_icons", None) or UIIconVault.get_photos()
-        return icons.get(key) or ""
-
-    def _update_link(self) -> None:
-        """Info row under the dropdowns: ID · Label · Macro state + name of the control."""
-        node = self._node
-        if node is None:
-            self.lbl_ctrl_id.config(text="—")
-            self.lbl_ctrl_label.config(text="—")
-            self.lbl_macro_state.config(text="", image="", fg=C_TEXT_MUTED)
-            self.lbl_macro_name.config(text="", fg=C_TEXT_MUTED)
-        else:
-            self.lbl_ctrl_id.config(text=node.node_id)
-            self.lbl_ctrl_label.config(text=node.label or "(no label)")
-            caption, color, icon = self._macro_state(node)
-            self.lbl_macro_state.config(text=caption, fg=color, image=self._status_icon(icon))
-            self.lbl_macro_name.config(text=self._node_macro(node), fg=color)
-        self._update_buttons()
-
-    def _update_buttons(self) -> None:
-        """Assign needs a Sub from the file VBA; Clear needs a macro on the control."""
-        busy = self._pending is not None or self._writing_vba
-        node = self._node
-        proc = self._selected_proc()
-        can_assign = (
-            not busy
-            and node is not None
-            and proc is not None
-            and not self._signature_conflicts(proc, node)
-        )
-        can_clear = not busy and node is not None and bool(self._node_macro(node))
-        self.btn_assign.config(state="normal" if can_assign else "disabled")
-        self.btn_clear.config(state="normal" if can_clear else "disabled")
-
-    # ------------------------------------------------------------------ Sub list
-    def _assignable_procs(self) -> list[VbaProcedureInfo]:
-        """Subs that can be Ribbon callbacks: Sub (not Function) in a standard module."""
-        if self._snapshot is None:
-            return []
-        procs = [p for p in self._snapshot.all_procedures if p.is_assignable]
-        procs.sort(
-            key=lambda p: (0 if p.is_ribbon_callback else 1, p.module_name.lower(), p.name.lower())
-        )
-        return procs
-
-    def _refresh_sub_values(self) -> None:
-        dups = self._snapshot.duplicate_procedure_names if self._snapshot else set()
-        self.cbo_sub.configure(values=[p.assignment_name(dups) for p in self._assignable_procs()])
-
-    def _selected_proc(self) -> VbaProcedureInfo | None:
-        proc = self._proc_by_key.get(self.cbo_sub.get().strip().lower())
-        return proc if proc is not None and proc.is_assignable else None
-
-    def _on_control_selected(self, _event=None) -> None:
-        idx = self.cbo_control.current()
-        if not 0 <= idx < len(self._controls):
+            self.cbo_sub.configure(values=())
             return
-        node = self._controls[idx]
-        changed = node is not self._node
-        if changed:
-            self._node = node
-            self.cbo_sub.set(self._node_macro(node))
-            self._refresh_sub_values()
-        self.studio.select_node_in_tree(node)
-        if changed:
-            self._show_code()
+        dups = self._snapshot.duplicate_procedure_names
+        procs = sorted(
+            (p for p in self._snapshot.all_procedures if p.is_assignable),
+            key=lambda p: (not p.is_ribbon_callback, p.module_name.lower(), p.name.lower()),
+        )
+        self.cbo_sub.configure(values=tuple(p.assignment_name(dups) for p in procs))
 
-    # ------------------------------------------------------------------ code block
+    def _update_filter_pills(self) -> None:
+        counts = {
+            "all": len(self._items),
+            "issues": sum(1 for it in self._items if it.status in ("sig_mismatch", "missing", "invalid")),
+            "action": sum(1 for it in self._items if it.binding.category == "action"),
+            "dynamic": sum(1 for it in self._items if it.binding.category == "dynamic"),
+        }
+        titles = {"all": "All", "issues": "Issues", "action": "Action", "dynamic": "Dynamic"}
+        for key, lbl in self._filter_btns.items():
+            active = key == self._filter_mode
+            cnt = counts[key]
+            lbl.configure(
+                text=f"{titles[key]} ({cnt})" if cnt else titles[key],
+                bg=C_RADIO_SELECTED_BG if active else C_BG_CARD,
+                fg=C_ACCENT if active else C_TEXT_SECONDARY,
+            )
+
+    def _populate_callback_list(self) -> None:
+        self._update_filter_pills()
+        if self._filter_mode == "issues":
+            visible = [it for it in self._items if it.status in ("sig_mismatch", "missing", "invalid")]
+        elif self._filter_mode == "action":
+            visible = [it for it in self._items if it.binding.category == "action"]
+        elif self._filter_mode == "dynamic":
+            visible = [it for it in self._items if it.binding.category == "dynamic"]
+        else:
+            visible = list(self._items)
+
+        self._visible_items = visible
+        self._iid_to_item.clear()
+        self._suppress_tree_select = True
+        try:
+            self.cb_tree.delete(*self.cb_tree.get_children())
+            target_iid = ""
+            for idx, item in enumerate(visible):
+                b = item.binding
+                short_status = _STATUS_BADGE.get(item.status, _STATUS_BADGE["unassigned"])[0]
+                iid = f"cb_{idx}"
+                self.cb_tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(b.control_label, b.attr_name, short_status),
+                    tags=(item.status,),
+                )
+                self._iid_to_item[iid] = item
+                if self._selected_key == b.binding_key:
+                    target_iid = iid
+
+            if not target_iid and visible:
+                target_iid = "cb_0"
+                self._selected_key = visible[0].binding.binding_key
+                self._node = visible[0].binding.node
+            if target_iid:
+                self.cb_tree.selection_set(target_iid)
+                self.cb_tree.focus(target_iid)
+                self.cb_tree.see(target_iid)
+            elif not visible:
+                self._selected_key = None
+                self._node = None
+        finally:
+            self._suppress_tree_select = False
+
+    def _current_item(self) -> CallbackStatusItem | None:
+        if self._selected_key is None:
+            return self._visible_items[0] if self._visible_items else None
+        for it in self._visible_items:
+            if it.binding.binding_key == self._selected_key:
+                return it
+        return self._visible_items[0] if self._visible_items else None
+
+    def _on_list_select(self, _event=None) -> None:
+        if self._suppress_tree_select:
+            return
+        sel = self.cb_tree.selection()
+        if not sel:
+            return
+        item = self._iid_to_item.get(sel[0])
+        if item is None:
+            return
+        if item.binding.binding_key == self._selected_key and self._batch_preview_ops is None:
+            return
+        self._selected_key = item.binding.binding_key
+        self._node = item.binding.node
+        self._batch_preview_ops = None
+        self._render_detail()
+        if item.binding.node.node_type != "root" and hasattr(self.studio, "select_node_in_tree"):
+            if self.studio.selected_node is not item.binding.node:
+                self.studio.select_node_in_tree(item.binding.node)
+
+    # ------------------------------------------------------------------ Detail pane
+    def _set_code(self, text: str) -> None:
+        tw = self.txt_code
+        tw.config(state="normal")
+        tw.delete("1.0", tk.END)
+        tw.insert("1.0", text)
+        tw.yview_moveto(0.0)
+        tw.config(state="disabled")
+        self.code_highlighter.highlight()
+        tw.update_idletasks()
+        self.code_gutter.redraw()
+
+    def _tag_lines(self, tag: str, first: int, last: int) -> None:
+        self.txt_code.tag_add(tag, f"{first}.0", f"{last + 1}.0")
+        self.txt_code.tag_lower(tag)
+
+    def _hide_banner(self) -> None:
+        if self.action_banner.winfo_manager():
+            self.action_banner.pack_forget()
+
+    def _show_link_row(self, visible: bool) -> None:
+        if visible:
+            if not self.link_row.winfo_manager():
+                anchor = self.action_banner if self.action_banner.winfo_manager() else self.code_head
+                self.link_row.pack(side="top", fill="x", pady=(0, 8), before=anchor)
+        elif self.link_row.winfo_manager():
+            self.link_row.pack_forget()
+
+    def _show_banner(
+        self,
+        text: str,
+        *,
+        bg: str,
+        border: str,
+        primary_label: str,
+        show_cancel: bool = False,
+        primary_enabled: bool = True,
+    ) -> None:
+        self.action_banner.configure(bg=bg, highlightbackground=border)
+        self.lbl_banner.configure(text=text, bg=bg)
+        self.banner_btns.configure(bg=bg)
+        self.btn_banner_primary.config(
+            text=primary_label,
+            state="normal" if (primary_enabled and not self._writing_vba) else "disabled",
+        )
+        self.btn_banner_primary.pack_forget()
+        self.btn_banner_secondary.pack_forget()
+        self.btn_banner_primary.pack(side="right")
+        if show_cancel:
+            self.btn_banner_secondary.pack(side="right", padx=(0, 6))
+        if not self.action_banner.winfo_manager():
+            self.action_banner.pack(side="top", fill="x", pady=(0, 8), before=self.code_head)
+        w = self.action_banner.winfo_width()
+        if w > 1:
+            self.banner_btns.update_idletasks()
+            avail = max(140, w - self.banner_btns.winfo_reqwidth() - 36)
+            self.lbl_banner.configure(wraplength=avail)
+
+    def _render_detail(self) -> None:
+        # Batch Sync All preview takes precedence in the right pane
+        if self._batch_preview_ops is not None:
+            self._show_link_row(False)
+            self._render_batch_preview(self._batch_preview_ops)
+            return
+
+        self._show_link_row(True)
+
+        item = self._current_item()
+        if item is None:
+            self._hide_banner()
+            self.lbl_detail_title.config(text="No callbacks in current view")
+            self.lbl_status_pill.config(text="", bg=C_BG_CARD)
+            self.cbo_sub.set("")
+            self.btn_link.config(state="disabled")
+            self.btn_clear.config(state="disabled")
+            self.lbl_code_title.config(text="Ribbon VBA Callbacks")
+            self._set_code(
+                "' Add controls to your Ribbon, or click '+ Add Callback ▾' below\n"
+                "' to configure onLoad or dynamic getEnabled / getVisible / getLabel callbacks."
+            )
+            return
+
+        b = item.binding
+        self._node = b.node
+        _short, pill_text, pill_fg, pill_bg = _STATUS_BADGE.get(item.status, _STATUS_BADGE["unassigned"])
+        self.lbl_detail_title.config(text=f"{b.control_label}  ·  {b.attr_name}")
+        self.lbl_status_pill.config(text=pill_text, fg=pill_fg, bg=pill_bg)
+
+        self.cbo_sub.set(b.macro_name)
+        busy = self._writing_vba or getattr(self.studio, "work_copy", None) is None
+        self.btn_link.config(state="disabled" if busy else "normal")
+        self.btn_clear.config(state="disabled" if (busy or not b.macro_name) else "normal")
+
+        if item.status == "unassigned":
+            self._hide_banner()
+            self.lbl_code_title.config(text=f"No VBA Sub linked to {b.control_label} ({b.attr_name})")
+            self._set_code(
+                f"' Pick an existing Sub above or type a new Sub name (e.g. {self._suggest_macro_name(b.node, b.attr_name)})\n"
+                "' then click Link to assign it."
+            )
+            return
+
+        if item.status == "invalid":
+            self._hide_banner()
+            self.lbl_code_title.config(text="Invalid VBA Sub name")
+            self._set_code(
+                f"' '{b.macro_name}' is not a valid VBA identifier.\n"
+                "' Use letters, digits, and '_' (optionally ModuleName.SubName)."
+            )
+            return
+
+        if item.status == "ready" and item.matched_proc is not None:
+            self._hide_banner()
+            proc = item.matched_proc
+            src = self._module_source(proc.module_name)
+            if src:
+                self._set_code(src)
+                self._tag_lines("sub_focus", proc.start_line, proc.end_line)
+                self.txt_code.yview(f"{max(1, proc.start_line - 2)}.0")
+            else:
+                self._set_code(proc.code_snippet or proc.signature)
+            self.lbl_code_title.config(
+                text=f"{proc.module_name} · {proc.visibility} {proc.signature} · lines {proc.start_line}-{proc.end_line}"
+            )
+            return
+
+        if item.status == "sig_mismatch" and item.matched_proc is not None and item.update_plan is not None:
+            proc = item.matched_proc
+            plan = item.update_plan
+            if item.conflict_note:
+                self._show_banner(
+                    f"Callback signature conflict: {item.conflict_note} Use a dedicated Sub name for '{b.attr_name}'.",
+                    bg=C_ERROR_BG,
+                    border=C_DANGER,
+                    primary_label="Update Signature in VBA",
+                    primary_enabled=False,
+                )
+            elif plan.can_update and not plan.already_compatible:
+                warn = " (Note: existing custom parameters will be replaced.)" if plan.has_custom_params_warning else ""
+                self._show_banner(
+                    f"Sub '{proc.name}' in [{proc.module_name}] needs Ribbon signature for {b.attr_name}.{warn}",
+                    bg=C_WARNING_BG,
+                    border=C_WARNING,
+                    primary_label="Update Signature in VBA",
+                    primary_enabled=True,
+                )
+            else:
+                self._show_banner(
+                    plan.reason,
+                    bg=C_ERROR_BG,
+                    border=C_DANGER,
+                    primary_label="Update Signature in VBA",
+                    primary_enabled=False,
+                )
+
+            # Render inline Before/After diff right inside the live module source
+            src = self._module_source(proc.module_name)
+            if src and plan.can_update and not plan.already_compatible:
+                lines = src.splitlines()
+                first, last = plan.start_line, plan.decl_end_line
+                old_lines = [f"- {ln}" for ln in plan.old_declaration.splitlines()]
+                new_lines = [f"+ {ln}" for ln in plan.new_declaration.splitlines()]
+                merged = lines[: first - 1] + old_lines + new_lines + lines[last:]
+                self._set_code("\n".join(merged))
+                self._tag_lines("sig_old", first, first + len(old_lines) - 1)
+                self._tag_lines("sig_new", first + len(old_lines), first + len(old_lines) + len(new_lines) - 1)
+                self.txt_code.yview(f"{max(1, first - 2)}.0")
+            else:
+                self._set_code(src or proc.code_snippet or proc.signature)
+            self.lbl_code_title.config(
+                text=f"Diff Preview · [{proc.module_name}] line {plan.start_line} ({b.attr_name})"
+            )
+            return
+
+        if item.status == "missing":
+            target_mod = b.macro_name.rsplit(".", 1)[0] if "." in b.macro_name else self._target_module_name()
+            stub = generate_binding_stub(b)
+            self._show_banner(
+                f"Sub '{b.macro_name}' not found in VBA — click to insert directly into [{target_mod}].",
+                bg=C_RADIO_SELECTED_BG,
+                border=C_ACCENT,
+                primary_label=f"Insert into [{target_mod}]",
+                primary_enabled=not bool(item.conflict_note),
+            )
+            self.lbl_code_title.config(text=f"Generated Stub · Target Module: [{target_mod}]")
+            self._set_code(stub)
+            return
+
+        # unscanned
+        self._hide_banner()
+        stub = generate_binding_stub(b)
+        self.lbl_code_title.config(text=f"Generated Stub ({b.attr_name}) — click Scan VBA to verify or insert")
+        self._set_code(stub)
+
+    def _render_batch_preview(self, ops: list[VbaSyncOperation]) -> None:
+        n_upd = sum(1 for o in ops if o.action == "update_signature")
+        n_ins = sum(1 for o in ops if o.action == "insert_sub")
+        parts: list[str] = []
+        if n_upd:
+            parts.append(f"update {n_upd} signature(s)")
+        if n_ins:
+            parts.append(f"insert {n_ins} new Sub(s)")
+        summary = " and ".join(parts) if parts else "no pending changes"
+        self._show_banner(
+            f"Sync Plan: {summary} in one Office COM session (working copy only).",
+            bg=C_WARNING_BG,
+            border=C_WARNING,
+            primary_label=f"Apply All ({len(ops)})",
+            show_cancel=True,
+            primary_enabled=bool(ops),
+        )
+        self.lbl_detail_title.config(text="Batch Sync Preview")
+        self.lbl_status_pill.config(
+            text=f"{len(ops)} operation(s)", fg=C_ACCENT, bg=C_RADIO_SELECTED_BG
+        )
+        self.lbl_code_title.config(text="Operations to apply into working copy")
+
+        lines = ["' === BATCH VBA SYNC PLAN ===", ""]
+        old_line_nums: list[int] = []
+        new_line_nums: list[int] = []
+        plan_by_key = {
+            (
+                it.update_plan.module_name.lower(),
+                it.update_plan.procedure_name.lower(),
+                it.binding.attr_name,
+            ): it.update_plan
+            for it in self._items
+            if it.update_plan is not None
+        }
+        for op in ops:
+            if op.action == "update_signature":
+                lines.append(f"' [UPDATE SIGNATURE] [{op.module_name}].{op.procedure_name} ({op.callback_attr})")
+                plan = plan_by_key.get(
+                    (op.module_name.lower(), op.procedure_name.lower(), op.callback_attr)
+                )
+                if plan is not None and plan.can_update:
+                    for ln in plan.old_declaration.splitlines():
+                        lines.append(f"- {ln}")
+                        old_line_nums.append(len(lines))
+                    for ln in plan.new_declaration.splitlines():
+                        lines.append(f"+ {ln}")
+                        new_line_nums.append(len(lines))
+            else:
+                lines.append(f"' [INSERT NEW SUB]   [{op.module_name}].{op.procedure_name} ({op.callback_attr})")
+                if op.stub_code:
+                    lines.append(op.stub_code)
+            lines.append("")
+        self._set_code("\n".join(lines).rstrip())
+        for ln_no in old_line_nums:
+            self._tag_lines("sig_old", ln_no, ln_no)
+        for ln_no in new_line_nums:
+            self._tag_lines("sig_new", ln_no, ln_no)
+
+    def _on_banner_configure(self, event=None) -> None:
+        if event is None:
+            return
+        btn_w = self.banner_btns.winfo_reqwidth() + 36
+        avail = max(140, event.width - btn_w)
+        if self.lbl_banner.cget("wraplength") != avail:
+            self.lbl_banner.configure(wraplength=avail)
+
     def _module_source(self, module_name: str) -> str:
         if self._snapshot is None:
             return ""
         key = module_name.lower()
         return next((m.source_code for m in self._snapshot.modules if m.name.lower() == key), "")
 
-    def _set_code(self, text: str) -> None:
-        tw = self.txt_code
-        tw.config(state="normal")
-        tw.delete("1.0", tk.END)
-        tw.insert("1.0", text)
-        tw.config(state="disabled")
-        self.code_highlighter.highlight()
-        self.code_gutter.schedule_redraw()
+    def _set_feedback(self, text: str, fg: str = C_TEXT_MUTED) -> None:
+        self.lbl_feedback.config(text=text, fg=fg)
 
-    def _tag_lines(self, tag: str, first: int, last: int) -> None:
-        self.txt_code.tag_add(tag, f"{first}.0", f"{last + 1}.0")
-        self.txt_code.tag_lower(tag)
+    # ------------------------------------------------------------------ Actions
+    def _on_rescan(self) -> None:
+        self._batch_preview_ops = None
+        if hasattr(self.studio, "on_macro_manager_rescan"):
+            self.studio.on_macro_manager_rescan()
+        elif hasattr(self.studio, "on_scan_vba"):
+            self.studio.on_scan_vba()
 
-    def _scroll_to_line(self, line: int) -> None:
-        self.txt_code.yview(f"{max(1, line - 2)}.0")
+    def _on_sub_picked(self) -> None:
+        # Picking from the dropdown immediately links the Sub for effortless 1-click flow
+        if self.cbo_sub.get().strip():
+            self._on_link_sub()
 
-    def _show_code(self) -> None:
-        self._update_link()
-        if self._pending is not None:
+    def _on_link_sub(self) -> None:
+        item = self._current_item()
+        if item is None or self._writing_vba:
             return
-        node = self._node
         name = self.cbo_sub.get().strip()
-        proc = self._selected_proc()
-        if node is None:
-            self._set_code(
-                "' No control in this design calls a macro yet.\n"
-                "' Add a Button, DropDown, EditBox... in the Explorer, then pick it above."
-            )
-            self.lbl_code_title.config(text="No control selected")
-            self._set_badge("", C_TEXT_MUTED)
-            return
-
-        if proc is not None:
-            source = self._module_source(proc.module_name)
-            if source:
-                self._set_code(source)
-                self._tag_lines("sub_focus", proc.start_line, proc.end_line)
-                self._scroll_to_line(proc.start_line)
-            else:
-                self._set_code(proc.code_snippet or proc.signature)
-            self.lbl_code_title.config(
-                text=f"{proc.module_name} · {proc.visibility} {proc.signature} · "
-                f"lines {proc.start_line}-{proc.end_line}"
-            )
-            conflicts = self._signature_conflicts(proc, node)
-            plan = self._plan_for(proc, node)
-            if conflicts:
-                self._set_badge(f"Also called by {conflicts[0].node_id}", C_DANGER, "macro_err")
-            elif plan.already_compatible:
-                self._set_badge(f"Signature OK for {node.node_id}", C_SUCCESS, "macro_ok")
-            elif plan.can_update:
-                self._set_badge("Signature needs update", C_WARNING, "macro_warn")
-            else:
-                self._set_badge("Not usable as callback", C_DANGER, "macro_err")
-            return
-
+        b = item.binding
         if not name:
-            self._set_code(
-                "' Pick a Sub from the file VBA in the list above.\n"
-                "' (Or type a macro name directly in the Properties tab.)"
-            )
-            self.lbl_code_title.config(text=f"No macro assigned to '{node.label or node.node_id}'")
-            self._set_badge("", C_TEXT_MUTED)
+            self._on_clear_binding()
             return
-
         if not RE_MACRO_VALID.match(name):
-            self._set_code(
-                f"' '{name}' is not a valid VBA Sub name.\n"
-                "' Use letters, digits and '_' (optionally ModuleName.SubName)."
-            )
-            self.lbl_code_title.config(text="Invalid Sub name")
-            self._set_badge("Invalid name", C_DANGER, "macro_err")
+            self._set_feedback(f"Invalid VBA Sub name: '{name}'.", C_DANGER)
             return
+        ok = self._apply_binding(b.node, b.attr_name, name)
+        if ok:
+            self._selected_key = b.binding_key
+            self._set_feedback(f"Linked {b.attr_name}='{name}' on '{b.control_label}'.", C_SUCCESS_TEXT)
 
-        self._set_code(generate_callback_stub(name, node.node_type, node.label or node.node_id))
-        where = "Not in file VBA" if self._snapshot is not None else "VBA not read"
-        self.lbl_code_title.config(
-            text=f"{where} - generated stub: copy it into a Standard Module (Alt+F11)"
-        )
-        self._set_badge(
-            where,
-            C_DANGER if self._snapshot is not None else C_ACCENT,
-            "macro_err" if self._snapshot is not None else "macro_pending",
-        )
+    def _on_clear_binding(self) -> None:
+        item = self._current_item()
+        if item is None or self._writing_vba or not item.binding.macro_name:
+            return
+        b = item.binding
+        if b.attr_name in ("onAction", "onChange") and hasattr(self.studio, "confirm_clear_macro"):
+            if not self.studio.confirm_clear_macro(b.node, parent=self):
+                return
+        elif not messagebox.askyesno(
+            "Remove Callback",
+            f"Remove {b.attr_name}='{b.macro_name}' from '{b.control_label}'?",
+            icon="warning",
+            parent=self,
+        ):
+            return
+        if self._apply_binding(b.node, b.attr_name, ""):
+            self._set_feedback(f"Cleared {b.attr_name} on '{b.control_label}'.", C_TEXT_MUTED)
 
-    def _set_badge(self, text: str, color: str, icon: str = "") -> None:
-        self.lbl_badge.config(text=text, fg=color, image=self._status_icon(icon))
-
-    def _plan_for(self, proc: VbaProcedureInfo, node: RibbonNode) -> VbaSignatureUpdatePlan:
-        return plan_vba_signature_update(
-            proc, control_type=node.node_type, source_code=self._module_source(proc.module_name)
-        )
-
-    # ------------------------------------------------------------------ actions
-    def _set_status(self, text: str, color: str = C_TEXT_MUTED) -> None:
-        self.lbl_status.config(text=text, fg=color)
+    def _apply_binding(self, node: RibbonNode, attr_name: str, macro_name: str) -> bool:
+        st = self.studio
+        if hasattr(st, "apply_callback_binding"):
+            return bool(st.apply_callback_binding(node, attr_name, macro_name))
+        if attr_name == "onLoad" and hasattr(st, "apply_onload_callback"):
+            return bool(st.apply_onload_callback(macro_name))
+        if attr_name in ("onAction", "onChange") and hasattr(st, "assign_macro"):
+            return bool(st.assign_macro(node, macro_name))
+        if hasattr(st, "apply_node_dynamic_callback"):
+            return bool(st.apply_node_dynamic_callback(node, attr_name, macro_name))
+        return False
 
     def _on_copy_code(self) -> None:
-        code = self.txt_code.get("1.0", "end-1c").strip()
-        if not code:
+        text = self.txt_code.get("1.0", "end-1c").strip()
+        if not text:
             return
-        self.clipboard_clear()
-        self.clipboard_append(code)
-        self._set_status("Copied VBA code to clipboard.", C_SUCCESS_TEXT)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            self._set_feedback("Copied VBA code to clipboard.", C_SUCCESS_TEXT)
+        except tk.TclError:
+            pass
 
-    def _on_rescan(self) -> None:
-        if self._pending is not None or self._writing_vba:
-            return
-        self.studio.on_macro_manager_rescan()
+    # ------------------------------------------------------------------ Add Callback menu
+    @staticmethod
+    def _suggest_macro_name(node: RibbonNode, attr_name: str) -> str:
+        if attr_name == "onLoad":
+            return "Ribbon_OnLoad"
+        base = safe_xml_id(node.label or node.node_id, prefix="Ctrl")
+        prefix_map = {
+            "onAction": "On",
+            "onChange": "OnChange",
+            "getEnabled": "GetEnabled",
+            "getVisible": "GetVisible",
+            "getLabel": "GetLabel",
+            "getPressed": "GetPressed",
+            "getImage": "GetImage",
+            "getSupertip": "GetSupertip",
+            "getText": "GetText",
+        }
+        return f"{prefix_map.get(attr_name, attr_name)}_{base}"
 
-    def _signature_conflicts(self, proc: VbaProcedureInfo, node: RibbonNode) -> list[RibbonNode]:
-        """Other controls already calling `proc` that need a different callback signature."""
-        names = {proc.name.lower(), f"{proc.module_name}.{proc.name}".lower()}
-        group = signature_group(node.node_type)
-        return [
-            other
-            for other in _iter_macro_controls(self.studio.ribbon_model)
-            if other is not node
-            and self._node_macro(other).lower() in names
-            and signature_group(other.node_type) != group
-        ]
+    def _open_add_callback_menu(self) -> None:
+        if getattr(self.studio, "work_copy", None) is None or self._writing_vba:
+            return
+        if self._add_cb_menu is None or not self._add_cb_menu.winfo_exists():
+            self._add_cb_menu = FlatPopupMenu(self.winfo_toplevel())
+        menu = self._add_cb_menu
+        menu.delete(0, "end")
 
-    def _on_assign(self) -> None:
-        node = self._node
-        proc = self._selected_proc()
-        if self._pending is not None or self._writing_vba or node is None or proc is None:
-            return
-        name = self.cbo_sub.get().strip()
-        conflicts = self._signature_conflicts(proc, node)
-        if conflicts:
-            self.bell()
-            used_by = ", ".join(c.node_id for c in conflicts)
-            self._set_status(
-                f"'{name}' is also called by {used_by}, which needs different parameters than "
-                f"{node.node_id} - use a separate Sub.",
-                C_DANGER,
-            )
-            return
-        plan = self._plan_for(proc, node)
-        if not plan.can_update:
-            self.bell()
-            self._set_status(plan.reason.replace("\n", " "), C_DANGER)
-            return
-        if not plan.already_compatible:
-            self._show_signature_preview(plan, proc, name, node)
-            return
-        self.studio.assign_macro(node, name)
-        self._set_status(
-            f"Assigned {macro_attr_key(node.node_type)}='{name}' to '{node.node_id}'.",
-            C_SUCCESS_TEXT,
+        root = self.studio.ribbon_model
+        has_onload = bool(
+            (root.attributes.get("onLoad") or root.preserved_blocks.get("customui_attribs", {}).get("onLoad") or "").strip()
+        )
+        menu.add_command(
+            label="Ribbon onLoad (IRibbonUI)",
+            image=self._icons.get("macro"),
+            state="disabled" if has_onload else "normal",
+            command=lambda: self._add_callback_for_node(root, "onLoad"),
         )
 
-    def _on_clear(self) -> None:
-        node = self._node
-        if self._pending is not None or self._writing_vba or node is None:
-            return
-        if not self.studio.confirm_clear_macro(node, parent=self):
-            return
-        self.studio.assign_macro(node, "")
-        self.cbo_sub.set("")
-        self._set_status(f"Cleared the macro of '{node.node_id}'.", C_TEXT_MUTED)
+        target = self.studio.selected_node or (self._node if self._node and self._node.node_type != "root" else None)
+        if target is not None and target.node_type not in _NO_DYNAMIC_NODE_TYPES:
+            menu.add_separator()
+            attrs: list[str] = ["getEnabled", "getVisible", "getLabel"]
+            if target.node_type in ("checkBox", "toggleButton"):
+                attrs.append("getPressed")
+            if target.node_type == "editBox":
+                attrs.append("getText")
+            if target.node_type in _ICON_NODE_TYPES:
+                attrs.append("getImage")
+            if target.node_type not in ("tab", "group"):
+                attrs.append("getSupertip")
 
-    # ------------------------------------------------------------------ signature preview
-    def _show_signature_preview(
-        self, plan: VbaSignatureUpdatePlan, proc: VbaProcedureInfo, name: str, node: RibbonNode
-    ) -> None:
-        source = self._module_source(proc.module_name)
-        if source:
-            base, first, last = source.splitlines(), plan.start_line, plan.decl_end_line
-        else:
-            base = plan.old_declaration.splitlines()
-            first, last = 1, len(base)
-        new_decl = plan.new_declaration.splitlines()
-        self._pending = (proc, name, node)
-        self._set_code("\n".join(base[:last] + new_decl + base[last:]))
-        self._tag_lines("sig_old", first, last)
-        self._tag_lines("sig_new", last + 1, last + len(new_decl))
-        self._scroll_to_line(first)
-        self.lbl_code_title.config(
-            text=f"Preview · {proc.module_name} lines {first}-{last}: red = before, green = after"
-        )
+            target_lbl = target.label or target.attributes.get("idMso") or target.node_id
+            for attr in attrs:
+                already = bool((target.attributes.get(attr) or "").strip())
+                menu.add_command(
+                    label=f"{target_lbl} · {attr}",
+                    image=self._icons.get("sync"),
+                    state="disabled" if already else "normal",
+                    command=lambda n=target, a=attr: self._add_callback_for_node(n, a),
+                )
 
-        wc = getattr(self.studio, "work_copy", None)
-        doc = os.path.basename(wc.source_path) if wc is not None else "the document"
-        notes = [
-            f"Update '{proc.name}' for {node.node_id} in '{doc}' and assign '{name}'? "
-            "The change is written to the file when you click Save."
-        ]
-        if plan.visibility_changed:
-            notes.append("Visibility changes from Private to Public so the Ribbon can call it.")
-        if plan.has_custom_params_warning:
-            notes.append(
-                "⚠ Existing parameters are replaced - check the Sub body and its other callers."
+        menu.popup_for_widget(self.btn_add_callback, prefer_above=True)
+
+    def _add_callback_for_node(self, node: RibbonNode, attr_name: str) -> None:
+        suggested = self._suggest_macro_name(node, attr_name)
+        if self._apply_binding(node, attr_name, suggested):
+            self._filter_mode = "all"
+            self.refresh(select=node, select_attr=attr_name)
+            self._set_feedback(
+                f"Added {attr_name}='{suggested}' — click Insert to write Sub into VBA.",
+                C_SUCCESS_TEXT,
             )
-        self.lbl_preview.config(text="\n".join(notes))
-        self.preview_bar.pack(side="top", fill="x", pady=(0, 6), before=self.code_card)
-        self._set_inputs_enabled(False)
-        self._set_status("Review the change, then click 'Update & Assign' or Cancel.", C_WARNING)
 
-    def _hide_preview(self) -> None:
-        self._pending = None
-        self.preview_bar.pack_forget()
-        self._set_inputs_enabled(True)
-
-    def _set_inputs_enabled(self, enabled: bool) -> None:
-        self.cbo_control.config(state="readonly" if enabled else "disabled")
-        self.cbo_sub.config(state="readonly" if enabled else "disabled")
-        self._update_buttons()
-        self._update_header()
-
-    def _on_preview_cancel(self) -> None:
+    # ------------------------------------------------------------------ Direct COM Write & Batch Sync
+    def _on_sync_all_clicked(self) -> None:
         if self._writing_vba:
             return
-        self._hide_preview()
-        self._show_code()
-        self._set_status("Signature update cancelled - nothing was written.", C_TEXT_MUTED)
+        ops = self._collect_sync_all_operations()
+        if not ops:
+            self._set_feedback("All callbacks are already synchronized with VBA.", C_SUCCESS_TEXT)
+            return
+        self._batch_preview_ops = ops
+        self._render_detail()
 
-    def _on_preview_apply(self) -> None:
-        if self._pending is None or self._writing_vba:
+    def _cancel_batch_preview(self) -> None:
+        self._batch_preview_ops = None
+        self._render_detail()
+
+    def _on_banner_primary_clicked(self) -> None:
+        if self._writing_vba:
             return
-        proc, name, node = self._pending
-        path = self.studio._active_work_path()
-        if not path or not os.path.exists(path):
-            messagebox.showwarning(
-                "Missing Office File",
-                "Cannot update VBA code because no document is open.\n"
-                "Open the macro-enabled document, then click Scan VBA.",
-                parent=self,
+        if self._batch_preview_ops is not None:
+            ops = list(self._batch_preview_ops)
+            self._batch_preview_ops = None
+            self._run_com_sync(ops)
+            return
+
+        item = self._current_item()
+        if item is None:
+            return
+        b = item.binding
+        if item.status == "sig_mismatch" and item.update_plan is not None and item.update_plan.can_update:
+            op = VbaSyncOperation(
+                action="update_signature",
+                module_name=item.update_plan.module_name,
+                procedure_name=item.update_plan.procedure_name,
+                callback_attr=b.attr_name,
+                control_type=b.control_type,
+                control_label=b.control_label,
             )
+            self._run_com_sync([op])
+        elif item.status == "missing":
+            macro = b.macro_name.strip()
+            if "." in macro:
+                mod_name, proc_name = macro.rsplit(".", 1)
+            else:
+                mod_name, proc_name = self._target_module_name(), macro
+            op = VbaSyncOperation(
+                action="insert_sub",
+                module_name=mod_name,
+                procedure_name=proc_name,
+                callback_attr=b.attr_name,
+                control_type=b.control_type,
+                control_label=b.control_label,
+                stub_code=generate_binding_stub(b),
+            )
+            self._run_com_sync([op])
+
+    def _run_com_sync(self, operations: list[VbaSyncOperation]) -> None:
+        if not operations or self._writing_vba:
             return
+        work_path = (
+            self.studio._active_work_path()
+            if hasattr(self.studio, "_active_work_path")
+            else (getattr(self.studio, "work_copy", None) and self.studio.work_copy.path)
+        )
+        if not work_path:
+            self._set_feedback("No active working copy available for VBA sync.", C_DANGER)
+            return
+
         self._writing_vba = True
-        self.btn_preview_apply.config(state="disabled")
-        self.btn_preview_cancel.config(state="disabled")
         self._update_header()
-        wc = getattr(self.studio, "work_copy", None)
-        doc = os.path.basename(wc.source_path) if wc is not None else "the document"
-        self._set_status(f"Updating '{proc.name}' signature in '{doc}' via COM...", C_ACCENT)
+        self.btn_banner_primary.config(state="disabled")
+        self._set_feedback(f"Applying {len(operations)} VBA operation(s) via Office COM...", C_ACCENT)
+
         run_vba_scan_async(
             self,
-            path,
-            lambda p: self._update_sig_fn(
-                p,
-                module_name=proc.module_name,
-                procedure_name=proc.name,
-                control_type=node.node_type,
-            ),
-            on_success=lambda res: self._on_signature_updated(res, node, name),
-            on_error=self._on_signature_failed,
+            work_path,
+            lambda p: self._sync_fn(p, operations),
+            on_success=self._on_sync_succeeded,
+            on_error=self._on_sync_failed,
         )
 
-    def _end_write(self) -> None:
+    def _on_sync_succeeded(self, result: VbaBatchSyncResult) -> None:
         self._writing_vba = False
-        self.btn_preview_apply.config(state="normal")
-        self.btn_preview_cancel.config(state="normal")
-        self._hide_preview()
+        st = self.studio
+        if result.saved_to_disk and hasattr(st, "_on_vba_modified"):
+            st._on_vba_modified()
+        if hasattr(st, "_on_vba_snapshot_updated"):
+            st._on_vba_snapshot_updated(result.snapshot)
+        else:
+            st.vba_snapshot = result.snapshot
+            self.refresh()
 
-    def _on_signature_updated(
-        self, result: VbaSignatureUpdateResult, node: RibbonNode, name: str
-    ) -> None:
-        self._end_write()
-        studio = self.studio
-        if result.saved_to_disk:
-            studio._on_vba_modified()
-        studio._on_vba_snapshot_updated(result.snapshot)
-        studio.assign_macro(node, name)
-        self.cbo_sub.set(name)
-        attr = macro_attr_key(node.node_type)
-        wc = getattr(studio, "work_copy", None)
-        doc = os.path.basename(wc.source_path) if wc is not None else "the file"
-        msg = (
-            f"Updated VBA signature '{result.procedure_name}' "
-            f"& assigned {attr}='{name}' - click Save to write it to '{doc}'."
-        )
-        studio.set_message(
-            msg,
-            level="success",
-            detail=(
-                f"Procedure: {result.procedure_name}\nModule: [{result.module_name}]\n"
-                f"Callback Attribute: {attr}='{name}'\n"
-                f"File: {doc} (unsaved until Save)"
-            ),
-        )
-        self._set_status(msg, C_SUCCESS_TEXT)
+        parts: list[str] = []
+        if result.updated:
+            parts.append(f"updated {len(result.updated)} signature(s)")
+        if result.inserted:
+            parts.append(f"inserted {len(result.inserted)} Sub(s)")
+        if result.created_modules:
+            parts.append(f"created module {', '.join(result.created_modules)}")
+        summary = ", ".join(parts) if parts else "no changes needed"
+        msg = f"VBA sync complete: {summary} (click Save to write to document)."
+        self._set_feedback(msg, C_SUCCESS_TEXT)
+        if hasattr(st, "set_message"):
+            st.set_message(msg, level="success")
 
-    def _on_signature_failed(self, exc: Exception) -> None:
-        self._end_write()
-        self._show_code()
-        self._set_status(f"VBA signature update failed: {type(exc).__name__}", C_DANGER)
+    def _on_sync_failed(self, exc: Exception) -> None:
+        self._writing_vba = False
+        self._update_header()
+        self._render_detail()
+        self._set_feedback(f"VBA sync failed: {type(exc).__name__}", C_DANGER)
         show_vba_scan_error(self, exc)
-
-    def _request_close(self) -> None:
-        if self._writing_vba:
-            self.bell()
-            self._set_status(
-                "Please wait - the VBA update is still saving the Office file...", C_DANGER
-            )
-            return
-        if callable(self._on_close):
-            self._on_close()
-
-
-def _bind_type_ahead(combo: FlatSelector) -> None:
-    """Typing a letter / digit selects the next entry starting with it (like a native list)."""
-
-    def _on_key(event):
-        char = (event.char or "").lower()
-        if len(char) != 1 or not char.isalnum() or str(combo.cget("state")) == "disabled":
-            return None
-        values = [str(v) for v in combo["values"]]
-        start = combo.current()
-        order = list(range(start + 1, len(values))) + list(range(0, start + 1))
-        match = next((i for i in order if values[i].lower().startswith(char)), None)
-        if match is not None and match != start:
-            combo.current(match)
-            combo.event_generate("<<ComboboxSelected>>")
-        return "break"
-
-    combo.bind("<KeyPress>", _on_key, add="+")
-
-
-def _combobox(parent, state: str) -> FlatSelector:
-    return FlatSelector(parent, font=("Segoe UI", 10), state=state)

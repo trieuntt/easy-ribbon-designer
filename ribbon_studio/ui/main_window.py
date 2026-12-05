@@ -1385,6 +1385,14 @@ class RibbonDesignerStudio(tk.Tk):
     def assign_macro(self, node: RibbonNode, macro_name: str) -> bool:
         return self.apply_node_macro(node, macro_name)
 
+    def apply_callback_binding(self, node: RibbonNode, attr_name: str, macro_name: str) -> bool:
+        """Unified Undo-safe mutator for any RibbonX callback (`onLoad`, `onAction`, `onChange`, `get*`)."""
+        if attr_name == "onLoad":
+            return self.apply_onload_callback(macro_name)
+        if attr_name in ("onAction", "onChange"):
+            return self.apply_node_macro(node, macro_name)
+        return self.apply_node_dynamic_callback(node, attr_name, macro_name)
+
     def confirm_clear_macro(self, node: RibbonNode, parent=None) -> bool:
         attr_key = macro_attr_key(node.node_type)
         cur = (node.attributes.get(attr_key) or "").strip()
@@ -1783,9 +1791,11 @@ class RibbonDesignerStudio(tk.Tk):
         self.workspace_tabs.select_tab("icons")
         self.icons_pane.refresh()
 
-    def open_macro_manager(self, node: RibbonNode | None = None) -> None:
+    def open_macro_manager(
+        self, node: RibbonNode | None = None, *, attr_name: str | None = None
+    ) -> None:
         self.workspace_tabs.select_tab("vba")
-        self.macro_pane.refresh(select=node or self.selected_node)
+        self.macro_pane.refresh(select=node or self.selected_node, select_attr=attr_name)
 
     def on_ctx_delete(self) -> None:
         self._flush_inspector_edits()

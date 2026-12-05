@@ -1309,5 +1309,247 @@ class TestReviewRegressions(unittest.TestCase):
                 app.destroy()
 
 
+class TestUnifiedVbaCallbackWorkbench(unittest.TestCase):
+    """GUI tests for the redesigned Unified Master-Detail VBA Callback Workbench."""
+
+    def _make_studio(self):
+        from ribbon_studio.ui.main_window import RibbonDesignerStudio
+
+        app = RibbonDesignerStudio()
+        app.withdraw()
+        app.update()
+        return app
+
+    def test_unified_workbench_filters_add_menu_inline_diff_and_batch_sync(self) -> None:
+        import os
+        import tempfile
+        from ribbon_studio.constants import OFFICE_2010_NS
+        from ribbon_studio.core.vba_com import (
+            VbaBatchSyncResult,
+            VbaModuleInfo,
+            VbaProjectSnapshot,
+            parse_vba_procedures,
+        )
+
+        seed_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}" onLoad="Ribbon_OnLoad"><ribbon><tabs>'
+            '<tab id="tab_1" label="Finance">'
+            '<group id="grp_1" label="Actions">'
+            '<button id="btn_run" label="Run Report" onAction="Run_Report" getEnabled="Check_CanRun"/>'
+            '<checkBox id="chk_opt" label="Auto Mode" onAction="On_AutoMode" getPressed="Get_AutoMode"/>'
+            '<editBox id="edt_note" label="Note" onChange="On_NoteChange" getText="Get_NoteText"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+
+        mod1_src = (
+            "Option Explicit\n"
+            "Sub Run_Report(control As IRibbonControl)\n"
+            "    MsgBox \"OK\"\n"
+            "End Sub\n\n"
+            "Sub Check_CanRun()\n"
+            "    ' old signature missing control + ByRef returnedVal\n"
+            "End Sub\n\n"
+            "Sub Ribbon_OnLoad()\n"
+            "    ' old signature missing ribbon As IRibbonUI\n"
+            "End Sub\n"
+        )
+        mod1_procs = parse_vba_procedures(mod1_src, "Module1")
+        initial_snap = VbaProjectSnapshot(
+            file_path="",
+            host_app="Excel",
+            modules=[VbaModuleInfo(name="Module1", module_type=1, procedures=mod1_procs, source_code=mod1_src)],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsm = os.path.join(td, "Workbench.xlsm")
+            _create_temp_xlsm(xlsm, seed_xml)
+            app = self._make_studio()
+            try:
+                app.load_office_file(xlsm)
+                app.workspace_tabs.select_tab("vba")
+                app.update()
+
+                initial_snap.file_path = app.work_copy.path
+                app._on_vba_snapshot_updated(initial_snap)
+                app.update()
+
+                pane = app.macro_pane
+                # All 7 callbacks across onLoad, onAction, onChange, getEnabled, getPressed, getText are shown
+                by_attr = {(it.binding.node.node_id, it.binding.attr_name): it for it in pane._items}
+                self.assertEqual(by_attr[("btn_run", "onAction")].status, "ready")
+                self.assertEqual(by_attr[("btn_run", "getEnabled")].status, "sig_mismatch")
+                self.assertEqual(by_attr[("customUI", "onLoad")].status, "sig_mismatch")
+                self.assertEqual(by_attr[("chk_opt", "onAction")].status, "missing")
+                self.assertEqual(by_attr[("chk_opt", "getPressed")].status, "missing")
+                self.assertEqual(by_attr[("edt_note", "onChange")].status, "missing")
+                self.assertEqual(by_attr[("edt_note", "getText")].status, "missing")
+
+                # Badge reflects 1 ready out of 7 total assigned callbacks
+                self.assertEqual(pane.badge_summary(), ("1/7", "warning"))
+
+                # Filter pills filter accurately
+                pane.set_filter("issues")
+                self.assertEqual(len(pane._visible_items), 6)
+                pane.set_filter("action")
+                self.assertEqual(len(pane._visible_items), 3)
+                pane.set_filter("dynamic")
+                self.assertEqual(len(pane._visible_items), 4)
+                pane.set_filter("all")
+                self.assertEqual(len(pane._visible_items), 7)
+
+                # Clicking a dynamic sig_mismatch row in cb_tree (even when another node is selected
+                # in Explorer) must NOT snap back to onAction, and must show inline Before/After diff
+                chk_opt = app._find_node_by_key("chk_opt")
+                btn_run = app._find_node_by_key("btn_run")
+                app.select_node_in_tree(chk_opt)
+                app.update()
+                ge_iid = next(
+                    iid for iid, it in pane._iid_to_item.items()
+                    if it.binding.node is btn_run and it.binding.attr_name == "getEnabled"
+                )
+                pane.cb_tree.selection_set(ge_iid)
+                pane._on_list_select()
+                app.update()
+                self.assertEqual(pane._selected_key, (id(btn_run), "getEnabled"))
+                code_text = pane.txt_code.get("1.0", "end-1c")
+                self.assertIn("- Sub Check_CanRun()", code_text)
+                self.assertIn("+ Public Sub Check_CanRun(control As IRibbonControl, ByRef returnedVal)", code_text)
+                self.assertEqual(pane.btn_banner_primary.cget("text"), "Update Signature in VBA")
+
+                # Selecting a missing row shows generated stub & Insert button targeting modRibbonCallbacks
+                pane.select_binding(chk_opt, "getPressed")
+                app.update()
+                self.assertIn("Insert into [modRibbonCallbacks]", pane.btn_banner_primary.cget("text"))
+                self.assertIn("ByRef returnedVal", pane.txt_code.get("1.0", "end-1c"))
+
+                # + Add Callback menu opens and adds getVisible with Undo support
+                app.select_node_in_tree(btn_run)
+                undo_before = len(app._tree_undo_stack)
+                pane._open_add_callback_menu()
+                app.update()
+                self.assertIsNotNone(pane._add_cb_menu)
+                self.assertTrue(pane._add_cb_menu.winfo_ismapped())
+                pane._add_cb_menu.close()
+                pane._add_callback_for_node(btn_run, "getVisible")
+                self.assertEqual(btn_run.attributes.get("getVisible"), "GetVisible_RunReport")
+                self.assertEqual(len(app._tree_undo_stack), undo_before + 1)
+                # Undo reverts the newly added dynamic callback cleanly
+                self.assertTrue(app.on_tree_undo())
+                btn_run = app._find_node_by_key("btn_run")
+                self.assertNotIn("getVisible", btn_run.attributes)
+
+                # Single-click Update Signature on a dynamic callback (getEnabled) passes callback_attr="getEnabled"
+                single_ops = []
+
+                def _capture_single(path: str, ops):
+                    single_ops.extend(ops)
+                    return VbaBatchSyncResult(
+                        snapshot=initial_snap,
+                        updated=[f"{ops[0].module_name}.{ops[0].procedure_name}"],
+                        inserted=[],
+                        created_modules=[],
+                        saved_to_disk=False,
+                    )
+
+                pane._sync_fn = _capture_single
+                pane.select_binding(btn_run, "getEnabled")
+                app.update()
+                pane._on_banner_primary_clicked()
+                done1 = tk.BooleanVar(app, value=False)
+                app.after(20, lambda: done1.set(True) if not pane.is_writing_vba() else app.after(20, lambda: done1.set(True)))
+                app.wait_variable(done1)
+                self.assertEqual(len(single_ops), 1)
+                self.assertEqual(single_ops[0].action, "update_signature")
+                self.assertEqual(single_ops[0].callback_attr, "getEnabled")
+                self.assertEqual(single_ops[0].procedure_name, "Check_CanRun")
+
+                # Sync All (6) opens batch preview with both UPDATE SIGNATURE diffs and INSERT NEW SUB stubs
+                self.assertTrue(pane.btn_sync_all.winfo_manager())
+                self.assertEqual(pane.btn_sync_all.cget("text"), "Sync All (6)")
+                pane._on_sync_all_clicked()
+                app.update()
+                plan_text = pane.txt_code.get("1.0", "end-1c")
+                self.assertIn("BATCH VBA SYNC PLAN", plan_text)
+                self.assertIn("[UPDATE SIGNATURE] [Module1].Ribbon_OnLoad (onLoad)", plan_text)
+                self.assertIn("+ Public Sub Ribbon_OnLoad(ribbon As IRibbonUI)", plan_text)
+                self.assertIn("[UPDATE SIGNATURE] [Module1].Check_CanRun (getEnabled)", plan_text)
+                self.assertIn("[INSERT NEW SUB]   [modRibbonCallbacks].Get_NoteText (getText)", plan_text)
+                self.assertEqual(pane.btn_banner_primary.cget("text"), "Apply All (6)")
+
+                # Applying batch sync calls sync_fn ONCE with all 6 operations and refreshes to 7/7 success
+                captured_ops = []
+
+                def _fake_sync(path: str, ops):
+                    captured_ops.extend(ops)
+                    updated_mod1 = (
+                        "Option Explicit\n"
+                        "Sub Run_Report(control As IRibbonControl)\nEnd Sub\n"
+                        "Sub Check_CanRun(control As IRibbonControl, ByRef returnedVal)\nEnd Sub\n"
+                        "Sub Ribbon_OnLoad(ribbon As IRibbonUI)\nEnd Sub\n"
+                    )
+                    new_mod = (
+                        "Option Explicit\n"
+                        "Sub On_AutoMode(control As IRibbonControl, pressed As Boolean)\nEnd Sub\n"
+                        "Sub Get_AutoMode(control As IRibbonControl, ByRef returnedVal)\nEnd Sub\n"
+                        "Sub On_NoteChange(control As IRibbonControl, text As String)\nEnd Sub\n"
+                        "Sub Get_NoteText(control As IRibbonControl, ByRef returnedVal)\nEnd Sub\n"
+                    )
+                    synced_snap = VbaProjectSnapshot(
+                        file_path=path,
+                        host_app="Excel",
+                        modules=[
+                            VbaModuleInfo(
+                                name="Module1",
+                                module_type=1,
+                                source_code=updated_mod1,
+                                procedures=parse_vba_procedures(updated_mod1, "Module1"),
+                            ),
+                            VbaModuleInfo(
+                                name="modRibbonCallbacks",
+                                module_type=1,
+                                source_code=new_mod,
+                                procedures=parse_vba_procedures(new_mod, "modRibbonCallbacks"),
+                            ),
+                        ],
+                    )
+                    return VbaBatchSyncResult(
+                        snapshot=synced_snap,
+                        updated=["Module1.Ribbon_OnLoad", "Module1.Check_CanRun"],
+                        inserted=[
+                            "modRibbonCallbacks.On_AutoMode",
+                            "modRibbonCallbacks.Get_AutoMode",
+                            "modRibbonCallbacks.On_NoteChange",
+                            "modRibbonCallbacks.Get_NoteText",
+                        ],
+                        created_modules=["modRibbonCallbacks"],
+                        saved_to_disk=True,
+                    )
+
+                pane._sync_fn = _fake_sync
+                pane._on_banner_primary_clicked()
+
+                done = tk.BooleanVar(app, value=False)
+                def _poll_done():
+                    if not pane.is_writing_vba():
+                        done.set(True)
+                    else:
+                        app.after(20, _poll_done)
+                app.after(20, _poll_done)
+                app.wait_variable(done)
+                app.update()
+
+                self.assertEqual(len(captured_ops), 6)
+                self.assertEqual(
+                    sum(1 for o in captured_ops if o.action == "update_signature"), 2
+                )
+                self.assertEqual(
+                    sum(1 for o in captured_ops if o.action == "insert_sub"), 4
+                )
+                self.assertEqual(pane.badge_summary(), ("7/7", "success"))
+                self.assertFalse(pane.btn_sync_all.winfo_manager())
+            finally:
+                app.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -599,6 +599,189 @@ class TestComReader(unittest.TestCase):
             self.assertFalse(ro_flags["saved"])
             self.assertEqual(counts["init"], counts["uninit"])
 
+    def test_dynamic_and_onload_signatures_and_batch_sync_com(self) -> None:
+        from ribbon_studio.core import (
+            VbaModuleInfo,
+            VbaProjectSnapshot,
+            VbaSyncOperation,
+            analyze_all_callbacks,
+            extract_all_callback_bindings,
+            plan_vba_signature_update,
+            sync_vba_callbacks_com,
+        )
+        from ribbon_studio.models import RibbonNode
+
+        # 1. Build a Ribbon model with onLoad + onAction + getEnabled + getVisible + getText + unassigned
+        root = RibbonNode("root", "customUI")
+        root.attributes["onLoad"] = "Ribbon_OnLoad"
+        tab = RibbonNode("tab", "tab_1", "Tools")
+        grp = RibbonNode("group", "grp_1", "Main")
+        btn = RibbonNode("button", "btn_1", "Run Report")
+        btn.attributes["onAction"] = "RunReport"
+        btn.attributes["getEnabled"] = "CheckEnabled"
+        chk = RibbonNode("checkBox", "chk_1", "Auto Calc")
+        chk.attributes["onAction"] = "ToggleAuto"
+        chk.attributes["getPressed"] = "GetAutoState"
+        eb = RibbonNode("editBox", "eb_1", "Query")
+        eb.attributes["getText"] = "GetQueryText"
+        for c in (btn, chk, eb):
+            grp.add_child(c)
+        tab.add_child(grp)
+        root.add_child(tab)
+
+        bindings = extract_all_callback_bindings(root, include_unassigned=True)
+        pairs = [(b.attr_name, b.macro_name) for b in bindings]
+        self.assertEqual(
+            pairs,
+            [
+                ("onLoad", "Ribbon_OnLoad"),
+                ("onAction", "RunReport"),
+                ("getEnabled", "CheckEnabled"),
+                ("onAction", "ToggleAuto"),
+                ("getPressed", "GetAutoState"),
+                ("onChange", ""),
+                ("getText", "GetQueryText"),
+            ],
+        )
+
+        # 2. Evaluate against a scanned snapshot with mixed Ready / Sig Mismatch / Missing
+        src_mod = (
+            "Option Explicit\n"
+            "Public Sub RunReport(control As IRibbonControl)\nEnd Sub\n"
+            "Private Sub CheckEnabled()\nEnd Sub\n"
+            "Sub Ribbon_OnLoad()\nEnd Sub\n"
+            "Public Sub GetAutoState(control As IRibbonControl, ByRef returnedVal)\nEnd Sub\n"
+        )
+        mod = VbaModuleInfo("modMain", 1, source_code=src_mod, procedures=parse_vba_procedures(src_mod, "modMain"))
+        snap = VbaProjectSnapshot("C:/a.xlsm", "Excel", [mod])
+        items = analyze_all_callbacks(bindings, snap)
+        by_attr = {(it.binding.attr_name, it.binding.macro_name): it for it in items}
+
+        self.assertEqual(by_attr[("onAction", "RunReport")].status, "ready")
+        self.assertEqual(by_attr[("getPressed", "GetAutoState")].status, "ready")
+        self.assertEqual(by_attr[("onLoad", "Ribbon_OnLoad")].status, "sig_mismatch")
+        self.assertEqual(
+            by_attr[("onLoad", "Ribbon_OnLoad")].update_plan.new_declaration,
+            "Public Sub Ribbon_OnLoad(ribbon As IRibbonUI)",
+        )
+        self.assertEqual(by_attr[("getEnabled", "CheckEnabled")].status, "sig_mismatch")
+        self.assertEqual(
+            by_attr[("getEnabled", "CheckEnabled")].update_plan.new_declaration,
+            "Public Sub CheckEnabled(control As IRibbonControl, ByRef returnedVal)",
+        )
+        self.assertEqual(by_attr[("onAction", "ToggleAuto")].status, "missing")
+        self.assertEqual(by_attr[("getText", "GetQueryText")].status, "missing")
+        self.assertEqual(by_attr[("onChange", "")].status, "unassigned")
+
+        # 3. Verify sync_vba_callbacks_com executes update_signature + insert_sub + new module in ONE session
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, ".~erd_sync_test.xlsm")
+            orig = os.path.join(tmp, "sync_test.xlsm")
+            for p in (work, orig):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+
+            with self.assertRaises(ValueError):
+                sync_vba_callbacks_com(orig, [])
+
+            class FakeCodeMod:
+                def __init__(self, initial: str = ""):
+                    self.lines = initial.splitlines()
+
+                @property
+                def CountOfLines(self) -> int:
+                    return len(self.lines)
+
+                def Lines(self, start: int, count: int) -> str:
+                    return "\n".join(self.lines[start - 1 : start - 1 + count])
+
+                def ReplaceLine(self, line_no: int, text: str) -> None:
+                    self.lines[line_no - 1] = text
+
+                def DeleteLines(self, start: int, count: int) -> None:
+                    del self.lines[start - 1 : start - 1 + count]
+
+                def InsertLines(self, line_no: int, text: str) -> None:
+                    for offset, ln in enumerate(text.splitlines()):
+                        self.lines.insert(line_no - 1 + offset, ln)
+
+                def AddFromString(self, text: str) -> None:
+                    self.lines.extend(text.replace("\r\n", "\n").splitlines())
+
+            class FakeComp:
+                def __init__(self, name: str, mtype: int, src: str = ""):
+                    self.Name = name
+                    self.Type = mtype
+                    self.CodeModule = FakeCodeMod(src)
+
+            class FakeComps:
+                def __init__(self, initial):
+                    self._items = list(initial)
+
+                @property
+                def Count(self):
+                    return len(self._items)
+
+                def Item(self, idx):
+                    return self._items[idx - 1]
+
+                def Add(self, comp_type: int):
+                    c = FakeComp(f"Module{len(self._items) + 1}", comp_type, "")
+                    self._items.append(c)
+                    return c
+
+            comps = FakeComps([FakeComp("modMain", 1, src_mod)])
+            flags = {"saved": 0, "closed": False, "quit": False}
+            doc = types.SimpleNamespace(
+                ReadOnly=False,
+                Save=lambda: flags.__setitem__("saved", flags["saved"] + 1),
+                Close=lambda SaveChanges=False: flags.__setitem__("closed", True),
+                VBProject=types.SimpleNamespace(Protection=0, VBComponents=comps),
+            )
+            app = types.SimpleNamespace(
+                Visible=True,
+                DisplayAlerts=True,
+                EnableEvents=True,
+                AutomationSecurity=0,
+                Workbooks=types.SimpleNamespace(Open=lambda *a, **kw: doc),
+                Quit=lambda: flags.__setitem__("quit", True),
+            )
+            pycom, counts = self._mock_pycom()
+            pkg = types.ModuleType("win32com")
+            win32 = types.SimpleNamespace(DispatchEx=lambda p: app)
+            pkg.client = win32
+
+            ops = [
+                VbaSyncOperation("update_signature", "modMain", "Ribbon_OnLoad", "onLoad", "customUI"),
+                VbaSyncOperation("update_signature", "modMain", "CheckEnabled", "getEnabled", "button"),
+                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto Calc"),
+                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "GetQueryText", "getText", "editBox", "Query"),
+                # Duplicate insert in same batch must be skipped cleanly
+                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto Calc"),
+            ]
+            with mock.patch.dict(
+                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32}
+            ):
+                res = sync_vba_callbacks_com(work, ops)
+
+            self.assertEqual(flags["saved"], 1)
+            self.assertTrue(flags["closed"] and flags["quit"])
+            self.assertEqual(counts["init"], counts["uninit"])
+            self.assertEqual(res.updated, ("modMain.Ribbon_OnLoad", "modMain.CheckEnabled"))
+            self.assertEqual(res.inserted, ("modRibbonCallbacks.ToggleAuto", "modRibbonCallbacks.GetQueryText"))
+            self.assertEqual(res.created_modules, ("modRibbonCallbacks",))
+            self.assertEqual(len(res.skipped), 1)
+
+            # Re-evaluating ALL bindings against the returned fresh snapshot must show 100% READY!
+            post_items = analyze_all_callbacks(bindings, res.snapshot)
+            post_map = {(it.binding.attr_name, it.binding.macro_name): it.status for it in post_items}
+            self.assertEqual(post_map[("onLoad", "Ribbon_OnLoad")], "ready")
+            self.assertEqual(post_map[("getEnabled", "CheckEnabled")], "ready")
+            self.assertEqual(post_map[("onAction", "ToggleAuto")], "ready")
+            self.assertEqual(post_map[("getText", "GetQueryText")], "ready")
+            self.assertEqual(post_map[("onAction", "RunReport")], "ready")
+            self.assertEqual(post_map[("getPressed", "GetAutoState")], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

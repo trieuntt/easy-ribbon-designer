@@ -1434,7 +1434,14 @@ class PropertiesInspector(tk.Frame):
     def _open_onload_stub(self) -> None:
         cur = self.studio.ribbon_model.attributes.get("onLoad", "").strip() or "Ribbon_OnLoad"
         stub = generate_dynamic_callback_stub("onLoad", cur, "customUI")
-        show_vba_stub_dialog(self.studio, stub, node_label=f"customUI (onLoad={cur})")
+        show_vba_stub_dialog(
+            self.studio,
+            stub,
+            node_label=f"customUI (onLoad={cur})",
+            on_open_macro_manager=lambda: self.studio.open_macro_manager(
+                self.studio.ribbon_model, attr_name="onLoad"
+            ),
+        )
 
     def _open_dynamic_stub(self, node: RibbonNode, attr_name: str) -> None:
         cur = node.attributes.get(attr_name, "").strip()
@@ -1447,7 +1454,7 @@ class PropertiesInspector(tk.Frame):
             self.studio,
             stub,
             node_label=f"{node.display_text()} ({attr_name})",
-            on_open_macro_manager=lambda: self.studio.open_macro_manager(node),
+            on_open_macro_manager=lambda: self.studio.open_macro_manager(node, attr_name=attr_name),
         )
 
     def _open_control_stub(self, node: RibbonNode, attr_name: str) -> None:
@@ -1460,7 +1467,7 @@ class PropertiesInspector(tk.Frame):
             self.studio,
             stub,
             node_label=f"{node.display_text()} ({attr_name})",
-            on_open_macro_manager=lambda: self.studio.open_macro_manager(node),
+            on_open_macro_manager=lambda: self.studio.open_macro_manager(node, attr_name=attr_name),
         )
 
     def _vba_link_status(self, node: RibbonNode | None) -> tuple[str, str]:
@@ -1804,6 +1811,8 @@ class PropertiesInspector(tk.Frame):
             dyn_attrs = ["getEnabled", "getVisible", "getLabel"]
             if node.node_type in ("checkBox", "toggleButton"):
                 dyn_attrs.append("getPressed")
+            if node.node_type == "editBox":
+                dyn_attrs.append("getText")
             for d_attr in dyn_attrs:
                 row_idx = self._add_entry_row(
                     row_idx,
