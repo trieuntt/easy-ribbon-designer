@@ -11,7 +11,7 @@ from .office_package import (
     read_office_package,
     verify_office_package,
 )
-from .validator import find_validation_error_lines, validate_ribbon_xml
+from .validator import validate_ribbon_model, validate_ribbon_xml
 from .vba_com import (
     VBA_MODULE_TYPE_NAMES,
     CallbackLinkReport,
@@ -79,7 +79,7 @@ __all__ = [
     "inspect_office_package_host",
     "read_office_package",
     "verify_office_package",
-    "find_validation_error_lines",
+    "validate_ribbon_model",
     "validate_ribbon_xml",
     "VBA_MODULE_TYPE_NAMES",
     "CallbackLinkReport",

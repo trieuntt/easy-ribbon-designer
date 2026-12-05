@@ -32,20 +32,11 @@ class TestConfigAndTheme(unittest.TestCase):
 
     def test_wcag_contrast_ratios_hold(self) -> None:
         editor_bg = "#fbfcfe"
-        xml_tokens = [
-            ("C_XML_TAG", config.C_XML_TAG),
-            ("C_XML_ATTR", config.C_XML_ATTR),
-            ("C_XML_STRING", config.C_XML_STRING),
-            ("C_XML_COMMENT", config.C_XML_COMMENT),
-            ("C_XML_BRACKET", config.C_XML_BRACKET),
-        ]
-        for name, fg in xml_tokens:
-            self.assertGreaterEqual(
-                _contrast_ratio(fg, editor_bg), 4.5, f"{name} fails AA on editor bg"
-            )
-            self.assertGreaterEqual(
-                _contrast_ratio(fg, config.C_SEL_BG), 4.5, f"{name} fails AA on selection bg"
-            )
+        self.assertFalse(hasattr(config, "C_XML_TAG"))
+        self.assertFalse(hasattr(config, "C_XML_ATTR"))
+        self.assertFalse(hasattr(config, "C_XML_STRING"))
+        self.assertFalse(hasattr(config, "C_XML_COMMENT"))
+        self.assertFalse(hasattr(config, "C_XML_BRACKET"))
 
         self.assertGreaterEqual(_contrast_ratio(config.C_SEL_FG, config.C_SEL_BG), 4.5)
         # Primary buttons (Open, Save, OK, Assign...): white text on dark blue, hover and disabled

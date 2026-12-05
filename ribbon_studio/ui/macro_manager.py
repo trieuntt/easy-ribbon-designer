@@ -26,7 +26,7 @@ from ..config import (
     C_TEXT_PRIMARY,
     C_WARNING,
     C_WARNING_BG,
-    C_XML_STRING,
+    C_SUCCESS_TEXT,
     FONT_CODE_SM_BOLD,
     FONT_UI_BODY,
     FONT_UI_BODY_BOLD,
@@ -322,7 +322,7 @@ class MacroManagerDialog(tk.Toplevel):
                 f"{self._snapshot.host_app} COM: {len(self._snapshot.modules)} module(s) · "
                 f"{len(self._assignable_procs())} Sub(s) that can be assigned"
             )
-            color = C_XML_STRING
+            color = C_SUCCESS_TEXT
         elif wc is not None:
             text, color = (
                 "VBA not read yet - click Scan VBA, or use Macro ▸ Enter Macro Name... in the Explorer.",
@@ -598,7 +598,7 @@ class MacroManagerDialog(tk.Toplevel):
         self.studio.assign_macro(node, name)
         self._set_status(
             f"Assigned {macro_attr_key(node.node_type)}='{name}' to '{node.node_id}'.",
-            C_XML_STRING,
+            C_SUCCESS_TEXT,
         )
 
     def _on_clear(self) -> None:
@@ -734,7 +734,7 @@ class MacroManagerDialog(tk.Toplevel):
                 f"File: {doc} (unsaved until Save)"
             ),
         )
-        self._set_status(msg, C_XML_STRING)
+        self._set_status(msg, C_SUCCESS_TEXT)
 
     def _on_signature_failed(self, exc: Exception) -> None:
         self._end_write()

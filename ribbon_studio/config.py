@@ -14,9 +14,9 @@ from typing import Any
 # =============================================================================
 # PROJECT METADATA
 # =============================================================================
-__version__ = "3.0"
+__version__ = "4.0"
 __app_name__ = "Office Ribbon Studio"
-__description__ = "Office Ribbon UI Designer, XML Editor & VBA Macro Manager (customUI / customUI14)"
+__description__ = "Visual Office Ribbon Designer & VBA Macro Studio (customUI / customUI14)"
 __publisher__ = ""
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -225,14 +225,11 @@ FONT_CODE = ("Consolas", 10)
 FONT_CODE_SM = ("Consolas", 9)
 FONT_CODE_SM_BOLD = ("Consolas", 9, "bold")
 
-# XML Syntax Colors (Calibrated for >= 4.7:1 contrast on both normal & selection bg)
-C_XML_TAG = "#0369a1"           # Sky 700 (Bold) - 5.78:1 normal / 4.73:1 selected
-C_XML_ATTR = "#92400e"          # Amber 800 - 6.91:1 normal / 5.65:1 selected
-C_XML_STRING = "#166534"        # Forest Emerald 800 - 6.95:1 normal / 5.68:1 selected
-C_XML_COMMENT = "#475569"       # Slate 600 (Italic) - 7.38:1 normal / 6.04:1 selected
-C_XML_BRACKET = "#334155"       # Slate 700 - 10.09:1 normal / 8.25:1 selected
+# Semantic Status Text Colors (Calibrated for >= 4.7:1 contrast on card/window bg)
+C_SUCCESS_TEXT = "#166534"      # Forest Emerald 800
+C_WARNING_TEXT = "#92400e"      # Amber 800
 
-# Code Editor Gutter & VBA Syntax Colors (Calibrated >= 4.7:1 on normal & C_SEL_BG)
+# Code Viewer Gutter & VBA Syntax Colors (Calibrated >= 4.7:1 on normal & C_SEL_BG)
 C_GUTTER_BG = "#f1f5f9"         # Slate 100 line-number gutter
 C_GUTTER_FG = "#475569"         # Slate 600 (6.92:1 on C_GUTTER_BG)
 C_GUTTER_ACTIVE_BG = "#e2e8f0"  # Slate 200 active line highlight in gutter
@@ -241,6 +238,6 @@ C_GUTTER_ACTIVE_FG = "#0369a1"  # Sky 700 bold (4.81:1 on C_GUTTER_ACTIVE_BG)
 C_VBA_KEYWORD = "#0369a1"       # Sky 700 (Bold) - 5.78:1 normal / 4.73:1 selected
 C_VBA_TYPE = "#6d28d9"          # Violet 700 - 6.92:1 normal / 5.66:1 selected
 C_VBA_PROC = "#115e59"          # Teal 800 (Bold) - 7.39:1 normal / 6.04:1 selected
-C_VBA_STRING = C_XML_STRING     # Forest Emerald 800 - 6.95:1 normal / 5.68:1 selected
-C_VBA_COMMENT = C_XML_COMMENT   # Slate 600 (Italic) - 7.38:1 normal / 6.04:1 selected
-C_VBA_NUMBER = C_XML_ATTR       # Amber 800 - 6.91:1 normal / 5.65:1 selected
+C_VBA_STRING = "#166534"        # Forest Emerald 800 - 6.95:1 normal / 5.68:1 selected
+C_VBA_COMMENT = "#475569"       # Slate 600 (Italic) - 7.38:1 normal / 6.04:1 selected
+C_VBA_NUMBER = "#92400e"        # Amber 800 - 6.91:1 normal / 5.65:1 selected

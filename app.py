@@ -1,5 +1,5 @@
 """
-Office Ribbon Studio v3.0
+Office Ribbon Studio v4.0
 ─────────────────────────
 Entry point launcher and top-level public API exports.
 """
@@ -14,11 +14,6 @@ from ribbon_studio.config import (
     C_BG_WINDOW,
     C_SEL_BG,
     C_SEL_FG,
-    C_XML_ATTR,
-    C_XML_BRACKET,
-    C_XML_COMMENT,
-    C_XML_STRING,
-    C_XML_TAG,
     __app_name__,
     __description__,
     __publisher__,
@@ -37,6 +32,7 @@ from ribbon_studio.core import (
     parse_vba_procedures,
     read_office_package,
     read_vba_project_com,
+    validate_ribbon_model,
     validate_ribbon_xml,
     xml_to_model,
 )
@@ -63,11 +59,6 @@ __all__ = [
     "C_BG_WINDOW",
     "C_SEL_BG",
     "C_SEL_FG",
-    "C_XML_ATTR",
-    "C_XML_BRACKET",
-    "C_XML_COMMENT",
-    "C_XML_STRING",
-    "C_XML_TAG",
     "RibbonDesignerStudio",
     "RibbonNode",
     "VbaModuleInfo",
@@ -84,6 +75,7 @@ __all__ = [
     "read_vba_project_com",
     "resource_path",
     "safe_xml_id",
+    "validate_ribbon_model",
     "validate_ribbon_xml",
     "xml_to_model",
 ]

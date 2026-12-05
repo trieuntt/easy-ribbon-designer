@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from ribbon_studio.constants import CUSTOM_UI_07_PATH, CUSTOM_UI_14_PATH, OFFICE_2010_NS
+from ribbon_studio import core as studio_core
 from ribbon_studio.core import (
     clean_office_package,
     detect_office_host,
@@ -17,6 +18,7 @@ from ribbon_studio.core import (
     parse_vba_procedures,
     read_office_package,
     strip_xml_namespace,
+    validate_ribbon_model,
     validate_ribbon_xml,
     xml_to_model,
 )
@@ -134,6 +136,36 @@ class TestXmlEngineAndValidator(unittest.TestCase):
 
         no_tabs = f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon/></customUI>'
         self.assertTrue(any("[Warning]" in msg for msg in validate_ribbon_xml(no_tabs)))
+
+    def test_validate_ribbon_model_catches_duplicates_invalid_macro_schema_and_missing_icon(self) -> None:
+        root = RibbonNode("root", "customUI")
+        tab = RibbonNode("tab", "dup_id", "Tools")
+        grp = RibbonNode("group", "grp_1", "Main")
+        btn = RibbonNode("button", "dup_id", "Run")
+        btn.attributes["onAction"] = "123 bad!"
+        btn.attributes["image"] = "missing_logo"
+        mnu = RibbonNode("menu", "mnu_1", "More")
+        mnu.attributes["onAction"] = "ShouldNotExist"
+        grp.add_child(btn)
+        grp.add_child(mnu)
+        tab.add_child(grp)
+        root.add_child(tab)
+
+        issues = validate_ribbon_model(root, custom_icons={})
+        self.assertTrue(any("[Duplicate ID]" in msg for msg in issues), issues)
+        self.assertTrue(any("[Invalid Macro]" in msg for msg in issues), issues)
+        self.assertTrue(any("[Schema]" in msg for msg in issues), issues)
+        self.assertTrue(any("[Missing Icon]" in msg for msg in issues), issues)
+
+    def test_validate_ribbon_model_passes_valid_tree(self) -> None:
+        model = create_default_ribbon_model()
+        btn = model.children[0].children[0].children[0]
+        btn.attributes["image"] = "ok_logo"
+        issues = validate_ribbon_model(model, custom_icons={"ok_logo": b"png"})
+        self.assertEqual(issues, [])
+
+    def test_find_validation_error_lines_removed(self) -> None:
+        self.assertFalse(hasattr(studio_core, "find_validation_error_lines"))
 
 
 class TestVbaGeneratorConnection(unittest.TestCase):
