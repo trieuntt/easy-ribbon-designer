@@ -38,10 +38,11 @@ from ..core.vba_com import (
     VbaProcedureInfo,
     VbaSignatureUpdatePlan,
     VbaSignatureUpdateResult,
+    analyze_callback_links,
     plan_vba_signature_update,
     update_vba_procedure_signature_com,
 )
-from ..core.vba_generator import generate_callback_stub, signature_group
+from ..core.vba_generator import extract_ribbon_callbacks, generate_callback_stub, signature_group
 from ..models.ribbon_node import RibbonNode
 from .code_panes import build_code_editor_surface
 from .dialogs import run_vba_scan_async, show_vba_scan_error
@@ -70,17 +71,26 @@ def _iter_macro_controls(node: RibbonNode):
         yield from _iter_macro_controls(child)
 
 
-class MacroManagerDialog(tk.Toplevel):
+class MacroManagerPane(tk.Frame):
     """
-    Non-modal Macro Manager bound to a `RibbonDesignerStudio`. The studio calls `refresh()`
-    after every design / VBA snapshot change, so the window always mirrors the studio state.
+    Embeddable Macro Manager workspace pane bound to a `RibbonDesignerStudio`.
+    Links Ribbon controls to VBA Subs, previews module code & signature diffs,
+    and performs 1-click COM signature updates on the hidden working copy.
     """
 
-    def __init__(self, studio, node: RibbonNode | None = None, update_sig_fn=None):
-        super().__init__(studio)
-        self.withdraw()
+    def __init__(
+        self,
+        master,
+        studio,
+        *,
+        node: RibbonNode | None = None,
+        update_sig_fn=None,
+        on_close=None,
+    ):
+        super().__init__(master, bg=C_BG_CARD)
         self.studio = studio
         self._update_sig_fn = update_sig_fn or update_vba_procedure_signature_com
+        self._on_close = on_close
         self._controls: list[RibbonNode] = []
         self._node: RibbonNode | None = None
         self._snapshot = None
@@ -90,45 +100,49 @@ class MacroManagerDialog(tk.Toplevel):
         # True while COM writes the working copy; closing then would drop the result.
         self._writing_vba = False
 
-        self.title("Macro Manager")
-        self.configure(bg=C_BG_WINDOW)
-        self.transient(studio)
         self._build_ui()
         self.refresh(select=node)
 
-        self.update_idletasks()
-        w = int(self.winfo_reqwidth() * 1.2)  # 20% roomier than the content needs (DPI-aware)
-        h = max(620, self.winfo_reqheight())
-        x = max(0, (self.winfo_screenwidth() - w) // 2)
-        y = max(0, (self.winfo_screenheight() - h) // 2)
-        self.geometry(f"{w}x{h}+{x}+{y}")
-        self.minsize(640, 460)
-        self.deiconify()
-        self.lift()
+    def is_writing_vba(self) -> bool:
+        return self._writing_vba
 
-        self.bind("<Escape>", lambda _e: self._request_close())
-        self.protocol("WM_DELETE_WINDOW", self._request_close)
+    def badge_summary(self) -> tuple[str, str]:
+        """Return `(badge_text, level)` summarizing callback links for the workspace tab."""
+        callbacks = extract_ribbon_callbacks(self.studio.ribbon_model)
+        total = len(callbacks)
+        if total == 0:
+            return ("", "idle")
+        snap = self._snapshot or (
+            self.studio._get_cached_vba_snapshot_for_active_file()
+            if hasattr(self.studio, "_get_cached_vba_snapshot_for_active_file")
+            else getattr(self.studio, "vba_snapshot", None)
+        )
+        if snap is None:
+            return (str(total), "idle")
+        report = analyze_callback_links(callbacks, snap)
+        text = f"{report.ready}/{report.total}"
+        if report.missing or report.incompatible:
+            return (text, "warning")
+        return (text, "success")
 
     # ------------------------------------------------------------------ layout
     def _build_ui(self) -> None:
-        card = tk.Frame(
-            self, bg=C_BG_CARD, highlightbackground=C_BORDER, highlightthickness=1, padx=12, pady=10
-        )
-        card.pack(fill="both", expand=True, padx=10, pady=10)
+        card = tk.Frame(self, bg=C_BG_CARD, padx=12, pady=10)
+        card.pack(fill="both", expand=True)
 
-        # Footer first so only the code block shrinks when the window gets small.
+        # Footer first so only the code block shrinks when the pane gets small.
         footer = tk.Frame(card, bg=C_BG_CARD)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
-        self.btn_close = create_studio_button(
-            footer, "Close", self._request_close
-        )
-        self.btn_close.pack(side="right")
+        if self._on_close is not None:
+            self.btn_close = create_studio_button(footer, "Close", self._request_close)
+            self.btn_close.pack(side="right")
+        else:
+            self.btn_close = None
         self.lbl_status = tk.Label(
             footer, text="", font=("Segoe UI", 9), bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="w",
             justify="left",
         )
         self.lbl_status.pack(side="left", fill="x", expand=True)
-        # Long messages wrap instead of being cut at the window edge.
         self.lbl_status.bind(
             "<Configure>", lambda e: self.lbl_status.config(wraplength=max(200, e.width - 4))
         )
@@ -294,10 +308,8 @@ class MacroManagerDialog(tk.Toplevel):
             self._show_code()
 
     def select_control(self, node: RibbonNode | None) -> None:
-        """Bring the window up with `node` selected in the Control dropdown."""
+        """Select `node` in the Control dropdown and focus the VBA Sub selector."""
         self.refresh(select=node)
-        self.deiconify()
-        self.lift()
         self.cbo_sub.focus_set()
 
     def _update_header(self) -> None:
@@ -749,7 +761,50 @@ class MacroManagerDialog(tk.Toplevel):
                 "Please wait - the VBA update is still saving the Office file...", C_DANGER
             )
             return
-        self.destroy()
+        if callable(self._on_close):
+            self._on_close()
+
+
+class MacroManagerDialog(tk.Toplevel):
+    """Thin standalone Toplevel wrapper hosting `MacroManagerPane`."""
+
+    def __init__(self, studio, node: RibbonNode | None = None, update_sig_fn=None):
+        super().__init__(studio)
+        self.withdraw()
+        self.title("Macro Manager")
+        self.configure(bg=C_BG_WINDOW)
+        self.transient(studio)
+        self.pane = MacroManagerPane(
+            self,
+            studio,
+            node=node,
+            update_sig_fn=update_sig_fn,
+            on_close=self.destroy,
+        )
+        self.pane.pack(fill="both", expand=True, padx=10, pady=10)
+        self.update_idletasks()
+        w = max(720, int(self.winfo_reqwidth() * 1.15))
+        h = max(600, self.winfo_reqheight())
+        x = max(0, (self.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.winfo_screenheight() - h) // 2)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(640, 460)
+        self.deiconify()
+        self.lift()
+        self.bind("<Escape>", lambda _e: self.pane._request_close())
+        self.protocol("WM_DELETE_WINDOW", self.pane._request_close)
+
+    @property
+    def _writing_vba(self) -> bool:
+        return self.pane.is_writing_vba()
+
+    def refresh(self, select: RibbonNode | None = None) -> None:
+        self.pane.refresh(select=select)
+
+    def select_control(self, node: RibbonNode | None) -> None:
+        self.pane.select_control(node)
+        self.deiconify()
+        self.lift()
 
 
 def _bind_type_ahead(combo: FlatSelector) -> None:

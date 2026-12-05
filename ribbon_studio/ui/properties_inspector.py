@@ -1551,7 +1551,7 @@ class PropertiesInspector(tk.Frame):
         snap = getattr(self.studio, "vba_snapshot", None)
         if snap is None:
             return (f"Assigned: {macro} (scan VBA to verify)", "idle")
-        report = analyze_callback_links([(node.node_type, node.label or node.node_id, macro)], snap)
+        report = analyze_callback_links([(macro, node.label or node.node_id, node.node_type)], snap)
         if report.missing:
             return (f"Missing in VBA: {macro}", "warning")
         if report.incompatible:

@@ -17,7 +17,7 @@ from .dialogs import (
 )
 from .explorer_pane import ExplorerPane
 from .icons import UIIconVault
-from .macro_manager import MacroManagerDialog
+from .macro_manager import MacroManagerDialog, MacroManagerPane
 from .main_window import RibbonDesignerStudio
 from .preview_pane import LivePreviewPane
 from .properties_inspector import PropertiesInspector
@@ -42,6 +42,7 @@ __all__ = [
     "LineNumberGutter",
     "LivePreviewPane",
     "MacroManagerDialog",
+    "MacroManagerPane",
     "NewNodeAnswer",
     "NewNodeDialog",
     "PropertiesInspector",

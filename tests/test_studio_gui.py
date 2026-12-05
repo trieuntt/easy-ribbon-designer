@@ -146,9 +146,11 @@ class TestInteractiveRibbonCanvas(unittest.TestCase):
 
 class _FakeStudioForTask4:
     def __init__(self, root: tk.Tk):
+        import types
+
         self.root = root
-        self.work_copy = object()
         self.output_path = r"C:\Temp\Sales.xlsm"
+        self.work_copy = types.SimpleNamespace(source_path=self.output_path, path=self.output_path)
         self._xml_namespace = "http://schemas.microsoft.com/office/2009/07/customui"
         self._xml_part_label = "customUI14.xml"
         self.custom_icons: dict[str, bytes] = {}
@@ -331,6 +333,59 @@ class TestExplorerAndVisualInspector(unittest.TestCase):
         self.assertNotIn("Jump to Line in XML Editor", src)
         self.assertNotIn("txt_xml", src)
         self.assertNotIn("on_ctx_jump_to_xml", src)
+
+
+class TestEmbeddedMacroManagerPane(unittest.TestCase):
+    def test_macro_pane_embeds_in_frame_and_syncs_selected_node(self) -> None:
+        from ribbon_studio.core.vba_com import VbaModuleInfo, VbaProjectSnapshot, parse_vba_procedures
+        from ribbon_studio.ui.macro_manager import MacroManagerPane
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            studio = _FakeStudioForTask4(root)
+            tab = RibbonNode("tab", "tab_1", "Tools")
+            grp = RibbonNode("group", "grp_1", "Main")
+            b1 = RibbonNode("button", "btn_Run", "Run")
+            b1.attributes["onAction"] = "RunReport"
+            b2 = RibbonNode("button", "btn_Export", "Export")
+            b2.attributes["onAction"] = "MissingSub"
+            grp.add_child(b1)
+            grp.add_child(b2)
+            tab.add_child(grp)
+            studio.ribbon_model.add_child(tab)
+
+            code = "Public Sub RunReport(control As IRibbonControl)\nEnd Sub\n"
+            procs = parse_vba_procedures(code, module_name="modMain")
+            mod = VbaModuleInfo(
+                name="modMain",
+                module_type=1,
+                source_code=code,
+                procedures=procs,
+            )
+            snap = VbaProjectSnapshot(
+                file_path=studio.output_path,
+                host_app="Excel",
+                modules=[mod],
+            )
+            studio.vba_snapshot = snap
+            studio._get_cached_vba_snapshot_for_active_file = lambda: snap
+            studio.assign_macro = lambda node, name: node.attributes.__setitem__("onAction", name)
+
+            host_frame = tk.Frame(root)
+            host_frame.pack(fill="both", expand=True)
+            pane = MacroManagerPane(host_frame, studio=studio)
+            pane.pack(fill="both", expand=True)
+            pane.refresh(select=b1)
+            root.update_idletasks()
+
+            self.assertFalse(pane.is_writing_vba())
+            self.assertEqual(pane._node, b1)
+            badge_text, badge_level = pane.badge_summary()
+            self.assertEqual(badge_text, "1/2")
+            self.assertEqual(badge_level, "warning")
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":
