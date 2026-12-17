@@ -1,58 +1,50 @@
 @echo off
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
-title Office Ribbon Studio v3.0 - Launcher
+title Office Ribbon Studio v5.0 - Launcher
 echo ==================================================
-echo   Office Ribbon Studio v3.0
-echo   Office Ribbon UI Designer, XML Editor ^& VBA Macro Manager
+echo   Office Ribbon Studio v5.0 (Tree-First Lite)
 echo ==================================================
 echo.
 
-set "PY_CMD="
+set "PY_EXE="
+set "PY_ARGS="
 
-REM 1. Thu bang py launcher
-py -3 --version >nul 2>nul
-if %errorlevel% equ 0 set "PY_CMD=py -3"
-
-REM 2. Thu bang python tren PATH
-REM    (trong khoi ngoac, %errorlevel% bi doc luc parse -> dung "if not errorlevel 1")
-if not defined PY_CMD (
-    where python >nul 2>nul
-    if not errorlevel 1 set "PY_CMD=python"
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+) else if exist "%~dp0venv\Scripts\python.exe" (
+    set "PY_EXE=%~dp0venv\Scripts\python.exe"
 )
 
-REM 3. Thu duong dan mac dinh Python 3.12
-if not defined PY_CMD (
-    if exist "%LocalAppData%\Programs\Python\Python312\python.exe" (
-        set "PY_CMD=%LocalAppData%\Programs\Python\Python312\python.exe"
+if not defined PY_EXE (
+    where py >nul 2>nul
+    if !errorlevel! equ 0 (
+        set "PY_EXE=py"
+        set "PY_ARGS=-3"
     )
 )
 
-if not defined PY_CMD (
-    echo [ERROR] Khong tim thay Python. Hay cai dat Python 3.10+ va tick vao "Add Python to PATH".
+if not defined PY_EXE (
+    where python >nul 2>nul
+    if !errorlevel! equ 0 set "PY_EXE=python"
+)
+
+if not defined PY_EXE (
+    for %%V in (Python314 Python313 Python312 Python311 Python310) do (
+        if not defined PY_EXE if exist "%LocalAppData%\Programs\Python\%%V\python.exe" (
+            set "PY_EXE=%LocalAppData%\Programs\Python\%%V\python.exe"
+        )
+    )
+)
+
+if not defined PY_EXE (
+    echo [ERROR] Khong tim thay Python. Hay cai dat Python 3.10+ va tick "Add Python to PATH".
     pause
     exit /b 1
 )
 
-echo [*] Python: %PY_CMD%
-%PY_CMD% --version
+echo [*] Python: "%PY_EXE%" %PY_ARGS%
+"%PY_EXE%" %PY_ARGS% --version
 
-echo.
-echo [*] Dang kiem tra thu vien...
-REM Khong tu cai goi moi lan chay: chi kiem tra, cai dat la buoc rieng dung version da ghim.
-%PY_CMD% -c "import PIL" >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Thieu thu vien Pillow. Cai dat MOT LAN bang lenh:
-    echo         %PY_CMD% -m pip install -r "%~dp0requirements.txt"
-    pause
-    exit /b 1
-)
-
-REM Tao icon da do phan giai neu chua co
-if not exist "%~dp0assets\app.ico" (
-    echo [*] Dang tao icon chuan da phan giai...
-    %PY_CMD% "%~dp0make_icon.py"
-)
-
-echo.
 echo [*] Dang khoi dong Office Ribbon Studio...
-start "" %PY_CMD% "%~dp0app.py"
+start "" "%PY_EXE%" %PY_ARGS% "%~dp0app.py" %*

@@ -1,7 +1,7 @@
 """
 make_icon.py
 ────────────
-Thiết kế icon chuyên nghiệp cho Easy Ribbon Designer v2.2 bằng PyQt5.
+Thiết kế icon chuyên nghiệp cho Office Ribbon Studio v5.0 bằng PyQt5.
 Tạo icon đa kích thước [256, 128, 64, 48, 32, 24, 16] chuẩn Windows ICO (32-bit BGRA DIB + PNG 256)
 đảm bảo hiển thị sắc nét từng pixel trên Windows 10/11 taskbar, titlebar, Alt+Tab và Explorer.
 
@@ -219,7 +219,7 @@ def build_ico(out_path: Path):
     app = QApplication.instance() or QApplication(sys.argv)
 
     frames = []
-    print("[*] Dang ve icon Easy Ribbon Designer theo phong cach hien dai...")
+    print("[*] Dang ve icon Office Ribbon Studio theo phong cach hien dai...")
     for sz in SIZES:
         img = draw_icon(sz)
         # 256x256 lưu dạng nén PNG chuẩn Windows Vista/10/11

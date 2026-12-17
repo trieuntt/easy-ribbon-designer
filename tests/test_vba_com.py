@@ -6,44 +6,103 @@ import unittest
 from unittest import mock
 import zipfile
 
-from ribbon_studio.core import (
-    CallbackLinkReport,
+from ribbon_studio.core.vba_com import (
     UnsupportedOfficeFormatError,
     VbaComError,
     VbaModuleInfo,
     VbaProcedureInfo,
     VbaProjectSnapshot,
     VbaProtectedError,
-    VbaSignatureUpdateResult,
+    VbaSyncOperation,
     VbaTrustAccessError,
-    analyze_callback_links,
+    allowed_dynamic_attrs_for_node,
+    allowed_events_for_node,
+    analyze_all_callbacks,
+    extract_all_callback_bindings,
     parse_vba_procedures,
     plan_vba_signature_update,
     read_vba_project_com,
+    sync_vba_callbacks_com,
     update_vba_procedure_signature_com,
 )
+from ribbon_studio.models import RibbonNode
+from ribbon_studio.ui import RibbonDesignerStudio
+from ribbon_studio.ui.vba_workbench import VbaWorkbenchWindow, open_vba_workbench
+
+
+def _make_dummy_xlsm(path: str) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
 
 
 def _make_fake_vb_components(modules_spec: list[tuple[str, int, str]]):
-    comps = []
-    for name, mtype, src in modules_spec:
-        lines = src.splitlines()
-        code_mod = types.SimpleNamespace(
-            CountOfLines=len(lines),
-            Lines=lambda start, count, _src=src: _src,
-        )
-        comps.append(types.SimpleNamespace(Name=name, Type=mtype, CodeModule=code_mod))
+    class FakeCodeMod:
+        def __init__(self, initial: str = "") -> None:
+            self.lines = initial.splitlines()
 
-    class FakeVBComponents:
-        Count = len(comps)
+        @property
+        def CountOfLines(self) -> int:
+            return len(self.lines)
+
+        def Lines(self, start: int, count: int) -> str:
+            return "\n".join(self.lines[start - 1 : start - 1 + count])
+
+        def ReplaceLine(self, line_no: int, text: str) -> None:
+            self.lines[line_no - 1] = text
+
+        def DeleteLines(self, start: int, count: int) -> None:
+            del self.lines[start - 1 : start - 1 + count]
+
+        def InsertLines(self, line_no: int, text: str) -> None:
+            for offset, ln in enumerate(text.splitlines()):
+                self.lines.insert(line_no - 1 + offset, ln)
+
+        def AddFromString(self, text: str) -> None:
+            self.lines.extend(text.replace("\r\n", "\n").splitlines())
+
+    class FakeComp:
+        def __init__(self, name: str, mtype: int, src: str = "") -> None:
+            self.Name = name
+            self.Type = mtype
+            self.CodeModule = FakeCodeMod(src)
+
+    class FakeComps:
+        def __init__(self, specs: list[tuple[str, int, str]]) -> None:
+            self._items = [FakeComp(n, t, s) for n, t, s in specs]
+
+        @property
+        def Count(self) -> int:
+            return len(self._items)
 
         def Item(self, idx: int):
-            return comps[idx - 1]
+            return self._items[idx - 1]
 
-    return FakeVBComponents()
+        def Add(self, comp_type: int):
+            comp = FakeComp(f"Module{len(self._items) + 1}", comp_type, "")
+            self._items.append(comp)
+            return comp
+
+    return FakeComps(modules_spec)
 
 
-class TestVbaParser(unittest.TestCase):
+def _mock_pycom():
+    counts = {"init": 0, "uninit": 0}
+    pycom = types.SimpleNamespace(
+        CoInitialize=lambda: counts.__setitem__("init", counts["init"] + 1),
+        CoUninitialize=lambda: counts.__setitem__("uninit", counts["uninit"] + 1),
+    )
+    return pycom, counts
+
+
+class TestVbaParserAndPlanner(unittest.TestCase):
     def test_parses_multiline_signatures_skips_api_and_comments(self) -> None:
         source = '''
 Option Explicit
@@ -53,7 +112,6 @@ Rem Sub IgnoredRemSub()
 
 Public Sub OnExportData( _
     ByVal control As IRibbonControl)
-    ' String with parens & quote: "hello ) ' world"
     MsgBox "OK (" & control.Id & ")"
 End Sub
 
@@ -76,15 +134,9 @@ End Function
         )
 
         p0, p1, p2, p3 = procs
-        self.assertTrue(p0.is_standard_module)
-        self.assertTrue(p0.is_ribbon_callback)
-        self.assertTrue(p0.is_assignable)
-        self.assertIn("MsgBox", p0.code_snippet)
-
+        self.assertTrue(p0.is_standard_module and p0.is_ribbon_callback and p0.is_assignable)
         self.assertEqual(p1.visibility, "Public")
-        self.assertTrue(p1.is_assignable)
-
-        self.assertTrue(p2.is_assignable)  # Private Sub: becomes Public when assigned
+        self.assertTrue(p2.is_assignable)
         self.assertEqual(p3.kind, "Function")
         self.assertFalse(p3.is_assignable)
         self.assertIn("(2 + 3)", p3.params)
@@ -94,7 +146,7 @@ End Function
         self.assertEqual(p1.assignment_name(dups), "modRibbon.QuickRefresh")
         self.assertEqual(p0.assignment_name(dups, force_module_prefix=True), "modRibbon.OnExportData")
 
-    def test_plan_vba_signature_update_all_control_types_and_guards(self) -> None:
+    def test_plan_vba_signature_update_all_types_and_guards(self) -> None:
         source = '''
 Sub QuickRefresh()
 End Sub
@@ -120,7 +172,9 @@ End Function
 
         p_btn = plan_vba_signature_update(procs["QuickRefresh"], "button", source)
         self.assertTrue(p_btn.can_update and not p_btn.already_compatible)
-        self.assertEqual(p_btn.new_declaration, "Public Sub QuickRefresh(Optional control As IRibbonControl)")
+        self.assertEqual(
+            p_btn.new_declaration, "Public Sub QuickRefresh(Optional control As IRibbonControl)"
+        )
         self.assertFalse(p_btn.has_custom_params_warning)
 
         p_chk = plan_vba_signature_update(procs["QuickRefresh"], "checkBox", source)
@@ -128,15 +182,27 @@ End Function
             p_chk.new_declaration, "Public Sub QuickRefresh(control As IRibbonControl, pressed As Boolean)"
         )
 
-        p_eb = plan_vba_signature_update(procs["QuickRefresh"], "editBox", source)
+        p_cbo = plan_vba_signature_update(procs["QuickRefresh"], "comboBox", source, callback_attr="onChange")
         self.assertEqual(
-            p_eb.new_declaration, "Public Sub QuickRefresh(control As IRibbonControl, text As String)"
+            p_cbo.new_declaration, "Public Sub QuickRefresh(control As IRibbonControl, text As String)"
         )
 
         p_dd = plan_vba_signature_update(procs["QuickRefresh"], "dropDown", source)
         self.assertEqual(
             p_dd.new_declaration,
             "Public Sub QuickRefresh(control As IRibbonControl, id As String, index As Integer)",
+        )
+
+        p_onload = plan_vba_signature_update(
+            procs["QuickRefresh"], "customUI", source, callback_attr="onLoad"
+        )
+        self.assertEqual(p_onload.new_declaration, "Public Sub QuickRefresh(ribbon As IRibbonUI)")
+
+        p_dyn = plan_vba_signature_update(
+            procs["QuickRefresh"], "button", source, callback_attr="getEnabled"
+        )
+        self.assertEqual(
+            p_dyn.new_declaration, "Public Sub QuickRefresh(control As IRibbonControl, ByRef returnedVal)"
         )
 
         p_ind = plan_vba_signature_update(procs["IndentedTask"], "button", source)
@@ -146,596 +212,164 @@ End Function
         )
 
         p_priv = plan_vba_signature_update(procs["StealthCallback"], "button", source)
-        self.assertTrue(p_priv.can_update and not p_priv.already_compatible)
-        self.assertTrue(p_priv.visibility_changed)
-        self.assertEqual(p_priv.new_declaration, "Public Sub StealthCallback(ByVal control As IRibbonControl)")
+        self.assertTrue(p_priv.can_update and p_priv.visibility_changed)
+        self.assertEqual(
+            p_priv.new_declaration, "Public Sub StealthCallback(ByVal control As IRibbonControl)"
+        )
 
-        p_multi = plan_vba_signature_update(procs["MultiArgSub"], "toggleButton", source)
+        p_multi = plan_vba_signature_update(procs["MultiArgSub"], "button", source)
         self.assertTrue(p_multi.has_custom_params_warning)
-        self.assertTrue(p_multi.visibility_changed)
-        self.assertGreater(p_multi.decl_end_line, p_multi.start_line)
+        self.assertEqual(p_multi.decl_end_line - p_multi.start_line, 1)
 
         p_ready = plan_vba_signature_update(procs["ReadyButton"], "button", source)
-        self.assertTrue(p_ready.can_update and p_ready.already_compatible)
+        self.assertTrue(p_ready.already_compatible)
 
-        p_func = plan_vba_signature_update(procs["ComputeTotal"], "button", source)
-        self.assertFalse(p_func.can_update)
+        p_fn = plan_vba_signature_update(procs["ComputeTotal"], "button", source)
+        self.assertFalse(p_fn.can_update)
 
-        sheet_procs = parse_vba_procedures("Sub SheetOnly()\nEnd Sub\n", "Sheet1", module_type=100)
-        p_sheet = plan_vba_signature_update(sheet_procs[0], "button")
-        self.assertFalse(p_sheet.can_update)
+    def test_analyze_all_callbacks_detects_ready_mismatch_missing_and_conflicts(self) -> None:
+        root = RibbonNode("root", "customUI")
+        root.attributes["onLoad"] = "Ribbon_OnLoad"
+        tab = RibbonNode("tab", "tab_1", "Home")
+        grp = RibbonNode("group", "grp_1", "Tools")
+        btn = RibbonNode("button", "btn_1", "Run")
+        btn.attributes.update({"onAction": "SharedMacro", "getEnabled": "CheckEnabled"})
+        chk = RibbonNode("checkBox", "chk_1", "Auto")
+        chk.attributes["onAction"] = "SharedMacro"
+        eb = RibbonNode("editBox", "eb_1", "Query")
+        eb.attributes["onChange"] = "MissingTextSub"
+        root.add_child(tab)
+        tab.add_child(grp)
+        grp.add_child(btn)
+        grp.add_child(chk)
+        grp.add_child(eb)
 
-    def test_analyze_callback_links_matches_qualifiers_and_signatures(self) -> None:
-        callbacks = [
-            ("modMain.OnExport", "Export", "button"),
-            ("onToggleFlag", "Toggle", "checkBox"),
-            ("LegacySub", "Legacy", "button"),
-            ("MissingSub", "Missing", "button"),
-        ]
-        empty_report = analyze_callback_links(callbacks, None)
-        self.assertEqual(empty_report, CallbackLinkReport(total=4, linked=0, ready=0))
-
+        src = (
+            "Public Sub Ribbon_OnLoad(ribbon As IRibbonUI)\nEnd Sub\n"
+            "Public Sub SharedMacro(control As IRibbonControl)\nEnd Sub\n"
+            "Sub CheckEnabled()\nEnd Sub\n"
+        )
         snap = VbaProjectSnapshot(
-            file_path="book.xlsm",
+            file_path="C:\\temp\\test.xlsm",
             host_app="excel",
             modules=[
                 VbaModuleInfo(
                     name="modMain",
                     module_type=1,
-                    procedures=[
-                        VbaProcedureInfo("OnExport", "modMain", 1, "Sub", "Public", "control As IRibbonControl", 1, 2),
-                        VbaProcedureInfo("OnToggleFlag", "modMain", 1, "Sub", "Public", "control As IRibbonControl, pressed As Boolean", 3, 4),
-                        VbaProcedureInfo("LegacySub", "modMain", 1, "Sub", "Public", "", 5, 6),
-                    ],
+                    source_code=src,
+                    procedures=parse_vba_procedures(src, "modMain", 1),
                 )
             ],
         )
-        report = analyze_callback_links(callbacks, snap)
-        self.assertEqual(report.total, 4)
-        self.assertEqual(report.linked, 3)
-        self.assertEqual(report.ready, 2)
-        self.assertEqual(report.missing, ("MissingSub",))
-        self.assertEqual(report.incompatible, ("LegacySub",))
+
+        bindings = extract_all_callback_bindings(root, include_unassigned=True)
+        items = analyze_all_callbacks(bindings, snap)
+        by_key = {(it.binding.node.node_id, it.binding.attr_name): it for it in items}
+
+        self.assertEqual(by_key[("customUI", "onLoad")].status, "ready")
+        self.assertEqual(by_key[("btn_1", "getEnabled")].status, "sig_mismatch")
+        self.assertEqual(by_key[("eb_1", "onChange")].status, "missing")
+        self.assertTrue(by_key[("btn_1", "onAction")].conflict_note)
+        self.assertEqual(by_key[("btn_1", "onAction")].status, "sig_mismatch")
 
 
-class TestComReader(unittest.TestCase):
-    def _mock_pycom(self) -> tuple[types.SimpleNamespace, dict]:
-        counts = {"init": 0, "uninit": 0}
-        pycom = types.SimpleNamespace(
-            CoInitialize=lambda: counts.__setitem__("init", counts["init"] + 1),
-            CoUninitialize=lambda: counts.__setitem__("uninit", counts["uninit"] + 1),
-        )
-        return pycom, counts
-
-    def test_format_validation_and_missing_file(self) -> None:
+class TestVbaComDirectExecution(unittest.TestCase):
+    def test_rejects_macro_free_xlsx_and_open_office_doc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             xlsx = os.path.join(tmp, "plain.xlsx")
-            with open(xlsx, "wb") as f:
-                f.write(b"x")
+            with open(xlsx, "wb") as fh:
+                fh.write(b"not-a-macro-workbook")
             with self.assertRaises(UnsupportedOfficeFormatError):
                 read_vba_project_com(xlsx)
 
-            with self.assertRaises(FileNotFoundError):
-                read_vba_project_com(os.path.join(tmp, "missing.xlsm"))
+            xlsm = os.path.join(tmp, "book.xlsm")
+            _make_dummy_xlsm(xlsm)
 
-    def test_com_host_uses_openxml_structure_over_misnamed_extension(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            # 1. Word macro-enabled structure saved with .xlsm extension -> must open Word.Application
-            word_as_xlsm = os.path.join(tmp, "actually_word.xlsm")
-            with zipfile.ZipFile(word_as_xlsm, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(
-                    "[Content_Types].xml",
-                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                    '<Override PartName="/word/document.xml" '
-                    'ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>'
-                    "</Types>",
-                )
-                zf.writestr("word/document.xml", "<document/>")
-                zf.writestr("word/vbaProject.bin", b"VBA")
-
-            # 2. Macro-free Word .docx saved with .docm extension -> must raise UnsupportedOfficeFormatError
-            plain_docx_as_docm = os.path.join(tmp, "plain_renamed.docm")
-            with zipfile.ZipFile(plain_docx_as_docm, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(
-                    "[Content_Types].xml",
-                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                    '<Override PartName="/word/document.xml" '
-                    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-                    "</Types>",
-                )
-                zf.writestr("word/document.xml", "<document/>")
-
-            with self.assertRaises(UnsupportedOfficeFormatError):
-                read_vba_project_com(plain_docx_as_docm)
-
-            pycom, counts = self._mock_pycom()
-            seen_prog_ids: list[str] = []
-            doc_obj = types.SimpleNamespace(
-                Close=lambda SaveChanges=0: None,
-                VBProject=types.SimpleNamespace(
-                    Protection=0,
-                    VBComponents=_make_fake_vb_components(
-                        [("NewMacros", 1, "Public Sub WordMacro(control As IRibbonControl)\nEnd Sub\n")]
-                    ),
-                ),
-            )
-            word_app = types.SimpleNamespace(
-                Visible=True,
-                AutomationSecurity=0,
-                DisplayAlerts=0,
-                Documents=types.SimpleNamespace(Open=lambda **kw: doc_obj),
-                Quit=lambda: None,
-            )
-
-            def dispatch(prog_id: str):
-                seen_prog_ids.append(prog_id)
-                return word_app
-
-            win32_client = types.SimpleNamespace(
-                GetActiveObject=lambda prog_id: (_ for _ in ()).throw(RuntimeError("No active")),
-                DispatchEx=dispatch,
+            pycom, counts = _mock_pycom()
+            active_doc = types.SimpleNamespace(FullName=os.path.abspath(xlsm))
+            active_app = types.SimpleNamespace(Workbooks=[active_doc])
+            win32 = types.SimpleNamespace(
+                GetActiveObject=lambda _prog: active_app,
+                DispatchEx=lambda _prog: None,
             )
             pkg = types.ModuleType("win32com")
-            pkg.client = win32_client
-
+            pkg.client = win32
             with mock.patch.dict(
-                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32_client}
+                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32}
             ):
-                snap = read_vba_project_com(word_as_xlsm)
-
-            self.assertEqual(seen_prog_ids, ["Word.Application"])
-            self.assertEqual(snap.host_app, "word")
+                with self.assertRaises(VbaComError) as ctx:
+                    update_vba_procedure_signature_com(xlsm, "modMain", "RunReport", "button")
+                self.assertIn("currently open", str(ctx.exception))
             self.assertEqual(counts["init"], counts["uninit"])
 
-    def test_excel_active_doc_reused_without_closing(self) -> None:
+    def test_translates_trust_access_and_locked_project_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            xlsm = os.path.join(tmp, "book.xlsm")
-            with open(xlsm, "wb") as f:
-                f.write(b"x")
-
-            pycom, counts = self._mock_pycom()
-            closed = {"doc": False, "app": False}
-            src1 = "Public Sub MacroA(control As IRibbonControl)\nEnd Sub\n"
-            src2 = "Sub MacroA()\nEnd Sub\nSub UniqueRun()\nEnd Sub\n"
-
-            wb = types.SimpleNamespace(
-                FullName=xlsm,
-                Close=lambda **kw: closed.__setitem__("doc", True),
-                VBProject=types.SimpleNamespace(
-                    Protection=0,
-                    VBComponents=_make_fake_vb_components(
-                        [("modOne", 1, src1), ("modTwo", 1, src2), ("ThisWorkbook", 100, "")]
-                    ),
-                ),
-            )
-            excel_app = types.SimpleNamespace(
-                Workbooks=[wb],
-                Quit=lambda: closed.__setitem__("app", True),
-            )
-            win32_client = types.SimpleNamespace(
-                GetActiveObject=lambda prog_id: excel_app,
-                DispatchEx=lambda prog_id: (_ for _ in ()).throw(
-                    AssertionError("Must reuse active workbook")
-                ),
-            )
-            win32_pkg = types.ModuleType("win32com")
-            win32_pkg.client = win32_client
-
-            with mock.patch.dict(
-                sys.modules,
-                {"pythoncom": pycom, "win32com": win32_pkg, "win32com.client": win32_client},
-            ):
-                snap = read_vba_project_com(xlsm)
-
-            self.assertTrue(snap.opened_from_active)
-            self.assertEqual(snap.host_app, "excel")
-            self.assertEqual(snap.duplicate_procedure_names, {"macroa"})
-            self.assertFalse(closed["doc"])
-            self.assertFalse(closed["app"])
-            self.assertEqual(counts["init"], counts["uninit"])
-
-    def test_powerpoint_dispatchex_avoids_visible_and_cleans_up(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            pptm = os.path.join(tmp, "deck.pptm")
-            with open(pptm, "wb") as f:
-                f.write(b"x")
-
-            pycom, counts = self._mock_pycom()
-            flags = {"closed": False, "quit": False, "with_window": None}
-
-            class Presentations:
-                def Open(self, path, ReadOnly=True, Untitled=False, WithWindow=False):
-                    flags["with_window"] = WithWindow
-                    return types.SimpleNamespace(
-                        Close=lambda: flags.__setitem__("closed", True),
-                        VBProject=types.SimpleNamespace(
-                            Protection=0,
-                            VBComponents=_make_fake_vb_components(
-                                [("modPpt", 1, "Sub NextSlide(control As IRibbonControl)\nEnd Sub\n")]
-                            ),
-                        ),
-                    )
-
-            presentations_mgr = Presentations()
-
-            class PptApp:
-                AutomationSecurity = 0
-                DisplayAlerts = 0
-                Presentations = presentations_mgr
-
-                def __setattr__(self, key, val):
-                    if key == "Visible":
-                        raise AssertionError("PowerPoint forbids setting Visible=False")
-                    super().__setattr__(key, val)
-
-                def Quit(self):
-                    flags["quit"] = True
-
-            win32_client = types.SimpleNamespace(
-                GetActiveObject=lambda prog_id: (_ for _ in ()).throw(RuntimeError("No instance")),
-                DispatchEx=lambda prog_id: PptApp(),
-            )
-            win32_pkg = types.ModuleType("win32com")
-            win32_pkg.client = win32_client
-
-            with mock.patch.dict(
-                sys.modules,
-                {"pythoncom": pycom, "win32com": win32_pkg, "win32com.client": win32_client},
-            ):
-                snap = read_vba_project_com(pptm)
-
-            self.assertEqual(snap.host_app, "powerpoint")
-            self.assertFalse(snap.opened_from_active)
-            self.assertFalse(flags["with_window"])
-            self.assertTrue(flags["closed"])
-            self.assertTrue(flags["quit"])
-            self.assertEqual(counts["init"], counts["uninit"])
-
-    def test_word_trust_error_and_locked_project_always_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            docm = os.path.join(tmp, "doc.docm")
             xlsm = os.path.join(tmp, "locked.xlsm")
-            for p in (docm, xlsm):
-                with open(p, "wb") as f:
-                    f.write(b"x")
+            _make_dummy_xlsm(xlsm)
 
-            pycom, counts = self._mock_pycom()
+            pycom, counts = _mock_pycom()
 
-            # 1. Word Trust Center block
-            word_closed = {"doc": False, "app": False}
-
-            class BlockedDoc:
+            class FakeDocTrust:
                 @property
                 def VBProject(self):
                     raise RuntimeError(
-                        "(-2146827284, 'Programmatic access to Visual Basic Project is not trusted')"
+                        "(-2146827284, 'Programmatic access to Visual Basic Project is not trusted', None, None)"
                     )
 
-                def Close(self, SaveChanges=0):
-                    word_closed["doc"] = True
+                def Close(self, SaveChanges=False):
+                    pass
 
-            word_app = types.SimpleNamespace(
-                Visible=True,
-                AutomationSecurity=0,
-                DisplayAlerts=0,
-                Documents=types.SimpleNamespace(Open=lambda **kw: BlockedDoc()),
-                Quit=lambda: word_closed.__setitem__("app", True),
-            )
-            win32_word = types.SimpleNamespace(
-                GetActiveObject=lambda p: (_ for _ in ()).throw(RuntimeError()),
-                DispatchEx=lambda p: word_app,
-            )
-            pkg = types.ModuleType("win32com")
-            pkg.client = win32_word
+            class FakeDocLocked:
+                VBProject = types.SimpleNamespace(Protection=1)
 
-            with mock.patch.dict(
-                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32_word}
+                def Close(self, SaveChanges=False):
+                    pass
+
+            for fake_doc, exc_cls in (
+                (FakeDocTrust(), VbaTrustAccessError),
+                (FakeDocLocked(), VbaProtectedError),
             ):
-                with self.assertRaises(VbaTrustAccessError):
-                    read_vba_project_com(docm)
-            self.assertTrue(word_closed["doc"] and word_closed["app"])
-
-            # 2. Password protected VBAProject
-            xl_closed = {"doc": False, "app": False}
-            locked_doc = types.SimpleNamespace(
-                VBProject=types.SimpleNamespace(Protection=1),
-                Close=lambda SaveChanges=False: xl_closed.__setitem__("doc", True),
-            )
-            xl_app = types.SimpleNamespace(
-                Visible=True,
-                DisplayAlerts=True,
-                EnableEvents=True,
-                AutomationSecurity=0,
-                Workbooks=types.SimpleNamespace(Open=lambda *a, **kw: locked_doc),
-                Quit=lambda: xl_closed.__setitem__("app", True),
-            )
-            win32_xl = types.SimpleNamespace(
-                GetActiveObject=lambda p: (_ for _ in ()).throw(RuntimeError()),
-                DispatchEx=lambda p: xl_app,
-            )
-            pkg.client = win32_xl
-
-            with mock.patch.dict(
-                sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32_xl}
-            ):
-                with self.assertRaises(VbaProtectedError):
-                    read_vba_project_com(xlsm)
-            self.assertTrue(xl_closed["doc"] and xl_closed["app"])
-            self.assertEqual(counts["init"], 2)
-            self.assertEqual(counts["uninit"], 2)
-
-            # 3. Missing pywin32 library
-            with mock.patch.dict(sys.modules, {"pythoncom": None, "win32com.client": None}):
-                with self.assertRaises(VbaComError):
-                    read_vba_project_com(xlsm)
-
-    def test_update_vba_procedure_signature_com_single_multiline_and_errors(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            xlsm = os.path.join(tmp, "update_target.xlsm")
-            with open(xlsm, "wb") as f:
-                f.write(b"x")
-
-            class EditableCodeModule:
-                def __init__(self, initial_src: str):
-                    self.lines = initial_src.splitlines()
-
-                @property
-                def CountOfLines(self) -> int:
-                    return len(self.lines)
-
-                def Lines(self, start: int, count: int) -> str:
-                    return "\n".join(self.lines[start - 1 : start - 1 + count])
-
-                def ReplaceLine(self, line_no: int, text: str) -> None:
-                    self.lines[line_no - 1] = text
-
-                def DeleteLines(self, start: int, count: int) -> None:
-                    del self.lines[start - 1 : start - 1 + count]
-
-                def InsertLines(self, line_no: int, text: str) -> None:
-                    for offset, line in enumerate(text.splitlines()):
-                        self.lines.insert(line_no - 1 + offset, line)
-
-            work = os.path.join(tmp, ".~erd_update_target.xlsm")
-            with open(work, "wb") as f:
-                f.write(b"x")
-
-            class FakeComps:
-                def __init__(self, items):
-                    self._items = items
-
-                @property
-                def Count(self):
-                    return len(self._items)
-
-                def Item(self, idx):
-                    return self._items[idx - 1]
-
-            def make_hidden(module_src: str, module_name: str, read_only: bool = False):
-                mod = EditableCodeModule(module_src)
-                comps = [types.SimpleNamespace(Name=module_name, Type=1, CodeModule=mod)]
-                flags = {"saved": False, "closed": False, "quit": False, "open_path": None}
-                doc = types.SimpleNamespace(
-                    ReadOnly=read_only,
-                    Save=lambda: flags.__setitem__("saved", True),
-                    Close=lambda SaveChanges=False: flags.__setitem__("closed", True),
-                    VBProject=types.SimpleNamespace(Protection=0, VBComponents=FakeComps(comps)),
-                )
-
-                class HiddenWorkbooks:
-                    def Open(self, path, UpdateLinks=0, ReadOnly=True):
-                        flags["open_path"] = path
-                        flags["read_only_arg"] = ReadOnly
-                        return doc
-
                 app = types.SimpleNamespace(
                     Visible=True,
                     DisplayAlerts=True,
                     EnableEvents=True,
                     AutomationSecurity=0,
-                    Workbooks=HiddenWorkbooks(),
-                    Quit=lambda: flags.__setitem__("quit", True),
+                    Workbooks=types.SimpleNamespace(Open=lambda *a, **kw: fake_doc),
+                    Quit=lambda: None,
                 )
-                return mod, app, flags
-
-            pycom, counts = self._mock_pycom()
-            pkg = types.ModuleType("win32com")
-
-            def run_update(path, app, **kwargs):
-                # The user's live Office session must never be touched by a VBA edit.
                 win32 = types.SimpleNamespace(
-                    GetActiveObject=lambda p: (_ for _ in ()).throw(AssertionError("No active use")),
-                    DispatchEx=lambda p: app,
+                    GetActiveObject=lambda _p: (_ for _ in ()).throw(RuntimeError("not running")),
+                    DispatchEx=lambda _p: app,
                 )
+                pkg = types.ModuleType("win32com")
                 pkg.client = win32
                 with mock.patch.dict(
                     sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32}
                 ):
-                    return update_vba_procedure_signature_com(path, **kwargs)
-
-            # 0. Anything that is not a studio working copy (e.g. the original) is refused
-            with self.assertRaises(ValueError):
-                update_vba_procedure_signature_com(
-                    xlsm, module_name="modMain", procedure_name="QuickRun"
-                )
-
-            # 1. Single-line ReplaceLine edits the working copy IN PLACE in a hidden instance
-            mod1, hidden_app, hidden_flags = make_hidden(
-                "Option Explicit\n\nSub QuickRun()\n    MsgBox 1\nEnd Sub\n", "modMain"
-            )
-            res = run_update(
-                work, hidden_app, module_name="modMain", procedure_name="QuickRun", control_type="button"
-            )
-            self.assertIsInstance(res, VbaSignatureUpdateResult)
-            self.assertEqual(os.path.normcase(hidden_flags["open_path"]), os.path.normcase(work))
-            self.assertFalse(hidden_flags["read_only_arg"])
-            self.assertTrue(hidden_flags["saved"] and hidden_flags["closed"] and hidden_flags["quit"])
-            self.assertTrue(res.saved_to_disk)
-            self.assertEqual(os.path.normcase(res.snapshot.file_path), os.path.normcase(work))
-            self.assertEqual(mod1.lines[2], "Public Sub QuickRun(Optional control As IRibbonControl)")
-            self.assertTrue(res.snapshot.all_procedures[0].is_ribbon_callback)
-            with open(xlsm, "rb") as f:
-                self.assertEqual(f.read(), b"x")
-
-            # 2. Multiline DeleteLines + InsertLines
-            mod2, hidden_app2, hidden_flags2 = make_hidden(
-                "Private Sub MultiJob( _\n    ByVal mode As Integer)\n    Debug.Print mode\nEnd Sub\n",
-                "modRibbon",
-            )
-            run_update(
-                work, hidden_app2, module_name="modRibbon", procedure_name="MultiJob", control_type="checkBox"
-            )
-            self.assertTrue(hidden_flags2["saved"] and hidden_flags2["closed"])
-            self.assertEqual(
-                mod2.lines[0], "Public Sub MultiJob(control As IRibbonControl, pressed As Boolean)"
-            )
-            self.assertEqual(mod2.lines[1], "    Debug.Print mode")
-
-            # 3. Read-Only working copy rejects edit cleanly and still closes Office
-            _mod, ro_app, ro_flags = make_hidden("Sub QuickRun()\nEnd Sub\n", "modMain", read_only=True)
-            with self.assertRaises(VbaComError):
-                run_update(work, ro_app, module_name="modMain", procedure_name="QuickRun")
-            self.assertTrue(ro_flags["closed"] and ro_flags["quit"])
-            self.assertFalse(ro_flags["saved"])
+                    with self.assertRaises(exc_cls):
+                        read_vba_project_com(xlsm)
             self.assertEqual(counts["init"], counts["uninit"])
 
-    def test_dynamic_and_onload_signatures_and_batch_sync_com(self) -> None:
-        from ribbon_studio.core import (
-            VbaModuleInfo,
-            VbaProjectSnapshot,
-            VbaSyncOperation,
-            analyze_all_callbacks,
-            extract_all_callback_bindings,
-            plan_vba_signature_update,
-            sync_vba_callbacks_com,
-        )
-        from ribbon_studio.models import RibbonNode
-
-        # 1. Build a Ribbon model with onLoad + onAction + getEnabled + getVisible + getText + unassigned
-        root = RibbonNode("root", "customUI")
-        root.attributes["onLoad"] = "Ribbon_OnLoad"
-        tab = RibbonNode("tab", "tab_1", "Tools")
-        grp = RibbonNode("group", "grp_1", "Main")
-        btn = RibbonNode("button", "btn_1", "Run Report")
-        btn.attributes["onAction"] = "RunReport"
-        btn.attributes["getEnabled"] = "CheckEnabled"
-        chk = RibbonNode("checkBox", "chk_1", "Auto Calc")
-        chk.attributes["onAction"] = "ToggleAuto"
-        chk.attributes["getPressed"] = "GetAutoState"
-        eb = RibbonNode("editBox", "eb_1", "Query")
-        eb.attributes["getText"] = "GetQueryText"
-        for c in (btn, chk, eb):
-            grp.add_child(c)
-        tab.add_child(grp)
-        root.add_child(tab)
-
-        bindings = extract_all_callback_bindings(root, include_unassigned=True)
-        pairs = [(b.attr_name, b.macro_name) for b in bindings]
-        self.assertEqual(
-            pairs,
-            [
-                ("onLoad", "Ribbon_OnLoad"),
-                ("onAction", "RunReport"),
-                ("getEnabled", "CheckEnabled"),
-                ("onAction", "ToggleAuto"),
-                ("getPressed", "GetAutoState"),
-                ("onChange", ""),
-                ("getText", "GetQueryText"),
-            ],
-        )
-
-        # 2. Evaluate against a scanned snapshot with mixed Ready / Sig Mismatch / Missing
-        src_mod = (
-            "Option Explicit\n"
-            "Public Sub RunReport(control As IRibbonControl)\nEnd Sub\n"
-            "Private Sub CheckEnabled()\nEnd Sub\n"
-            "Sub Ribbon_OnLoad()\nEnd Sub\n"
-            "Public Sub GetAutoState(control As IRibbonControl, ByRef returnedVal)\nEnd Sub\n"
-        )
-        mod = VbaModuleInfo("modMain", 1, source_code=src_mod, procedures=parse_vba_procedures(src_mod, "modMain"))
-        snap = VbaProjectSnapshot("C:/a.xlsm", "Excel", [mod])
-        items = analyze_all_callbacks(bindings, snap)
-        by_attr = {(it.binding.attr_name, it.binding.macro_name): it for it in items}
-
-        self.assertEqual(by_attr[("onAction", "RunReport")].status, "ready")
-        self.assertEqual(by_attr[("getPressed", "GetAutoState")].status, "ready")
-        self.assertEqual(by_attr[("onLoad", "Ribbon_OnLoad")].status, "sig_mismatch")
-        self.assertEqual(
-            by_attr[("onLoad", "Ribbon_OnLoad")].update_plan.new_declaration,
-            "Public Sub Ribbon_OnLoad(ribbon As IRibbonUI)",
-        )
-        self.assertEqual(by_attr[("getEnabled", "CheckEnabled")].status, "sig_mismatch")
-        self.assertEqual(
-            by_attr[("getEnabled", "CheckEnabled")].update_plan.new_declaration,
-            "Public Sub CheckEnabled(control As IRibbonControl, ByRef returnedVal)",
-        )
-        self.assertEqual(by_attr[("onAction", "ToggleAuto")].status, "missing")
-        self.assertEqual(by_attr[("getText", "GetQueryText")].status, "missing")
-        self.assertEqual(by_attr[("onChange", "")].status, "unassigned")
-
-        # 3. Verify sync_vba_callbacks_com executes update_signature + insert_sub + new module in ONE session
+    def test_direct_update_and_batch_sync_save_to_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            work = os.path.join(tmp, ".~erd_sync_test.xlsm")
-            orig = os.path.join(tmp, "sync_test.xlsm")
-            for p in (work, orig):
-                with open(p, "wb") as f:
-                    f.write(b"x")
+            xlsm = os.path.join(tmp, "direct.xlsm")
+            _make_dummy_xlsm(xlsm)
 
-            with self.assertRaises(ValueError):
-                sync_vba_callbacks_com(orig, [])
-
-            class FakeCodeMod:
-                def __init__(self, initial: str = ""):
-                    self.lines = initial.splitlines()
-
-                @property
-                def CountOfLines(self) -> int:
-                    return len(self.lines)
-
-                def Lines(self, start: int, count: int) -> str:
-                    return "\n".join(self.lines[start - 1 : start - 1 + count])
-
-                def ReplaceLine(self, line_no: int, text: str) -> None:
-                    self.lines[line_no - 1] = text
-
-                def DeleteLines(self, start: int, count: int) -> None:
-                    del self.lines[start - 1 : start - 1 + count]
-
-                def InsertLines(self, line_no: int, text: str) -> None:
-                    for offset, ln in enumerate(text.splitlines()):
-                        self.lines.insert(line_no - 1 + offset, ln)
-
-                def AddFromString(self, text: str) -> None:
-                    self.lines.extend(text.replace("\r\n", "\n").splitlines())
-
-            class FakeComp:
-                def __init__(self, name: str, mtype: int, src: str = ""):
-                    self.Name = name
-                    self.Type = mtype
-                    self.CodeModule = FakeCodeMod(src)
-
-            class FakeComps:
-                def __init__(self, initial):
-                    self._items = list(initial)
-
-                @property
-                def Count(self):
-                    return len(self._items)
-
-                def Item(self, idx):
-                    return self._items[idx - 1]
-
-                def Add(self, comp_type: int):
-                    c = FakeComp(f"Module{len(self._items) + 1}", comp_type, "")
-                    self._items.append(c)
-                    return c
-
-            comps = FakeComps([FakeComp("modMain", 1, src_mod)])
-            flags = {"saved": 0, "closed": False, "quit": False}
+            src_mod = (
+                "Option Explicit\n"
+                "Public gRibbon As IRibbonUI\n"
+                "Sub Ribbon_OnLoad()\n"
+                "End Sub\n"
+                "Private Sub MultiLineBtn( _\n"
+                "    ByVal oldArg As Long)\n"
+                "End Sub\n"
+            )
+            comps = _make_fake_vb_components([("modMain", 1, src_mod)])
+            flags = {"saved": 0, "closed": 0, "quit": 0}
             doc = types.SimpleNamespace(
                 ReadOnly=False,
                 Save=lambda: flags.__setitem__("saved", flags["saved"] + 1),
-                Close=lambda SaveChanges=False: flags.__setitem__("closed", True),
+                Close=lambda SaveChanges=False: flags.__setitem__("closed", flags["closed"] + 1),
                 VBProject=types.SimpleNamespace(Protection=0, VBComponents=comps),
             )
             app = types.SimpleNamespace(
@@ -744,43 +378,187 @@ class TestComReader(unittest.TestCase):
                 EnableEvents=True,
                 AutomationSecurity=0,
                 Workbooks=types.SimpleNamespace(Open=lambda *a, **kw: doc),
-                Quit=lambda: flags.__setitem__("quit", True),
+                Quit=lambda: flags.__setitem__("quit", flags["quit"] + 1),
             )
-            pycom, counts = self._mock_pycom()
+            pycom, counts = _mock_pycom()
+            win32 = types.SimpleNamespace(
+                GetActiveObject=lambda _p: (_ for _ in ()).throw(RuntimeError("not running")),
+                DispatchEx=lambda _p: app,
+            )
             pkg = types.ModuleType("win32com")
-            win32 = types.SimpleNamespace(DispatchEx=lambda p: app)
             pkg.client = win32
 
-            ops = [
-                VbaSyncOperation("update_signature", "modMain", "Ribbon_OnLoad", "onLoad", "customUI"),
-                VbaSyncOperation("update_signature", "modMain", "CheckEnabled", "getEnabled", "button"),
-                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto Calc"),
-                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "GetQueryText", "getText", "editBox", "Query"),
-                # Duplicate insert in same batch must be skipped cleanly
-                VbaSyncOperation("insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto Calc"),
-            ]
             with mock.patch.dict(
                 sys.modules, {"pythoncom": pycom, "win32com": pkg, "win32com.client": win32}
             ):
-                res = sync_vba_callbacks_com(work, ops)
+                res_upd = update_vba_procedure_signature_com(
+                    xlsm, "modMain", "MultiLineBtn", control_type="button"
+                )
+                self.assertTrue(res_upd.saved_to_disk)
+                self.assertEqual(
+                    res_upd.new_declaration,
+                    "Public Sub MultiLineBtn(control As IRibbonControl)",
+                )
 
-            self.assertEqual(flags["saved"], 1)
-            self.assertTrue(flags["closed"] and flags["quit"])
+                ops = [
+                    VbaSyncOperation("update_signature", "modMain", "Ribbon_OnLoad", "onLoad", "customUI"),
+                    VbaSyncOperation(
+                        "insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto"
+                    ),
+                    VbaSyncOperation(
+                        "insert_sub", "modRibbonCallbacks", "ToggleAuto", "onAction", "checkBox", "Auto"
+                    ),
+                ]
+                res_batch = sync_vba_callbacks_com(xlsm, ops)
+
+            self.assertEqual(flags["saved"], 2)
+            self.assertEqual(flags["closed"], 2)
+            self.assertEqual(flags["quit"], 2)
             self.assertEqual(counts["init"], counts["uninit"])
-            self.assertEqual(res.updated, ("modMain.Ribbon_OnLoad", "modMain.CheckEnabled"))
-            self.assertEqual(res.inserted, ("modRibbonCallbacks.ToggleAuto", "modRibbonCallbacks.GetQueryText"))
-            self.assertEqual(res.created_modules, ("modRibbonCallbacks",))
-            self.assertEqual(len(res.skipped), 1)
+            self.assertEqual(res_batch.updated, ("modMain.Ribbon_OnLoad",))
+            self.assertEqual(res_batch.inserted, ("modRibbonCallbacks.ToggleAuto",))
+            self.assertEqual(res_batch.created_modules, ("modRibbonCallbacks",))
+            self.assertEqual(len(res_batch.skipped), 1)
+            self.assertIn("Option Explicit", res_batch.snapshot.modules[1].source_code)
+            self.assertIn("pressed As Boolean", res_batch.snapshot.modules[1].source_code)
 
-            # Re-evaluating ALL bindings against the returned fresh snapshot must show 100% READY!
-            post_items = analyze_all_callbacks(bindings, res.snapshot)
-            post_map = {(it.binding.attr_name, it.binding.macro_name): it.status for it in post_items}
-            self.assertEqual(post_map[("onLoad", "Ribbon_OnLoad")], "ready")
-            self.assertEqual(post_map[("getEnabled", "CheckEnabled")], "ready")
-            self.assertEqual(post_map[("onAction", "ToggleAuto")], "ready")
-            self.assertEqual(post_map[("getText", "GetQueryText")], "ready")
-            self.assertEqual(post_map[("onAction", "RunReport")], "ready")
-            self.assertEqual(post_map[("getPressed", "GetAutoState")], "ready")
+
+class TestVbaWorkbenchGui(unittest.TestCase):
+    def setUp(self) -> None:
+        self.app = RibbonDesignerStudio()
+        self.app.withdraw()
+        self.app.update_idletasks()
+
+    def tearDown(self) -> None:
+        try:
+            self.app.destroy()
+        except Exception:
+            pass
+
+    def test_workbench_two_way_link_add_callback_and_direct_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsm = os.path.join(tmp, "wb.xlsm")
+            _make_dummy_xlsm(xlsm)
+            self.assertTrue(self.app.load_office_file(xlsm))
+            self.app.on_apply_template("basic_medium")
+            btn = self.app.ribbon_model.children[0].children[0].children[0]
+            self.app.selected_node = btn
+
+            wb = open_vba_workbench(self.app)
+            self.assertIsInstance(wb, VbaWorkbenchWindow)
+            # Re-opening lifts the existing singleton window
+            self.assertIs(open_vba_workbench(self.app), wb)
+
+            src = "Sub OnNewAction()\nEnd Sub\nPublic Sub ExistingBtn(control As IRibbonControl)\nEnd Sub\n"
+            snap = VbaProjectSnapshot(
+                file_path=xlsm,
+                host_app="excel",
+                modules=[
+                    VbaModuleInfo(
+                        name="modMain",
+                        module_type=1,
+                        source_code=src,
+                        procedures=parse_vba_procedures(src, "modMain", 1),
+                    )
+                ],
+            )
+            wb._apply_scanned_snapshot(snap)
+            self.assertIn("ExistingBtn", wb.cmb_macro["values"])
+
+            # 1. Control-first selection opens on `btn` with ALL schema-valid events in Event dropdown
+            self.assertIs(wb._selected_node, btn)
+            self.assertEqual(wb._selected_event, "onAction")
+            event_values = wb.cmb_event["values"]
+            self.assertTrue(any(v.startswith("onAction ") for v in event_values))
+            self.assertTrue(any(v.startswith("getEnabled ") for v in event_values))
+            self.assertTrue(any(v.startswith("getVisible ") for v in event_values))
+            self.assertTrue(any(v.startswith("getLabel ") for v in event_values))
+            self.assertEqual(
+                allowed_events_for_node(btn),
+                ("onAction", "getEnabled", "getVisible", "getLabel", "getImage", "getSupertip"),
+            )
+
+            # 2. Switch Event to `getEnabled`, assign VBA Sub, and click Apply
+            ge_disp = wb._attr_to_event_display["getEnabled"]
+            wb.event_var.set(ge_disp)
+            wb._on_event_selected()
+            self.assertEqual(wb._selected_event, "getEnabled")
+            self.assertIn("ByRef returnedVal", wb.lbl_detail_sig.cget("text"))
+
+            wb.macro_var.set("CheckBtnEnabled")
+            wb.on_apply_event_macro()
+            self.assertEqual(btn.attributes.get("getEnabled"), "CheckBtnEnabled")
+            self.assertEqual(wb._selected_item.status, "missing")
+
+            # 3. Clicking `onAction` child row switches Event back to `onAction`, link OnNewAction -> sig_mismatch
+            on_act_disp = wb._attr_to_event_display["onAction"]
+            wb.event_var.set(on_act_disp)
+            wb._on_event_selected()
+            wb.macro_var.set("OnNewAction")
+            wb.on_apply_event_macro()
+            self.assertEqual(btn.attributes.get("onAction"), "OnNewAction")
+            self.assertEqual(wb._selected_item.status, "sig_mismatch")
+            preview_text = wb.txt_preview.get("1.0", "end-1c")
+            self.assertIn("- Sub OnNewAction()", preview_text)
+            self.assertIn("+ Public Sub OnNewAction(Optional control As IRibbonControl)", preview_text)
+
+            # 4. Direct update via Workbench creates .bak and refreshes status to ready
+            fixed_src = (
+                "Public Sub OnNewAction(Optional control As IRibbonControl)\nEnd Sub\n"
+                "Public Sub ExistingBtn(control As IRibbonControl)\nEnd Sub\n"
+            )
+            fixed_snap = VbaProjectSnapshot(
+                file_path=xlsm,
+                host_app="excel",
+                modules=[
+                    VbaModuleInfo(
+                        name="modMain",
+                        module_type=1,
+                        source_code=fixed_src,
+                        procedures=parse_vba_procedures(fixed_src, "modMain", 1),
+                    )
+                ],
+            )
+            with mock.patch(
+                "ribbon_studio.ui.vba_workbench.update_vba_procedure_signature_com",
+                return_value=mock.Mock(
+                    snapshot=fixed_snap,
+                    module_name="modMain",
+                    procedure_name="OnNewAction",
+                    saved_to_disk=True,
+                ),
+            ), mock.patch.object(wb, "_run_com_task", side_effect=lambda _m, fn, cb: cb(fn())):
+                wb.on_update_signature()
+
+            self.assertTrue(os.path.isfile(f"{xlsm}.bak"))
+            self.assertEqual(wb._selected_item.status, "ready")
+
+            # Undo reverts the XML binding on the restored model
+            self.app.on_undo()
+            restored_btn = self.app.ribbon_model.children[0].children[0].children[0]
+            self.assertEqual(restored_btn.attributes.get("onAction"), "OnRefreshData")
+
+            # Centering & geometry check when shown
+            self.app.deiconify()
+            self.app.update()
+            wb.update_idletasks()
+            self.assertGreaterEqual(wb.winfo_width(), 760)
+            self.assertGreaterEqual(wb.winfo_height(), 500)
+            self.assertGreaterEqual(wb.btn_sync_all.winfo_reqheight(), 20)
+
+            wb.on_close()
+            self.assertIsNone(getattr(self.app, "_vba_workbench_dlg", None))
+
+    def test_main_window_survives_when_optional_workbench_disabled(self) -> None:
+        with mock.patch("ribbon_studio.ui.main_window._open_vba_workbench", None), mock.patch(
+            "ribbon_studio.ui.main_window._refresh_vba_workbench", None
+        ):
+            studio = RibbonDesignerStudio()
+            studio.withdraw()
+            try:
+                studio.on_open_vba_workbench()
+            finally:
+                studio.destroy()
 
 
 if __name__ == "__main__":

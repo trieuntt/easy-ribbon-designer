@@ -4,18 +4,26 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from ribbon_studio.constants import CUSTOM_UI_07_PATH, CUSTOM_UI_14_PATH, OFFICE_2010_NS
+from ribbon_studio.constants import (
+    CUSTOM_UI_07_PATH,
+    CUSTOM_UI_14_PATH,
+    OFFICE_2007_EXTENSIBILITY_REL_TYPE,
+    OFFICE_2007_NS,
+    OFFICE_2010_NS,
+    STARTER_TEMPLATES,
+)
 from ribbon_studio import core as studio_core
 from ribbon_studio.core import (
     clean_office_package,
     detect_office_host,
+    extract_dynamic_callbacks,
     extract_ribbon_callbacks,
     format_xml_string,
+    generate_dynamic_callback_stub,
     generate_vba_code,
     inject_office_package,
     inspect_office_package_host,
     model_to_xml,
-    parse_vba_procedures,
     read_office_package,
     strip_xml_namespace,
     validate_ribbon_model,
@@ -166,6 +174,115 @@ class TestXmlEngineAndValidator(unittest.TestCase):
 
     def test_find_validation_error_lines_removed(self) -> None:
         self.assertFalse(hasattr(studio_core, "find_validation_error_lines"))
+        self.assertFalse(hasattr(studio_core, "atomic_copy_file"))
+        self.assertFalse(hasattr(studio_core, "CallbackBinding"))
+
+    def test_empty_tabs_omitted_and_non_tab_xml_roundtrips(self) -> None:
+        # startFromScratch-only ribbon must not emit schema-invalid <tabs/>
+        sfs_xml = f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon startFromScratch="true"/></customUI>'
+        model, errors = xml_to_model(sfs_xml)
+        self.assertEqual(errors, [])
+        out_xml = model_to_xml(model)
+        self.assertNotIn("<tabs", out_xml)
+        self.assertEqual(validate_ribbon_xml(out_xml), [])
+
+        # Commands-only XML also parses cleanly
+        cmd_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}">'
+            '<commands><command idMso="FileSave" onAction="MySave"/></commands>'
+            "</customUI>"
+        )
+        m_cmd, e_cmd = xml_to_model(cmd_xml)
+        self.assertEqual(e_cmd, [])
+        self.assertEqual(m_cmd.active_preserved_tags(), ["<commands>"])
+
+        # Explicit empty <tabs/> must be caught as a [Schema] error
+        bad_empty_tabs = f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs/></ribbon></customUI>'
+        issues = validate_ribbon_xml(bad_empty_tabs)
+        self.assertTrue(any("[Schema]" in msg and "<tabs/>" in msg for msg in issues), issues)
+
+    def test_xml_engine_rejects_wrong_root_preserves_docs_and_comments_and_omits_idmso_label(self) -> None:
+        _m, errs = xml_to_model("<workbook><tab id='t1'/></workbook>")
+        self.assertTrue(errs and "customUI" in errs[0], errs)
+
+        doc_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}">'
+            "<ribbon><tabs>"
+            '<!-- tab note -->'
+            '<tab id="t1" label="Tab"><documentation>Tab doc</documentation>'
+            '<group id="g1" label="Grp"><documentation>Grp doc</documentation>'
+            '<button idMso="FileSave"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        model, errors = xml_to_model(doc_xml)
+        self.assertEqual(errors, [])
+        # Even if UI sets a display label on an idMso node, XML must not emit label=
+        model.children[0].children[0].children[0].label = "Save Display"
+        out1 = model_to_xml(model)
+        out2 = format_xml_string(out1)
+        self.assertIn("<documentation>Tab doc</documentation>", out1)
+        self.assertIn("<documentation>Grp doc</documentation>", out1)
+        self.assertNotIn('label="Save Display"', out1)
+        self.assertEqual(out1, out2)
+
+    def test_validator_checks_onload_dynamic_callbacks_invalid_ids_launcher_and_preserved_collisions(self) -> None:
+        root = RibbonNode("root", "customUI")
+        root.attributes["onLoad"] = "mod."
+        root.preserved_blocks["backstage"] = '<backstage><button id="sharedId" label="BS"/></backstage>'
+        tab = RibbonNode("tab", "t1", "Tab")
+        grp = RibbonNode("group", "g1", "Grp")
+        launcher = RibbonNode("dialogBoxLauncher", "launcher_1")
+        launcher.add_child(RibbonNode("button", "btnLaunch", ""))
+        btn = RibbonNode("button", "sharedId", "Btn")
+        btn.attributes["getEnabled"] = "bad..name"
+        grp.add_child(launcher)
+        grp.add_child(btn)  # Invalid: button after dialogBoxLauncher
+        tab.add_child(grp)
+        root.add_child(tab)
+
+        issues = validate_ribbon_model(root)
+        self.assertTrue(any("onLoad" in m for m in issues), issues)
+        self.assertTrue(any("getEnabled" in m for m in issues), issues)
+        self.assertTrue(any("dialogBoxLauncher" in m for m in issues), issues)
+        self.assertTrue(any("[Duplicate ID]" in m and "sharedId" in m for m in issues), issues)
+
+        bad_id_xml = (
+            f'<customUI xmlns="{OFFICE_2010_NS}" onLoad="bad.">'
+            '<ribbon><tabs><tab id="123bad"><group id="g1">'
+            '<dynamicMenu id="d1" label="Dyn" getContent="bad..dyn"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        xml_issues = validate_ribbon_xml(bad_id_xml)
+        self.assertTrue(any("[Invalid ID]" in m for m in xml_issues), xml_issues)
+        self.assertTrue(any("onLoad" in m for m in xml_issues), xml_issues)
+        self.assertTrue(any("getContent" in m for m in xml_issues), xml_issues)
+
+    def test_utf8_bom_and_xml_launcher_validation_and_clone_isolation(self) -> None:
+        bom_xml = (
+            "\ufeff"
+            f'<customUI xmlns="{OFFICE_2010_NS}" xmlns:x="urn:shared">'
+            '<ribbon><tabs><tab idQ="x:SharedTab" label="Shared">'
+            '<group id="g1" label="G">'
+            '<dialogBoxLauncher><button id="bLaunch"/></dialogBoxLauncher>'
+            '<button id="bAfter" label="After"/>'
+            "</group></tab></tabs></ribbon></customUI>"
+        )
+        # BOM-prefixed XML parses, formats, and validates cleanly (catching misplaced launcher)
+        model, errors = xml_to_model(bom_xml)
+        self.assertEqual(errors, [])
+        self.assertIn('xmlns:x="urn:shared"', model_to_xml(model))
+        self.assertIn("<customUI", format_xml_string(bom_xml))
+        issues = validate_ribbon_xml(bom_xml)
+        self.assertTrue(any("dialogBoxLauncher" in m for m in issues), issues)
+
+        # Clone must isolate nested list/dict attributes & preserved_blocks from original
+        btn = model.children[0].children[0].children[1]
+        btn.attributes["_leading_comments"] = ["note"]
+        cloned = model.clone()
+        cloned.preserved_blocks["ribbon_attribs"]["startFromScratch"] = "true"
+        cloned.children[0].children[0].children[1].attributes["_leading_comments"].append("mutated")
+        self.assertNotIn("startFromScratch", model.preserved_blocks["ribbon_attribs"])
+        self.assertEqual(btn.attributes["_leading_comments"], ["note"])
 
 
 class TestVbaGeneratorConnection(unittest.TestCase):
@@ -202,17 +319,44 @@ class TestVbaGeneratorConnection(unittest.TestCase):
         )
         self.assertIn("Sub OnSearchText(control As IRibbonControl, text As String)", code)
 
-        # Generated code must parse cleanly via vba_com parser!
-        parsed = parse_vba_procedures(code, module_name="GeneratedMod", module_type=1)
-        self.assertEqual(
-            {p.name for p in parsed},
-            {"OnExport", "OnToggle", "OnPickRegion", "OnSearchText"},
-        )
-
     def test_empty_callbacks_notice(self) -> None:
         empty_model = RibbonNode("root", "customUI")
         code = generate_vba_code(empty_model)
         self.assertIn("No control has a Macro Callback assigned yet", code)
+
+    def test_combobox_dynamic_menu_and_dynamic_deduplication(self) -> None:
+        model, errors = xml_to_model(STARTER_TEMPLATES["advanced_all"][1])
+        self.assertEqual(errors, [])
+        code = generate_vba_code(model)
+        self.assertIn("Sub OnChangeAdvTarget(control As IRibbonControl, text As String)", code)
+        self.assertIn("Sub OnGetDynamicContent(control As IRibbonControl, ByRef returnedVal)", code)
+        self.assertIn("http://schemas.microsoft.com/office/2009/07/customui", code)
+
+        # Shared dynamic callback across two attributes emits only one Sub, with module hint
+        root = RibbonNode("root", "customUI")
+        tab = RibbonNode("tab", "t1", "T")
+        grp = RibbonNode("group", "g1", "G")
+        b1 = RibbonNode("button", "b1", "One")
+        b1.attributes["getEnabled"] = "modDyn.CheckFlag"
+        b2 = RibbonNode("button", "b2", "Two")
+        b2.attributes["getVisible"] = "modDyn.checkflag"
+        grp.add_child(b1)
+        grp.add_child(b2)
+        tab.add_child(grp)
+        root.add_child(tab)
+        dyn = extract_dynamic_callbacks(root)
+        self.assertEqual(len(dyn), 1)
+        stub = generate_dynamic_callback_stub("getEnabled", "modDyn.CheckFlag", "One")
+        self.assertIn("Place in module: [modDyn]", stub)
+        self.assertIn("Sub CheckFlag(control As IRibbonControl, ByRef returnedVal)", stub)
+
+        # Action callbacks must also deduplicate case-insensitively (VBA rules)
+        b1.attributes["onAction"] = "OnRunJob"
+        b2.attributes["onAction"] = "onrunjob"
+        cbs = extract_ribbon_callbacks(root)
+        self.assertEqual(len(cbs), 1)
+        self.assertEqual(cbs[0][0], "OnRunJob")
+        self.assertEqual(generate_vba_code(root).count("Sub OnRunJob("), 1)
 
 
 class TestOfficePackageIO(unittest.TestCase):
@@ -354,6 +498,74 @@ class TestOfficePackageIO(unittest.TestCase):
 
             self.assertEqual(detect_office_host(excel_as_pptx), "excel")
             self.assertEqual(read_office_package(excel_as_pptx).host_app, "excel")
+
+    def test_office_2007_rel_type_prefixed_rels_and_image_format_preservation(self) -> None:
+        xml_2007 = (
+            f'<customUI xmlns="{OFFICE_2007_NS}">'
+            '<ribbon><tabs><tab id="t1" label="Old">'
+            '<group id="g1" label="Grp"><button id="b1" label="Go" image="jpgIcon"/></group>'
+            "</tab></tabs></ribbon></customUI>"
+        )
+        jpg_bytes = b"\xff\xd8\xff\xe0MOCKJPEGDATA"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "prefixed.xlsm")
+            out = os.path.join(tmp, "out2007.xlsm")
+            with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+                zf.writestr("xl/workbook.xml", "<workbook/>")
+                zf.writestr(
+                    "_rels/.rels",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<r:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                    '<r:Relationship Id="rIdOld" Type="http://schemas.microsoft.com/office/2007/relationships/ui/extensibility" Target="/CustomUI/customUI14.xml"/>'
+                    "</r:Relationships>",
+                )
+                zf.writestr("CustomUI/customUI14.xml", "<customUI/>")
+
+            # Invalid icon ID must be rejected
+            with self.assertRaises(ValueError):
+                inject_office_package(src, out, xml_2007, {"../evil": jpg_bytes})
+
+            inject_office_package(src, out, xml_2007, {"jpgIcon": jpg_bytes})
+            with zipfile.ZipFile(out, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn(CUSTOM_UI_07_PATH, names)
+                self.assertNotIn("CustomUI/customUI14.xml", names)
+                self.assertIn("customUI/images/jpgIcon.jpg", names)
+
+                rels_root = ET.fromstring(zf.read("_rels/.rels"))
+                rels_by_target = {r.attrib.get("Target"): r.attrib.get("Type") for r in rels_root}
+                self.assertIn("xl/workbook.xml", rels_by_target)
+                self.assertEqual(rels_by_target.get(CUSTOM_UI_07_PATH), OFFICE_2007_EXTENSIBILITY_REL_TYPE)
+
+                ct_text = zf.read("[Content_Types].xml").decode("utf-8")
+                self.assertIn('Extension="jpg"', ct_text)
+                self.assertIn('ContentType="image/jpeg"', ct_text)
+
+            pkg = read_office_package(out)
+            self.assertEqual(pkg.xml_path, CUSTOM_UI_07_PATH)
+            self.assertEqual(pkg.custom_images.get("jpgIcon"), jpg_bytes)
+
+    def test_read_office_package_handles_utf8_bom_customui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bom_xlsm = os.path.join(tmp, "bom.xlsm")
+            xml_bytes = (
+                b"\xef\xbb\xbf"
+                + f'<customUI xmlns="{OFFICE_2010_NS}"><ribbon><tabs><tab id="t1" label="T"/></tabs></ribbon></customUI>'.encode(
+                    "utf-8"
+                )
+            )
+            with zipfile.ZipFile(bom_xlsm, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("[Content_Types].xml", "<Types/>")
+                zf.writestr("xl/workbook.xml", "<workbook/>")
+                zf.writestr(CUSTOM_UI_14_PATH, xml_bytes)
+
+            pkg = read_office_package(bom_xlsm)
+            self.assertFalse(pkg.xml_content.startswith("\ufeff"))
+            model, errors = xml_to_model(pkg.xml_content)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(model.children), 1)
 
 
 if __name__ == "__main__":

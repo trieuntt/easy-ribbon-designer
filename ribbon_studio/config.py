@@ -1,6 +1,6 @@
 """
 Application metadata, resource path resolution, High-DPI configuration,
-and WCAG AA/AAA calibrated Slate & Sky Light design palette.
+and lightweight persistent user settings.
 """
 
 import ctypes
@@ -11,13 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# =============================================================================
-# PROJECT METADATA
-# =============================================================================
-__version__ = "4.0"
+__version__ = "5.0"
 __app_name__ = "Office Ribbon Studio"
-__description__ = "Visual Office Ribbon Designer & VBA Macro Studio (customUI / customUI14)"
-__publisher__ = ""
+__description__ = "Lightweight Tree-First Office Ribbon Designer (customUI / customUI14)"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
@@ -35,7 +31,7 @@ def get_settings_path() -> Path:
 
 
 def load_user_settings() -> dict[str, Any]:
-    """Load persistent user settings (recent files, last directory, split ratio)."""
+    """Load persistent user settings (recent files, last directory)."""
     path = get_settings_path()
     try:
         if path.is_file():
@@ -48,7 +44,7 @@ def load_user_settings() -> dict[str, Any]:
 
 
 def save_user_settings(settings: dict[str, Any]) -> None:
-    """Persist user settings to disk safely via an atomic temp-file swap."""
+    """Persist user settings safely via an atomic temp-file swap."""
     path = get_settings_path()
     tmp_path: str | None = None
     try:
@@ -68,10 +64,7 @@ def save_user_settings(settings: dict[str, Any]) -> None:
                 pass
 
 
-def get_recent_files(existing_only: bool = True) -> list[str]:
-    """Return list of recently opened Office document paths (deduplicated, valid files first)."""
-    settings = load_user_settings()
-    raw = settings.get("recent_files", [])
+def _normalize_recent_list(raw: Any, existing_only: bool) -> list[str]:
     if not isinstance(raw, list):
         return []
     seen: set[str] = set()
@@ -80,8 +73,6 @@ def get_recent_files(existing_only: bool = True) -> list[str]:
         if not isinstance(item, str) or not item.strip():
             continue
         norm = os.path.abspath(item.strip())
-        if os.path.basename(norm).startswith(".~erd_"):
-            continue
         key = os.path.normcase(norm)
         if key in seen:
             continue
@@ -92,17 +83,21 @@ def get_recent_files(existing_only: bool = True) -> list[str]:
     return result
 
 
-def add_recent_file(file_path: str, max_items: int = 10) -> list[str]:
+def get_recent_files(existing_only: bool = True) -> list[str]:
+    """Return recently opened Office document paths (deduplicated)."""
+    settings = load_user_settings()
+    return _normalize_recent_list(settings.get("recent_files", []), existing_only)
+
+
+def add_recent_file(file_path: str, max_items: int = 8) -> list[str]:
     """Record a file path at the top of the recent files list and persist."""
     if not file_path:
         return get_recent_files()
     norm = os.path.abspath(file_path)
-    if os.path.basename(norm).startswith(".~erd_"):
-        return get_recent_files()
     settings = load_user_settings()
     existing = [
         p
-        for p in get_recent_files(existing_only=True)
+        for p in _normalize_recent_list(settings.get("recent_files", []), existing_only=True)
         if os.path.normcase(p) != os.path.normcase(norm)
     ]
     updated = [norm] + existing[: max(0, max_items - 1)]
@@ -117,6 +112,63 @@ def clear_recent_files() -> None:
     settings = load_user_settings()
     settings["recent_files"] = []
     save_user_settings(settings)
+
+
+def _parse_window_size(settings: dict[str, Any]) -> tuple[int, int] | None:
+    w = settings.get("window_width")
+    h = settings.get("window_height")
+    if isinstance(w, int) and isinstance(h, int) and not isinstance(w, bool) and not isinstance(h, bool):
+        if w >= 700 and h >= 420:
+            return w, h
+    return None
+
+
+def _parse_sash_ratio(settings: dict[str, Any]) -> float | None:
+    val = settings.get("sash_ratio")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        ratio = float(val)
+        if 0.20 <= ratio <= 0.80:
+            return ratio
+    return None
+
+
+def get_window_size() -> tuple[int, int] | None:
+    """Return saved `(width, height)` if valid integers exist in user settings."""
+    return _parse_window_size(load_user_settings())
+
+
+def get_sash_ratio() -> float | None:
+    """Return saved Tree/Properties sash ratio in `[0.20, 0.80]` if valid."""
+    return _parse_sash_ratio(load_user_settings())
+
+
+def get_window_layout() -> tuple[tuple[int, int] | None, float | None]:
+    """Read saved `(window_size, sash_ratio)` in a single `settings.json` load."""
+    settings = load_user_settings()
+    return _parse_window_size(settings), _parse_sash_ratio(settings)
+
+
+def save_window_size(
+    width: int | None = None,
+    height: int | None = None,
+    *,
+    sash_ratio: float | None = None,
+) -> None:
+    """Persist normal window `(width, height)` and/or `sash_ratio` to user settings."""
+    settings = load_user_settings()
+    changed = False
+    if width is not None and height is not None and width >= 700 and height >= 420:
+        if settings.get("window_width") != int(width) or settings.get("window_height") != int(height):
+            settings["window_width"] = int(width)
+            settings["window_height"] = int(height)
+            changed = True
+    if sash_ratio is not None and 0.20 <= sash_ratio <= 0.80:
+        rounded = round(float(sash_ratio), 4)
+        if settings.get("sash_ratio") != rounded:
+            settings["sash_ratio"] = rounded
+            changed = True
+    if changed:
+        save_user_settings(settings)
 
 
 def resource_path(relative_path: str) -> str:
@@ -144,76 +196,19 @@ def enable_high_dpi() -> None:
             pass
 
 
-# =============================================================================
-# DESIGN PALETTE (Clean High-Contrast Slate & Sky Light Theme)
-# =============================================================================
-C_BG_WINDOW = "#eef2f6"         # Soft Slate background
-C_BG_CARD = "#ffffff"           # Pure white card background
-C_TEXT_PRIMARY = "#0f172a"      # Slate 900 (High contrast AAA)
-C_TEXT_SECONDARY = "#334155"    # Slate 700 (AAA)
-C_TEXT_MUTED = "#475569"        # Slate 600 (AAA contrast 7.58:1 on white)
-C_BORDER = "#b8c4d4"            # Crisp Slate outline 1px
-C_BORDER_HOVER = "#94a3b8"      # Slate 400 hover border
-C_BORDER_FOCUS = "#0ea5e9"      # Sky 500 focus outline
-C_SURFACE_SUBTLE = "#f1f5f9"    # Slate 100 subtle container/section bg
-C_SURFACE_MUTED = "#f8fafc"     # Slate 50 readonly/muted surface
-C_SURFACE_ALT = "#fafbfc"       # Ultra-light inspector key column bg
-C_EDITOR_BG = "#fbfcfe"         # Soft paper-white code editor background
-C_ROW_DIVIDER = "#eef2f7"       # Hairline property grid divider
-C_CHIP_BG = "#e2e8f0"           # Slate 200 action chip / header pill
-C_CHIP_HOVER = "#cbd5e1"        # Slate 300 action chip hover
-C_TEXT_DISABLED = "#94a3b8"     # Slate 400 disabled label / icon fg
-C_RADIO_SELECTED_BG = "#eef6ff" # Selected option row tint
-
-# Unified Selection Colors (Across Treeview, Code Editors & Text Inputs)
-C_SEL_BG = "#cbeafe"            # Soft Sky 100 selection highlight
-C_CODE_FOCUS_BG = "#e0f2fe"     # Code focus band: XML of the tree-selected node, the picked VBA Sub
-C_SEL_FG = "#0c4a6e"            # Deep Sky 900 selection text
-C_TREE_BG = "#ffffff"
-C_TREE_FG = "#0f172a"
-C_TREE_SEL_BG = C_SEL_BG
-C_TREE_SEL_FG = C_SEL_FG
-C_TREE_HOVER_BG = "#f0f6fa"     # Ultra-soft Slate/Sky hover for tree rows
-
-# Button Colors (Optimized for WCAG AA/AAA text legibility)
-C_BTN_NORMAL_BG = "#d8e2ee"     # Tactile secondary button
-C_BTN_NORMAL_FG = "#0f172a"
-C_BTN_NORMAL_ACTIVE = "#c3d0e0"   # hover / pressed
-C_BTN_DISABLED_FG = "#64748b"     # disabled text: 3.6:1 on C_BTN_NORMAL_BG (normal text 13.6:1)
-
-C_ACCENT = "#0369a1"            # Sky 700: primary buttons (white text 5.93:1 WCAG AA)
-C_ACCENT_HOVER = "#075985"      # Sky 800 hover (7.56:1 WCAG AAA)
-
-C_SUCCESS = "#15803d"           # Forest Green 700 (success marks - white text 5.02:1 WCAG AA)
-C_SUCCESS_BG = "#dcfce7"        # Green 100 inline success banner
-
-C_WARNING = "#b45309"           # Amber 700 (Warning - 5.02:1 WCAG AA)
-C_WARNING_BG = "#fffbeb"        # Amber 50 inline warning banner
-C_DANGER = "#b91c1c"            # Red 700 (Delete / Clean UI - 6.73:1 WCAG AA & 5.30:1 on #fee2e2)
-C_DANGER_HOVER = "#991b1b"      # Red 800 danger button hover
-C_ERROR_BG = "#fee2e2"          # Red 100 error line / banner background
-
-# Typography Scale
-FONT_UI_BODY = ("Segoe UI", 9)
-FONT_UI_BODY_BOLD = ("Segoe UI", 9, "bold")
-FONT_UI_CAPTION = ("Segoe UI", 8)
-FONT_UI_CAPTION_BOLD = ("Segoe UI", 8, "bold")
-FONT_UI_TREE = ("Segoe UI", 10)
+# Typography & high-contrast semantic colors for native ttk widgets (WCAG AA/AAA on light surfaces)
+FONT_UI = ("Segoe UI", 9)
+FONT_UI_TITLE = ("Segoe UI", 10)
+FONT_UI_SMALL = ("Segoe UI", 9)
 FONT_CODE = ("Consolas", 10)
 
-# Semantic Status Text Colors (Calibrated for >= 4.7:1 contrast on card/window bg)
-C_SUCCESS_TEXT = "#166534"      # Forest Emerald 800
-C_WARNING_TEXT = "#92400e"      # Amber 800
-
-# Code Viewer Gutter & VBA Syntax Colors (Calibrated >= 4.7:1 on normal & C_SEL_BG)
-C_GUTTER_BG = "#f1f5f9"         # Slate 100 line-number gutter
-C_GUTTER_FG = "#475569"         # Slate 600 (6.92:1 on C_GUTTER_BG)
-C_GUTTER_ACTIVE_BG = "#e2e8f0"  # Slate 200 active line highlight in gutter
-C_GUTTER_ACTIVE_FG = "#0369a1"  # Sky 700 bold (4.81:1 on C_GUTTER_ACTIVE_BG)
-
-C_VBA_KEYWORD = "#0369a1"       # Sky 700 (Bold) - 5.78:1 normal / 4.73:1 selected
-C_VBA_TYPE = "#6d28d9"          # Violet 700 - 6.92:1 normal / 5.66:1 selected
-C_VBA_PROC = "#115e59"          # Teal 800 (Bold) - 7.39:1 normal / 6.04:1 selected
-C_VBA_STRING = "#166534"        # Forest Emerald 800 - 6.95:1 normal / 5.68:1 selected
-C_VBA_COMMENT = "#475569"       # Slate 600 (Italic) - 7.38:1 normal / 6.04:1 selected
-C_VBA_NUMBER = "#92400e"        # Amber 800 - 6.91:1 normal / 5.65:1 selected
+C_TEXT = "#0F172A"
+C_TEXT_SECONDARY = "#334155"
+C_TEXT_MUTED = "#475569"
+C_PRIMARY = "#1D4ED8"
+C_FOCUS = "#0078D7"
+C_BORDER = "#CBD5E1"
+C_SURFACE_CODE = "#F8FAFC"
+C_SELECT_BG = "#DBEAFE"
+C_SUCCESS = "#15803D"
+C_DANGER = "#B91C1C"

@@ -6,13 +6,16 @@ and built-in tab identifiers.
 import re
 
 RE_ALPHANUMERIC = re.compile(r"[^a-zA-Z0-9_]")
-RE_MACRO_VALID = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.]*$")
+RE_MACRO_VALID = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$")
 
 # Default target is Office 2010-2024 / Microsoft 365 (customUI14.xml)
 OFFICE_2010_NS = "http://schemas.microsoft.com/office/2009/07/customui"
 OFFICE_2007_NS = "http://schemas.microsoft.com/office/2006/01/customui"
 OFFICE_EXTENSIBILITY_REL_TYPE = (
     "http://schemas.microsoft.com/office/2007/relationships/ui/extensibility"
+)
+OFFICE_2007_EXTENSIBILITY_REL_TYPE = (
+    "http://schemas.microsoft.com/office/2006/relationships/ui/extensibility"
 )
 OFFICE_IMAGE_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
@@ -30,10 +33,8 @@ COMMON_BUILTIN_TABS = [
     ("TabAddIns", "Add-ins"),
 ]
 
-# Excel's default Ribbon (Live Preview + built-in tab / group pickers): (tab idMso, label,
-# [(group idMso, label)], shown
-# by default). Main groups only (Office Fluent UI command identifiers); an insertAfterMso /
-# insertBeforeMso target missing here is reported and the item is placed at the end.
+# Excel's built-in Ribbon tabs & main groups for idMso / insertAfterMso / insertBeforeMso pickers:
+# (tab idMso, label, [(group idMso, label)]).
 EXCEL_BUILTIN_RIBBON = [
     ("TabHome", "Home", [
         ("GroupClipboard", "Clipboard"),
@@ -43,7 +44,7 @@ EXCEL_BUILTIN_RIBBON = [
         ("GroupStyles", "Styles"),
         ("GroupCells", "Cells"),
         ("GroupEditingExcel", "Editing"),
-    ], True),
+    ]),
     ("TabInsert", "Insert", [
         ("GroupInsertTablesExcel", "Tables"),
         ("GroupInsertIllustrations", "Illustrations"),
@@ -51,44 +52,43 @@ EXCEL_BUILTIN_RIBBON = [
         ("GroupInsertLinks", "Links"),
         ("GroupInsertText", "Text"),
         ("GroupInsertSymbols", "Symbols"),
-    ], True),
+    ]),
     ("TabPageLayoutExcel", "Page Layout", [
         ("GroupThemesExcel", "Themes"),
         ("GroupPageSetup", "Page Setup"),
         ("GroupPageLayoutScaleToFit", "Scale to Fit"),
         ("GroupPageLayoutSheetOptions", "Sheet Options"),
         ("GroupArrange", "Arrange"),
-    ], True),
+    ]),
     ("TabFormulas", "Formulas", [
         ("GroupFunctionLibrary", "Function Library"),
         ("GroupNamedCells", "Defined Names"),
         ("GroupFormulaAuditing", "Formula Auditing"),
         ("GroupCalculation", "Calculation"),
-    ], True),
+    ]),
     ("TabData", "Data", [
         ("GroupGetExternalData", "Get External Data"),
         ("GroupConnections", "Connections"),
         ("GroupSortFilter", "Sort & Filter"),
         ("GroupDataTools", "Data Tools"),
         ("GroupOutline", "Outline"),
-    ], True),
+    ]),
     ("TabReview", "Review", [
         ("GroupProofing", "Proofing"),
         ("GroupComments", "Comments"),
-    ], True),
+    ]),
     ("TabView", "View", [
         ("GroupWorkbookViews", "Workbook Views"),
         ("GroupViewShowHide", "Show"),
         ("GroupZoom", "Zoom"),
         ("GroupWindow", "Window"),
         ("GroupMacros", "Macros"),
-    ], True),
-    # Hidden until enabled in Excel Options (or visible="true" in the XML).
+    ]),
     ("TabDeveloper", "Developer", [
         ("GroupCode", "Code"),
         ("GroupControls", "Controls"),
         ("GroupXml", "XML"),
-    ], False),
+    ]),
 ]
 
 COMMON_ICONS = sorted([

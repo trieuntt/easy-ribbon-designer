@@ -1,16 +1,10 @@
 """
 VBA callback code generation engine for Office RibbonX controls.
-
-Designed cleanly alongside future pywin32/COM VBA integration (`vba_com.py`)
-so extracted callback signatures can be compared against or injected into
-live Office `VBProject.VBComponents`.
 """
-
-from dataclasses import dataclass
 
 from ..config import __app_name__, __version__
 from ..constants import RE_MACRO_VALID
-from ..models.ribbon_node import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key
+from ..models.ribbon_node import RibbonNode
 
 DYNAMIC_CALLBACK_ATTRS = (
     "getEnabled",
@@ -20,23 +14,8 @@ DYNAMIC_CALLBACK_ATTRS = (
     "getImage",
     "getSupertip",
     "getText",
+    "getContent",
 )
-
-
-@dataclass(frozen=True)
-class CallbackBinding:
-    """Unified descriptor for any RibbonX callback (`onAction`, `onChange`, `onLoad`, `get*`)."""
-
-    node: RibbonNode
-    attr_name: str
-    macro_name: str
-    control_label: str
-    control_type: str
-    category: str  # "action" | "dynamic"
-
-    @property
-    def binding_key(self) -> tuple[int, str]:
-        return (id(self.node), self.attr_name)
 
 # Control types sharing the same RibbonX callback signature.
 _SIGNATURE_GROUP = {
@@ -45,6 +24,7 @@ _SIGNATURE_GROUP = {
     "dropDown": "selection",
     "gallery": "selection",
     "editBox": "text",
+    "comboBox": "text",
 }
 
 
@@ -66,13 +46,31 @@ def _iter_macro_controls(root_node: RibbonNode):
     yield from scan_node(root_node)
 
 
-def _group_valid_callbacks(root_node: RibbonNode) -> dict[str, list[tuple[str, str]]]:
-    """Group valid macros -> `[(label, node_type), ...]` so a shared callback yields ONE Sub."""
+def _collect_callbacks(
+    root_node: RibbonNode,
+) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str]]]:
+    """Single-pass scan returning `(grouped_valid, invalid_list)` with case-insensitive VBA dedup."""
     grouped: dict[str, list[tuple[str, str]]] = {}
+    canonical_name: dict[str, str] = {}
+    invalid: list[tuple[str, str]] = []
     for macro, label, n_type in _iter_macro_controls(root_node):
         if RE_MACRO_VALID.match(macro):
-            grouped.setdefault(macro, []).append((label, n_type))
-    return grouped
+            key = macro.lower()
+            canon = canonical_name.setdefault(key, macro)
+            grouped.setdefault(canon, []).append((label, n_type))
+        else:
+            invalid.append((macro, label))
+    return grouped, invalid
+
+
+def _callbacks_from_grouped(
+    grouped: dict[str, list[tuple[str, str]]],
+) -> list[tuple[str, str, str]]:
+    callbacks = []
+    for macro, uses in grouped.items():
+        labels = ", ".join(dict.fromkeys(label for label, _t in uses))
+        callbacks.append((macro, labels, uses[0][1]))
+    return sorted(callbacks)
 
 
 def extract_ribbon_callbacks(root_node: RibbonNode) -> list[tuple[str, str, str]]:
@@ -80,11 +78,8 @@ def extract_ribbon_callbacks(root_node: RibbonNode) -> list[tuple[str, str, str]
     Return sorted `(macro_name, display_labels, node_type)` tuples, one per unique macro.
     `node_type` is the first control (tree order) using the macro; it decides the signature.
     """
-    callbacks = []
-    for macro, uses in _group_valid_callbacks(root_node).items():
-        labels = ", ".join(dict.fromkeys(label for label, _t in uses))
-        callbacks.append((macro, labels, uses[0][1]))
-    return sorted(callbacks)
+    grouped, _invalid = _collect_callbacks(root_node)
+    return _callbacks_from_grouped(grouped)
 
 
 def _vba_string(text: str) -> str:
@@ -112,10 +107,10 @@ def _callback_stub_lines(proc_name: str, n_type: str, label: str) -> list[str]:
         )
         vba_lines.append("    ' Add your execution logic here...")
         vba_lines.append("End Sub")
-    elif n_type == "editBox":
+    elif n_type in ("editBox", "comboBox"):
         vba_lines.append(f"Sub {proc_name}(control As IRibbonControl, text As String)")
         vba_lines.append(
-            f'    MsgBox "Entered text for \'" & control.Id & "\': " & text, vbInformation, "EditBox Input"'
+            f'    MsgBox "Entered text for \'" & control.Id & "\': " & text, vbInformation, "Ribbon Input"'
         )
         vba_lines.append("    ' Add your execution logic here...")
         vba_lines.append("End Sub")
@@ -144,10 +139,11 @@ def generate_callback_stub(macro_name: str, node_type: str, label: str = "") -> 
 
 def extract_dynamic_callbacks(root_node: RibbonNode) -> list[tuple[str, str, str]]:
     """
-    Return `(attr_name, macro_name, display_label)` tuples for `onLoad` and `get*` dynamic callbacks.
+    Return `(attr_name, macro_name, display_label)` tuples for `onLoad` and `get*` dynamic callbacks,
+    deduplicated by macro name (case-insensitive, matching VBA identifier rules).
     """
     found: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen_macros: set[str] = set()
     on_load = (
         root_node.attributes.get("onLoad")
         or root_node.preserved_blocks.get("customui_attribs", {}).get("onLoad")
@@ -155,13 +151,14 @@ def extract_dynamic_callbacks(root_node: RibbonNode) -> list[tuple[str, str, str
     ).strip()
     if on_load and RE_MACRO_VALID.match(on_load):
         found.append(("onLoad", on_load, "customUI"))
-        seen.add(("onLoad", on_load))
+        seen_macros.add(on_load.lower())
 
     def scan(node: RibbonNode) -> None:
         for attr in DYNAMIC_CALLBACK_ATTRS:
             val = (node.attributes.get(attr) or "").strip()
-            if val and RE_MACRO_VALID.match(val) and (attr, val) not in seen:
-                seen.add((attr, val))
+            key = val.lower()
+            if val and RE_MACRO_VALID.match(val) and key not in seen_macros:
+                seen_macros.add(key)
                 found.append((attr, val, node.label or node.node_id))
         for child in node.children:
             scan(child)
@@ -172,19 +169,24 @@ def extract_dynamic_callbacks(root_node: RibbonNode) -> list[tuple[str, str, str
 
 def generate_dynamic_callback_stub(attr_name: str, macro_name: str, label: str = "") -> str:
     """Generate a VBA callback stub for `onLoad` or a `get*` dynamic attribute."""
-    proc_name = macro_name.rsplit(".", 1)[-1]
+    if "." in macro_name:
+        mod_hint, proc_name = macro_name.rsplit(".", 1)
+        mod_suffix = f" -> Place in module: [{mod_hint}]"
+    else:
+        proc_name = macro_name
+        mod_suffix = ""
     safe_label = _vba_string(label or proc_name)
     if attr_name == "onLoad":
         return "\n".join(
             [
                 "Public gRibbon As IRibbonUI",
                 "",
-                f"' Callback for customUI.onLoad",
+                f"' Callback for customUI.onLoad{mod_suffix}",
                 f"Sub {proc_name}(ribbon As IRibbonUI)",
                 "    Set gRibbon = ribbon",
                 "End Sub",
                 "",
-                "Sub InvalidateRibbon(Optional controlId As String = \"\")",
+                'Sub InvalidateRibbon(Optional controlId As String = "")',
                 "    If Not gRibbon Is Nothing Then",
                 "        If Len(controlId) > 0 Then",
                 "            gRibbon.InvalidateControl controlId",
@@ -203,10 +205,11 @@ def generate_dynamic_callback_stub(attr_name: str, macro_name: str, label: str =
         "getSupertip": f'"{safe_label}"',
         "getText": f'"{safe_label}"',
         "getImage": '"HappyFace"',
+        "getContent": '"<menu xmlns=""http://schemas.microsoft.com/office/2009/07/customui""></menu>"',
     }.get(attr_name, "True")
     return "\n".join(
         [
-            f"' Dynamic {attr_name} callback for [{label}]",
+            f"' Dynamic {attr_name} callback for [{label}]{mod_suffix}",
             f"Sub {proc_name}(control As IRibbonControl, ByRef returnedVal)",
             f"    returnedVal = {default_expr}",
             "End Sub",
@@ -214,90 +217,11 @@ def generate_dynamic_callback_stub(attr_name: str, macro_name: str, label: str =
     )
 
 
-def extract_all_callback_bindings(
-    root_node: RibbonNode, *, include_unassigned: bool = True
-) -> list[CallbackBinding]:
-    """
-    Return every RibbonX callback binding in tree order:
-    - `onLoad` on `<customUI>` when configured
-    - Primary action (`onAction` / `onChange`) on interactive controls (even when empty if `include_unassigned`)
-    - Every configured dynamic callback (`getEnabled`, `getVisible`, `getLabel`, `getPressed`, `getImage`, `getSupertip`, `getText`)
-    """
-    bindings: list[CallbackBinding] = []
-    on_load = (
-        root_node.attributes.get("onLoad")
-        or root_node.preserved_blocks.get("customui_attribs", {}).get("onLoad")
-        or ""
-    ).strip()
-    if on_load:
-        bindings.append(
-            CallbackBinding(
-                node=root_node,
-                attr_name="onLoad",
-                macro_name=on_load,
-                control_label="Ribbon (customUI)",
-                control_type="customUI",
-                category="dynamic",
-            )
-        )
-
-    def scan(node: RibbonNode) -> None:
-        if node.node_type != "root":
-            label = node.label or node.attributes.get("idMso") or node.node_id
-            if node.node_type in MACRO_CONTROL_TYPES:
-                primary_attr = macro_attr_key(node.node_type)
-                val = (node.attributes.get(primary_attr) or "").strip()
-                if val or include_unassigned:
-                    bindings.append(
-                        CallbackBinding(
-                            node=node,
-                            attr_name=primary_attr,
-                            macro_name=val,
-                            control_label=label,
-                            control_type=node.node_type,
-                            category="action",
-                        )
-                    )
-            for d_attr in DYNAMIC_CALLBACK_ATTRS:
-                val = (node.attributes.get(d_attr) or "").strip()
-                if val:
-                    bindings.append(
-                        CallbackBinding(
-                            node=node,
-                            attr_name=d_attr,
-                            macro_name=val,
-                            control_label=label,
-                            control_type=node.node_type,
-                            category="dynamic",
-                        )
-                    )
-        for child in node.children:
-            scan(child)
-
-    scan(root_node)
-    return bindings
-
-
-def generate_binding_stub(binding: CallbackBinding, *, macro_override: str = "") -> str:
-    """Generate a ready-to-paste or COM-insertable VBA callback stub for any `CallbackBinding`."""
-    macro = (macro_override or binding.macro_name or "").strip()
-    if not macro:
-        return ""
-    if binding.attr_name in ("onAction", "onChange"):
-        return generate_callback_stub(macro, binding.control_type, binding.control_label)
-    return generate_dynamic_callback_stub(binding.attr_name, macro, binding.control_label)
-
-
 def generate_vba_code(root_node: RibbonNode) -> str:
     """Generate a complete VBA Module snippet with IRibbonControl callback stubs."""
-    grouped = _group_valid_callbacks(root_node)
-    callbacks = extract_ribbon_callbacks(root_node)
+    grouped, invalid = _collect_callbacks(root_node)
+    callbacks = _callbacks_from_grouped(grouped)
     dyn_callbacks = extract_dynamic_callbacks(root_node)
-    invalid = [
-        (macro, label)
-        for macro, label, _t in _iter_macro_controls(root_node)
-        if not RE_MACRO_VALID.match(macro)
-    ]
 
     vba_lines = [
         "'==============================================================================",
@@ -321,7 +245,7 @@ def generate_vba_code(root_node: RibbonNode) -> str:
     if not callbacks and not dyn_callbacks:
         vba_lines.append("' [Notice]: No control has a Macro Callback assigned yet.")
         vba_lines.append(
-            "' Right-click any control -> 'Macro ▸ Assign from VBA...' or 'Generate Callback Stub...'."
+            "' Select any control in the tree and fill in its Macro field in the Property Inspector."
         )
         return "\n".join(vba_lines)
 

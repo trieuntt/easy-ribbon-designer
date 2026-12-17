@@ -1,24 +1,27 @@
 """
-pywin32 & Microsoft Office COM integration engine for reading VBA modules
-and extracting available Sub/Function procedures directly from Office files.
+Optional pywin32 & Microsoft Office COM integration engine for inspecting VBA modules,
+verifying RibbonX callback signatures, updating signatures in place, and inserting
+missing callback stubs directly into a macro-enabled Office file.
 
-Designed cleanly so future direct VBA injection/editing via VBProject COM
-can build directly on top of these COM lifecycle and parsing helpers.
+This module is intentionally self-contained and lazy-imports `pywin32` (`win32com`,
+`pythoncom`) so the core Ribbon Studio stays 100% stdlib and works cleanly if this
+module or `pywin32` is absent.
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
 import re
 
 from ..constants import RE_MACRO_VALID
+from ..models.ribbon_node import MACRO_CONTROL_TYPES, RibbonNode, macro_attr_key
 from .office_package import inspect_office_package_host
 from .vba_generator import (
     DYNAMIC_CALLBACK_ATTRS,
-    CallbackBinding,
     generate_callback_stub,
     generate_dynamic_callback_stub,
 )
-from .work_copy import is_work_copy_path, set_hidden
 
 DEFAULT_CALLBACK_MODULE = "modRibbonCallbacks"
 
@@ -53,6 +56,11 @@ _OFFICE_HOST_BY_EXT = {
 }
 
 _NON_MACRO_XML_EXTS = {".xlsx", ".xltx", ".docx", ".dotx", ".pptx", ".potx", ".ppsx"}
+
+_ICON_TYPES = frozenset({"button", "toggleButton", "menu", "gallery", "dynamicMenu"})
+_NO_DYNAMIC_BASE_TYPES = frozenset(
+    {"root", "separator", "menuSeparator", "dialogBoxLauncher", "item", "box", "buttonGroup"}
+)
 
 _RE_PROC_DECL = re.compile(
     r"^\s*(?:(Public|Private|Friend)\s+)?(?:Static\s+)?(Sub|Function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
@@ -96,6 +104,137 @@ _CONTROL_PARAM_CLAUSES: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+@dataclass(frozen=True)
+class CallbackBinding:
+    """Single RibbonX callback binding (`onAction`, `onChange`, `onLoad`, or `get*`) on a node."""
+
+    node: RibbonNode
+    attr_name: str
+    macro_name: str
+    control_label: str
+    control_type: str
+    category: str  # "action" | "dynamic"
+
+
+def allowed_dynamic_attrs_for_node(node: RibbonNode | None) -> tuple[str, ...]:
+    """Return schema-valid dynamic callback attribute names (`onLoad` / `get*`) for `node`."""
+    if node is None:
+        return ()
+    ntype = node.node_type
+    if ntype == "root":
+        return ("onLoad",)
+    if ntype == "dynamicMenu":
+        return ("getContent", "getEnabled", "getVisible", "getLabel", "getImage", "getSupertip")
+    if ntype in _NO_DYNAMIC_BASE_TYPES:
+        return ()
+    allowed: list[str] = []
+    for attr in DYNAMIC_CALLBACK_ATTRS:
+        if attr == "getContent":
+            continue
+        if attr == "getEnabled" and ntype in ("tab", "group"):
+            continue
+        if attr == "getLabel" and ntype == "splitButton":
+            continue
+        if attr == "getSupertip" and ntype in ("tab", "group", "splitButton"):
+            continue
+        if attr == "getPressed" and ntype not in ("checkBox", "toggleButton"):
+            continue
+        if attr == "getText" and ntype not in ("editBox", "comboBox"):
+            continue
+        if attr == "getImage" and ntype not in _ICON_TYPES:
+            continue
+        allowed.append(attr)
+    return tuple(allowed)
+
+
+def allowed_events_for_node(node: RibbonNode | None) -> tuple[str, ...]:
+    """Return all schema-valid callback events (`onAction`/`onChange`/`onLoad`/`get*`) for `node`."""
+    if node is None:
+        return ()
+    events: list[str] = []
+    if node.node_type in MACRO_CONTROL_TYPES:
+        events.append(macro_attr_key(node.node_type))
+    for attr in allowed_dynamic_attrs_for_node(node):
+        if attr not in events:
+            events.append(attr)
+    return tuple(events)
+
+
+def extract_all_callback_bindings(
+    root_node: RibbonNode, *, include_unassigned: bool = True
+) -> list[CallbackBinding]:
+    """
+    Return every RibbonX callback binding in tree order:
+    - `onLoad` on `<customUI>` when configured
+    - Primary action (`onAction` / `onChange`) on interactive controls (and `dynamicMenu.getContent`)
+    - Configured dynamic callbacks (`getEnabled`, `getVisible`, `getLabel`, `getPressed`,
+      `getImage`, `getSupertip`, `getText`)
+    """
+    bindings: list[CallbackBinding] = []
+    on_load = (
+        root_node.attributes.get("onLoad")
+        or root_node.preserved_blocks.get("customui_attribs", {}).get("onLoad")
+        or ""
+    ).strip()
+    if on_load:
+        bindings.append(
+            CallbackBinding(
+                node=root_node,
+                attr_name="onLoad",
+                macro_name=on_load,
+                control_label="Ribbon (customUI)",
+                control_type="customUI",
+                category="dynamic",
+            )
+        )
+
+    def scan(node: RibbonNode) -> None:
+        if node.node_type != "root":
+            label = node.label or node.attributes.get("idMso") or node.node_id
+            if node.node_type in MACRO_CONTROL_TYPES:
+                primary_attr = macro_attr_key(node.node_type)
+                val = (node.attributes.get(primary_attr) or "").strip()
+                if val or include_unassigned:
+                    bindings.append(
+                        CallbackBinding(
+                            node=node,
+                            attr_name=primary_attr,
+                            macro_name=val,
+                            control_label=label,
+                            control_type=node.node_type,
+                            category="action",
+                        )
+                    )
+            for attr in DYNAMIC_CALLBACK_ATTRS:
+                val = (node.attributes.get(attr) or "").strip()
+                if val or (include_unassigned and attr == "getContent" and node.node_type == "dynamicMenu"):
+                    bindings.append(
+                        CallbackBinding(
+                            node=node,
+                            attr_name=attr,
+                            macro_name=val,
+                            control_label=label,
+                            control_type=node.node_type,
+                            category="dynamic",
+                        )
+                    )
+        for child in node.children:
+            scan(child)
+
+    scan(root_node)
+    return bindings
+
+
+def generate_callback_stub_for_binding(binding: CallbackBinding) -> str:
+    """Generate an exact VBA callback stub for any `CallbackBinding`."""
+    macro = binding.macro_name.strip()
+    if not macro:
+        return ""
+    if binding.attr_name == "onLoad" or binding.attr_name in DYNAMIC_CALLBACK_ATTRS:
+        return generate_dynamic_callback_stub(binding.attr_name, macro, binding.control_label)
+    return generate_callback_stub(macro, binding.control_type, binding.control_label)
+
+
 def _split_vba_params(params: str) -> list[str]:
     """Split VBA parameter declaration list on commas outside quotes/nested parentheses."""
     text = params.strip()
@@ -128,7 +267,7 @@ def _split_vba_params(params: str) -> list[str]:
 
 def _normalize_callback_attr(control_type: str, callback_attr: str) -> str:
     attr = (callback_attr or "onAction").strip()
-    if attr == "onAction" and control_type == "editBox":
+    if attr == "onAction" and control_type in ("editBox", "comboBox"):
         return "onChange"
     return attr
 
@@ -140,7 +279,7 @@ def callback_signature_family(control_type: str, callback_attr: str = "onAction"
         return "onload"
     if attr in DYNAMIC_CALLBACK_ATTRS:
         return "dynamic"
-    if attr == "onChange" or control_type == "editBox":
+    if attr == "onChange" or control_type in ("editBox", "comboBox"):
         return "text"
     if control_type in ("checkBox", "toggleButton"):
         return "pressed"
@@ -149,7 +288,8 @@ def callback_signature_family(control_type: str, callback_attr: str = "onAction"
     return "button"
 
 
-def _expected_param_clause(control_type: str, callback_attr: str = "onAction") -> str:
+def expected_param_clause(control_type: str, callback_attr: str = "onAction") -> str:
+    """Human-readable RibbonX parameter clause expected for `(control_type, callback_attr)`."""
     family = callback_signature_family(control_type, callback_attr)
     if family == "onload":
         return "ribbon As IRibbonUI"
@@ -195,11 +335,6 @@ def _params_match_callback(params: str, control_type: str, callback_attr: str = 
     return True
 
 
-def _params_match_control_type(params: str, control_type: str) -> bool:
-    """Backward-compatible wrapper checking primary action signature for `control_type`."""
-    return _params_match_callback(params, control_type, "onAction")
-
-
 def _extract_decl_trailing_comment(line: str) -> str:
     """Return trailing VBA comment after the closing parenthesis of a Sub declaration, if any."""
     in_str = False
@@ -242,7 +377,7 @@ class VbaProcedureInfo:
 
     @property
     def is_assignable(self) -> bool:
-        """Can be a Ribbon callback: a Sub in a standard module (Private is made Public on assign)."""
+        """Can be a Ribbon callback: a Sub in a standard module (Private is made Public on update)."""
         return self.is_standard_module and self.kind.lower() == "sub"
 
     @property
@@ -296,80 +431,8 @@ class VbaProjectSnapshot:
         return {k for k, cnt in counts.items() if cnt > 1}
 
 
-@dataclass(frozen=True)
-class CallbackLinkReport:
-    """Cross-check summary between Ribbon XML callbacks and scanned COM VBA procedures."""
-
-    total: int
-    linked: int
-    ready: int
-    missing: tuple[str, ...] = ()
-    incompatible: tuple[str, ...] = ()
-
-
-def analyze_callback_links(
-    callbacks: list[tuple[str, str, str]],
-    snapshot: VbaProjectSnapshot | None,
-) -> CallbackLinkReport:
-    """Match Ribbon `(macro_name, label, control_type)` callbacks against scanned VBA procedures."""
-    if not callbacks or snapshot is None:
-        return CallbackLinkReport(total=len(callbacks), linked=0, ready=0)
-
-    procs = snapshot.all_procedures
-    linked = 0
-    ready = 0
-    missing: list[str] = []
-    incompatible: list[str] = []
-
-    for macro_name, _label, control_type in callbacks:
-        clean = macro_name.strip()
-        if not clean:
-            continue
-        if "." in clean:
-            mod_name, proc_name = clean.rsplit(".", 1)
-            candidates = [
-                p
-                for p in procs
-                if p.module_name.lower() == mod_name.lower() and p.name.lower() == proc_name.lower()
-            ]
-        else:
-            candidates = [p for p in procs if p.name.lower() == clean.lower()]
-
-        if not candidates:
-            missing.append(clean)
-            continue
-
-        linked += 1
-        candidates.sort(
-            key=lambda p: (
-                not p.is_standard_module,
-                p.visibility.lower() == "private",
-                p.kind.lower() != "sub",
-                not _params_match_control_type(p.params, control_type),
-            )
-        )
-        best = candidates[0]
-        if (
-            best.is_standard_module
-            and best.visibility.lower() != "private"
-            and best.kind.lower() == "sub"
-            and _params_match_control_type(best.params, control_type)
-        ):
-            ready += 1
-        else:
-            incompatible.append(clean)
-
-    return CallbackLinkReport(
-        total=len(callbacks),
-        linked=linked,
-        ready=ready,
-        missing=tuple(missing),
-        incompatible=tuple(incompatible),
-    )
-
-
 def _strip_inline_comment(line: str) -> str:
-    """Strip VBA `'` comments outside string literals."""
+    """Strip trailing VBA `'` comments outside string literals."""
     in_str = False
     i = 0
     while i < len(line):
@@ -431,7 +494,6 @@ def parse_vba_procedures(
     raw_lines = source_code.splitlines()
     logical_lines = _collapse_logical_lines(raw_lines)
     procedures: list[VbaProcedureInfo] = []
-
     active_proc: dict | None = None
 
     for l_idx, (line_no, line_text) in enumerate(logical_lines):
@@ -449,8 +511,6 @@ def parse_vba_procedures(
                 name = match.group(3)
                 open_paren = clean_line.find("(", match.start(3))
                 params = _extract_paren_content(clean_line, open_paren) if open_paren >= 0 else ""
-
-                # Determine original end line covering multi-line declaration
                 next_start = (
                     logical_lines[l_idx + 1][0] - 1
                     if (l_idx + 1) < len(logical_lines)
@@ -489,7 +549,6 @@ def parse_vba_procedures(
                 )
                 active_proc = None
 
-    # Handle truncated declaration cleanly if missing End Sub
     if active_proc is not None:
         end_line = len(raw_lines)
         snippet = "\n".join(raw_lines[active_proc["start_line"] - 1 : end_line])
@@ -514,7 +573,7 @@ def parse_vba_procedures(
 def _resolve_office_host(file_path: str) -> tuple[str, str]:
     """
     Resolve `(host_app, com_prog_id)` using internal OpenXML ZIP structure first,
-    then falling back to the file extension for binary formats or non-ZIP stubs.
+    falling back to file extension for binary formats or non-ZIP stubs.
     """
     struct_host, is_macro_enabled = inspect_office_package_host(file_path)
     ext = os.path.splitext(file_path)[1].lower()
@@ -539,6 +598,17 @@ def _resolve_office_host(file_path: str) -> tuple[str, str]:
 
 def _norm_path(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
+
+
+def _import_win32com():
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as exc:
+        raise VbaComError(
+            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
+        ) from exc
+    return pythoncom, win32com.client
 
 
 def _find_open_document(win32_client, host_app: str, prog_id: str, abs_path: str):
@@ -570,13 +640,32 @@ def _find_open_document(win32_client, host_app: str, prog_id: str, abs_path: str
 
 
 @dataclass
+class VbaSignatureUpdatePlan:
+    """Dry-run analysis & diff preview before modifying a VBA Sub signature via COM."""
+
+    can_update: bool
+    already_compatible: bool
+    reason: str
+    module_name: str
+    procedure_name: str
+    control_type: str
+    start_line: int
+    decl_end_line: int
+    old_declaration: str
+    new_declaration: str
+    has_custom_params_warning: bool = False
+    visibility_changed: bool = False
+    callback_attr: str = "onAction"
+
+
+@dataclass
 class CallbackStatusItem:
     """Live evaluation of a single `CallbackBinding` against the scanned VBA snapshot."""
 
     binding: CallbackBinding
     status: str  # "unassigned" | "invalid" | "unscanned" | "missing" | "sig_mismatch" | "ready"
     matched_proc: VbaProcedureInfo | None = None
-    update_plan: "VbaSignatureUpdatePlan | None" = None
+    update_plan: VbaSignatureUpdatePlan | None = None
     conflict_note: str = ""
 
 
@@ -671,10 +760,7 @@ def analyze_all_callbacks(
             source_code=mod_src.get(proc.module_name.lower(), ""),
             callback_attr=binding.attr_name,
         )
-        if plan.already_compatible and not conflict_note:
-            status = "ready"
-        else:
-            status = "sig_mismatch"
+        status = "ready" if (plan.already_compatible and not conflict_note) else "sig_mismatch"
         items.append(
             CallbackStatusItem(
                 binding=binding,
@@ -689,37 +775,15 @@ def analyze_all_callbacks(
 
 
 @dataclass
-class VbaSignatureUpdatePlan:
-    """Dry-run analysis & diff preview before modifying a VBA Sub signature via COM."""
-
-    can_update: bool
-    already_compatible: bool
-    reason: str
-    module_name: str
-    procedure_name: str
-    control_type: str
-    start_line: int
-    decl_end_line: int
-    old_declaration: str
-    new_declaration: str
-    has_custom_params_warning: bool = False
-    visibility_changed: bool = False
-    callback_attr: str = "onAction"
-
-
-@dataclass
 class VbaSignatureUpdateResult:
-    """
-    Outcome of a COM VBA Sub signature update applied to the studio working copy
-    (the original Office file is never modified).
-    """
+    """Outcome of a direct COM VBA Sub signature update saved into the Office file."""
 
     snapshot: VbaProjectSnapshot
     module_name: str
     procedure_name: str
     old_declaration: str
     new_declaration: str
-    saved_to_disk: bool  # True when the declaration was changed and saved into the working copy
+    saved_to_disk: bool
 
 
 @dataclass(frozen=True)
@@ -737,7 +801,7 @@ class VbaSyncOperation:
 
 @dataclass
 class VbaBatchSyncResult:
-    """Summary returned after a single-session COM batch sync into the working copy."""
+    """Summary returned after a single-session COM batch sync saved directly into the file."""
 
     snapshot: VbaProjectSnapshot
     updated: tuple[str, ...] = ()
@@ -834,10 +898,9 @@ def plan_vba_signature_update(
         has_custom_warning = False
     else:
         if family == "button" and not proc.params.strip():
-            # Keep `Call Macro()` / Sheet button callers working cleanly without errors
             param_clause = "Optional control As IRibbonControl"
         else:
-            param_clause = _expected_param_clause(control_type, eff_attr)
+            param_clause = expected_param_clause(control_type, eff_attr)
         has_custom_warning = bool(proc.params.strip()) and not proc.is_ribbon_callback
 
     new_declaration = f"{indent}Public Sub {proc.name}({param_clause}){trailing}"
@@ -864,7 +927,6 @@ def _open_hidden_document(
     """Spawn an isolated hidden Office COM instance and open `abs_path` safely."""
     app = win32_client.DispatchEx(prog_id)
     try:
-        # msoAutomationSecurityForceDisable = 3 prevents Auto_Open / Workbook_Open popups
         app.AutomationSecurity = 3
     except Exception:
         pass
@@ -882,7 +944,6 @@ def _open_hidden_document(
             pass
         doc = app.Documents.Open(FileName=abs_path, ReadOnly=read_only, Visible=False)
     else:
-        # Note: PowerPoint forbids setting app.Visible = False; use WithWindow=False instead
         try:
             app.DisplayAlerts = 1
         except Exception:
@@ -903,7 +964,7 @@ def _translate_vbproject_error(exc: Exception) -> VbaComError:
     ):
         return VbaTrustAccessError(
             "Office blocked programmatic access to the VBA Project.\n\n"
-            "To allow reading VBA macros via COM:\n"
+            "To allow reading/updating VBA macros via COM:\n"
             "1. Open Excel / Word / PowerPoint\n"
             "2. Go to File -> Options -> Trust Center -> Trust Center Settings...\n"
             "3. Select 'Macro Settings'\n"
@@ -919,8 +980,7 @@ def _translate_vbproject_error(exc: Exception) -> VbaComError:
 def _get_unlocked_vb_components(doc):
     try:
         vb_project = doc.VBProject
-        protection = getattr(vb_project, "Protection", 0)
-        if protection == 1:
+        if getattr(vb_project, "Protection", 0) == 1:
             raise VbaProtectedError(
                 "The VBA Project in this document is password-protected (locked)."
             )
@@ -935,17 +995,15 @@ def _extract_snapshot_from_doc(
     doc, abs_path: str, host_app: str, opened_from_active: bool
 ) -> VbaProjectSnapshot:
     components = _get_unlocked_vb_components(doc)
-    comp_count = int(components.Count)
     modules: list[VbaModuleInfo] = []
-    for idx in range(1, comp_count + 1):
+    count = int(components.Count)
+    for idx in range(1, count + 1):
         comp = components.Item(idx)
         mod_name = str(comp.Name)
         mod_type = int(comp.Type)
-
         code_mod = comp.CodeModule
         line_count = int(code_mod.CountOfLines)
         src = str(code_mod.Lines(1, line_count)) if line_count > 0 else ""
-
         procs = parse_vba_procedures(src, module_name=mod_name, module_type=mod_type)
         modules.append(
             VbaModuleInfo(
@@ -992,14 +1050,7 @@ def read_vba_project_com(file_path: str) -> VbaProjectSnapshot:
 
     abs_path = os.path.abspath(file_path)
     host_app, prog_id = _resolve_office_host(abs_path)
-
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError as exc:
-        raise VbaComError(
-            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
-        ) from exc
+    pythoncom, win32_client = _import_win32com()
 
     pythoncom.CoInitialize()
     app = None
@@ -1007,10 +1058,10 @@ def read_vba_project_com(file_path: str) -> VbaProjectSnapshot:
     opened_by_us = False
 
     try:
-        app, doc = _find_open_document(win32com.client, host_app, prog_id, abs_path)
+        app, doc = _find_open_document(win32_client, host_app, prog_id, abs_path)
         if doc is None:
             app, doc = _open_hidden_document(
-                win32com.client, host_app, prog_id, abs_path, read_only=True
+                win32_client, host_app, prog_id, abs_path, read_only=True
             )
             opened_by_us = True
 
@@ -1031,26 +1082,67 @@ def read_vba_project_com(file_path: str) -> VbaProjectSnapshot:
 
 def office_doc_has_unsaved_changes(file_path: str) -> bool:
     """
-    Best-effort: True when `file_path` is open in a running Office instance with unsaved
-    changes. Returns False when pywin32 / Office is unavailable or the file is not open.
+    Return True when `file_path` is open in a running Office instance with unsaved changes.
     """
     try:
         host_app, prog_id = _resolve_office_host(file_path)
-        import pythoncom
-        import win32com.client
-    except (VbaComError, ImportError):
+        pythoncom, win32_client = _import_win32com()
+    except VbaComError:
         return False
 
     pythoncom.CoInitialize()
     try:
         _app, doc = _find_open_document(
-            win32com.client, host_app, prog_id, os.path.abspath(file_path)
+            win32_client, host_app, prog_id, os.path.abspath(file_path)
         )
         return doc is not None and not getattr(doc, "Saved", True)
     except Exception:
         return False
     finally:
         pythoncom.CoUninitialize()
+
+
+def _ensure_not_open_for_direct_write(win32_client, host_app: str, prog_id: str, abs_path: str) -> None:
+    _app, open_doc = _find_open_document(win32_client, host_app, prog_id, abs_path)
+    if open_doc is not None:
+        raise VbaComError(
+            f"'{os.path.basename(abs_path)}' is currently open in Microsoft Office.\n"
+            "Please close the file in Office before modifying its VBA code directly."
+        )
+
+
+def _find_vb_component(components, module_name: str):
+    target_lower = module_name.lower()
+    count = int(components.Count)
+    for idx in range(1, count + 1):
+        c = components.Item(idx)
+        if str(c.Name).lower() == target_lower:
+            return c
+    return None
+
+
+def _build_operation_stub(op: VbaSyncOperation, existing_src: str) -> str:
+    if op.stub_code.strip():
+        stub = op.stub_code.strip()
+    elif op.callback_attr == "onLoad" or op.callback_attr in DYNAMIC_CALLBACK_ATTRS:
+        stub = generate_dynamic_callback_stub(
+            op.callback_attr, op.procedure_name, op.control_label or op.procedure_name
+        )
+    else:
+        stub = generate_callback_stub(
+            op.procedure_name, op.control_type, op.control_label or op.procedure_name
+        )
+
+    if op.callback_attr == "onLoad" and re.search(
+        r"^\s*(?:Public|Dim|Private)\s+gRibbon\b", existing_src, re.IGNORECASE | re.MULTILINE
+    ):
+        lines = stub.splitlines()
+        if lines and lines[0].strip().lower().startswith("public gribbon"):
+            lines = lines[1:]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            stub = "\n".join(lines)
+    return stub
 
 
 def update_vba_procedure_signature_com(
@@ -1062,60 +1154,45 @@ def update_vba_procedure_signature_com(
     callback_attr: str = "onAction",
 ) -> VbaSignatureUpdateResult:
     """
-    Update a VBA Sub's declaration IN PLACE inside the studio working copy (`.~erd_<name>`)
+    Update a VBA Sub's declaration IN PLACE directly inside `file_path` via Office COM
     so its signature satisfies RibbonX callbacks (`onAction`, `onChange`, `onLoad`, `get*`).
     """
     if not file_path or not os.path.exists(file_path):
         raise FileNotFoundError(f"Office file not found:\n{file_path}")
-    if not is_work_copy_path(file_path):
-        raise ValueError(
-            "VBA edits only run on the studio working copy - the original file is never modified."
-        )
 
     abs_path = os.path.abspath(file_path)
     host_app, prog_id = _resolve_office_host(abs_path)
-
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError as exc:
-        raise VbaComError(
-            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
-        ) from exc
+    pythoncom, win32_client = _import_win32com()
 
     pythoncom.CoInitialize()
-    # Office may refuse to save over a hidden file: unhide during the edit, re-hide afterwards.
-    set_hidden(abs_path, False)
     app = None
     doc = None
     try:
+        _ensure_not_open_for_direct_write(win32_client, host_app, prog_id, abs_path)
         app, doc = _open_hidden_document(
-            win32com.client, host_app, prog_id, abs_path, read_only=False
+            win32_client, host_app, prog_id, abs_path, read_only=False
         )
 
         if getattr(doc, "ReadOnly", False):
             raise VbaComError(
-                "Cannot update VBA code because the working copy opened Read-Only.\n"
-                "Please check write access to the document folder."
+                f"Cannot update VBA code because '{os.path.basename(abs_path)}' opened Read-Only."
             )
 
         components = _get_unlocked_vb_components(doc)
-        target_comp = _find_vb_component(components, module_name)
-        if target_comp is None:
+        comp = _find_vb_component(components, module_name)
+        if comp is None:
             raise VbaComError(f"VBA module '{module_name}' was not found in the document.")
 
-        code_mod = target_comp.CodeModule
+        code_mod = comp.CodeModule
         line_count = int(code_mod.CountOfLines)
         live_src = str(code_mod.Lines(1, line_count)) if line_count > 0 else ""
         live_procs = parse_vba_procedures(
-            live_src, module_name=str(target_comp.Name), module_type=int(target_comp.Type)
+            live_src, module_name=str(comp.Name), module_type=int(comp.Type)
         )
-
-        proc_key = procedure_name.strip().lower()
-        live_proc = next((p for p in live_procs if p.name.lower() == proc_key), None)
+        live_proc = next((p for p in live_procs if p.name.lower() == procedure_name.lower()), None)
         if live_proc is None:
             raise VbaComError(
-                f"Sub '{procedure_name}' was not found in module '{target_comp.Name}'."
+                f"Procedure '{procedure_name}' was not found in module '{comp.Name}'."
             )
 
         plan = plan_vba_signature_update(
@@ -1127,7 +1204,7 @@ def update_vba_procedure_signature_com(
         if not plan.can_update:
             raise VbaComError(plan.reason)
 
-        saved_to_disk = False
+        saved = False
         if not plan.already_compatible:
             line_span = max(1, plan.decl_end_line - plan.start_line + 1)
             if line_span == 1:
@@ -1136,7 +1213,7 @@ def update_vba_procedure_signature_com(
                 code_mod.DeleteLines(plan.start_line, line_span)
                 code_mod.InsertLines(plan.start_line, plan.new_declaration)
             doc.Save()
-            saved_to_disk = True
+            saved = True
 
         snapshot = _extract_snapshot_from_doc(doc, abs_path, host_app, opened_from_active=False)
         return VbaSignatureUpdateResult(
@@ -1145,65 +1222,17 @@ def update_vba_procedure_signature_com(
             procedure_name=plan.procedure_name,
             old_declaration=plan.old_declaration,
             new_declaration=plan.new_declaration,
-            saved_to_disk=saved_to_disk,
+            saved_to_disk=saved,
         )
     except VbaComError:
         raise
     except Exception as exc:
-        raise VbaComError(f"COM error updating Office VBA procedure:\n{str(exc)}") from exc
+        raise VbaComError(f"COM error updating VBA signature:\n{str(exc)}") from exc
     finally:
         _close_office_doc_safely(app, doc, host_app)
         doc = None
         app = None
-        set_hidden(abs_path, True)
         pythoncom.CoUninitialize()
-
-
-def _find_vb_component(components, module_name: str):
-    mod_key = (module_name or "").strip().lower()
-    if not mod_key:
-        return None
-    for idx in range(1, int(components.Count) + 1):
-        comp = components.Item(idx)
-        if str(comp.Name).lower() == mod_key:
-            return comp
-    return None
-
-
-def _build_operation_stub(op: VbaSyncOperation, existing_src: str) -> str:
-    if op.stub_code.strip():
-        stub = op.stub_code.strip()
-    elif op.callback_attr in ("onAction", "onChange"):
-        stub = generate_callback_stub(
-            op.procedure_name, op.control_type, op.control_label or op.procedure_name
-        )
-    else:
-        stub = generate_dynamic_callback_stub(
-            op.callback_attr, op.procedure_name, op.control_label or op.procedure_name
-        )
-
-    if op.callback_attr == "onLoad" and existing_src:
-        low_src = existing_src.lower()
-        lines = stub.splitlines()
-        cleaned: list[str] = []
-        skip_invalidate = False
-        for ln in lines:
-            low_ln = ln.strip().lower()
-            if low_ln.startswith("public gribbon as iribbonui") and "gribbon" in low_src:
-                continue
-            if low_ln.startswith("sub invalidateribbon(") and "sub invalidateribbon(" in low_src:
-                skip_invalidate = True
-                continue
-            if skip_invalidate:
-                if low_ln == "end sub":
-                    skip_invalidate = False
-                continue
-            cleaned.append(ln)
-        stub = "\n".join(cleaned).strip()
-
-    # Ensure Public Sub for clear module visibility
-    stub = re.sub(r"(?m)^Sub\s+", "Public Sub ", stub)
-    return stub
 
 
 def sync_vba_callbacks_com(
@@ -1211,54 +1240,45 @@ def sync_vba_callbacks_com(
     operations: list[VbaSyncOperation],
 ) -> VbaBatchSyncResult:
     """
-    Execute a batch of `update_signature` and `insert_sub` operations inside ONE isolated
-    hidden Office COM session on the studio working copy (`.~erd_<name>`), saving once.
+    Execute signature updates and missing Sub insertions directly in `file_path`
+    inside a single hidden Office COM session.
     """
     if not file_path or not os.path.exists(file_path):
         raise FileNotFoundError(f"Office file not found:\n{file_path}")
-    if not is_work_copy_path(file_path):
-        raise ValueError(
-            "VBA edits only run on the studio working copy - the original file is never modified."
-        )
+    if not operations:
+        return VbaBatchSyncResult(snapshot=read_vba_project_com(file_path), saved_to_disk=False)
 
     abs_path = os.path.abspath(file_path)
     host_app, prog_id = _resolve_office_host(abs_path)
-
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError as exc:
-        raise VbaComError(
-            "Library 'pywin32' is not installed.\nInstall it with: pip install pywin32"
-        ) from exc
+    pythoncom, win32_client = _import_win32com()
 
     pythoncom.CoInitialize()
-    set_hidden(abs_path, False)
     app = None
     doc = None
-    updated: list[str] = []
-    inserted: list[str] = []
-    created_modules: list[str] = []
-    skipped: list[str] = []
-    changed = False
-
     try:
+        _ensure_not_open_for_direct_write(win32_client, host_app, prog_id, abs_path)
         app, doc = _open_hidden_document(
-            win32com.client, host_app, prog_id, abs_path, read_only=False
+            win32_client, host_app, prog_id, abs_path, read_only=False
         )
         if getattr(doc, "ReadOnly", False):
             raise VbaComError(
-                "Cannot update VBA code because the working copy opened Read-Only.\n"
-                "Please check write access to the document folder."
+                f"Cannot sync VBA code because '{os.path.basename(abs_path)}' opened Read-Only."
             )
 
         components = _get_unlocked_vb_components(doc)
+        updated: list[str] = []
+        inserted: list[str] = []
+        created_modules: list[str] = []
+        skipped: list[str] = []
+        changed = False
 
         for op in operations:
             mod_name = (op.module_name or DEFAULT_CALLBACK_MODULE).strip()
-            proc_name = op.procedure_name.rsplit(".", 1)[-1].strip()
-            if not proc_name:
-                continue
+            proc_name = op.procedure_name.strip()
+            if "." in proc_name:
+                hint_mod, proc_name = proc_name.rsplit(".", 1)
+                if hint_mod and op.action == "insert_sub":
+                    mod_name = hint_mod
 
             if op.action == "update_signature":
                 comp = _find_vb_component(components, mod_name)
@@ -1317,11 +1337,12 @@ def sync_vba_callbacks_com(
                     continue
 
                 stub = _build_operation_stub(op, live_src)
+                crlf_stub = stub.replace("\r\n", "\n").replace("\n", "\r\n")
                 if is_new_mod and not live_src.strip():
-                    payload = f"Option Explicit\r\n\r\n{stub.replace(chr(10), chr(13) + chr(10))}\r\n"
+                    payload = f"Option Explicit\r\n\r\n{crlf_stub}\r\n"
                 else:
                     prefix = "\r\n\r\n" if live_src.strip() else ""
-                    payload = f"{prefix}{stub.replace(chr(10), chr(13) + chr(10))}\r\n"
+                    payload = f"{prefix}{crlf_stub}\r\n"
                 code_mod.AddFromString(payload)
                 inserted.append(f"{comp.Name}.{proc_name}")
                 changed = True
@@ -1346,7 +1367,6 @@ def sync_vba_callbacks_com(
         _close_office_doc_safely(app, doc, host_app)
         doc = None
         app = None
-        set_hidden(abs_path, True)
         pythoncom.CoUninitialize()
 
 
@@ -1375,18 +1395,3 @@ def insert_vba_stub_com(
             )
         ],
     )
-
-
-def launch_document_in_office(file_path: str) -> None:
-    """Open `file_path` in its associated Microsoft Office application for live Ribbon testing."""
-    if not file_path or not os.path.exists(file_path):
-        raise FileNotFoundError(f"Office file not found:\n{file_path}")
-    abs_path = os.path.abspath(file_path)
-    if hasattr(os, "startfile"):
-        os.startfile(abs_path)
-    else:
-        import subprocess
-        import sys
-
-        cmd = "open" if sys.platform == "darwin" else "xdg-open"
-        subprocess.Popen([cmd, abs_path])

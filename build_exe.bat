@@ -37,7 +37,7 @@ if not defined PY_EXE (
 
 REM 4. Thu duong dan mac dinh Python cua nguoi dung (an toan voi khoang trang)
 if not defined PY_EXE (
-    for %%V in (Python313 Python312 Python311) do (
+    for %%V in (Python314 Python313 Python312 Python311 Python310) do (
         if not defined PY_EXE if exist "%LocalAppData%\Programs\Python\%%V\python.exe" (
             set "PY_EXE=%LocalAppData%\Programs\Python\%%V\python.exe"
         )

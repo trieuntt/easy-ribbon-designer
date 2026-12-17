@@ -63,8 +63,9 @@ def _remove_tree_safe(path: Path, retries: int = 5) -> None:
     """Remove a directory tree (clearing read-only bits & retrying if locked)."""
     if not path.exists():
         return
+    rm_kwargs = {"onexc": _force_writable} if sys.version_info >= (3, 12) else {"onerror": _force_writable}
     for _ in range(retries):
-        shutil.rmtree(path, onerror=_force_writable)
+        shutil.rmtree(path, **rm_kwargs)
         if not path.exists():
             return
         time.sleep(0.5)
@@ -196,6 +197,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         if not ICON_ICO.exists():
+            if args.check:
+                log(f"    [!] Chua co {ICON_ICO} (chay `python make_icon.py` truoc khi build).")
+                return 1
             log("    [*] Chua co assets/app.ico -> dang chay make_icon.py...")
             if _run_logged([sys.executable, str(MAKE_ICON_PY)], log_fp, log) != 0:
                 log("    [!] Khong the tao file icon. Vui long kiem tra make_icon.py!")
@@ -205,9 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         # ------------------------------------------------------------------
         # Buoc 2/5: Kiem tra thu vien build va runtime
         # ------------------------------------------------------------------
-        t0 = step_banner(2, 5, "Kiem tra thu vien build (Nuitka, Zstandard) & runtime (Tkinter, Pillow, pywin32)...")
+        t0 = step_banner(2, 5, "Kiem tra thu vien build (Nuitka, Zstandard) & runtime (Tkinter)...")
         missing = []
-        has_pywin32 = False
         try:
             from nuitka.Version import getNuitkaVersion
             log(f"    [+] Nuitka    : v{getNuitkaVersion()}")
@@ -226,25 +229,10 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             missing.append("tkinter")
 
-        try:
-            import PIL
-            log(f"    [+] Pillow    : v{PIL.__version__}")
-        except ImportError:
-            missing.append("Pillow")
-
-        try:
-            import pythoncom  # noqa: F401
-            import pywintypes  # noqa: F401
-            import win32com.client  # noqa: F401
-            has_pywin32 = True
-            log("    [+] pywin32   : san sang (ho tro VBA COM)")
-        except ImportError:
-            log("    [!] Canh bao: chua co pywin32 - tinh nang Scan/Cap nhat VBA COM se khong hoat dong trong EXE.")
-
         if missing:
             log(f"    [!] Thieu thu vien bat buoc: {', '.join(missing)}")
             log("    [!] Hay cai dat bang lenh:")
-            log(f'        "{sys.executable}" -m pip install -r requirements-build.txt')
+            log(f'        "{sys.executable}" -m pip install {" ".join(missing)}')
             return 1
 
         if not _check_target_writable(target_exe):
@@ -263,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
             f"--include-data-dir={ASSETS_DIR}=assets",
             "--include-package=ribbon_studio",
             "--enable-plugin=tk-inter",
+            "--nofollow-import-to=PIL",
+            "--nofollow-import-to=win32com",
             "--nofollow-import-to=PyQt5",
             "--nofollow-import-to=customtkinter",
             "--nofollow-import-to=numpy",
@@ -275,16 +265,12 @@ def main(argv: list[str] | None = None) -> int:
             f"--output-dir={BUILD_WORK_DIR}",
             "--output-filename=OfficeRibbonStudio.exe",
         ]
-        if has_pywin32:
-            # pywin32 modules are imported lazily inside vba_com.py
-            cmd.extend([
-                "--include-module=pythoncom",
-                "--include-module=pywintypes",
-                "--include-package=win32com.client",
-            ])
         cmd.append(str(APP_PY))
 
         if args.check:
+            log()
+            log("[*] Lenh Nuitka se thuc thi:")
+            log("    " + subprocess.list2cmdline(cmd))
             log()
             log("[OK] Moi truong san sang de build (--check).")
             return 0

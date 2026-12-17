@@ -4,7 +4,6 @@ with lossless preservation of advanced customUI14 schema blocks.
 """
 
 import xml.etree.ElementTree as ET
-from xml.dom import minidom
 
 from ..constants import OFFICE_2007_NS, OFFICE_2010_NS
 from ..models.ribbon_node import RibbonNode
@@ -12,6 +11,8 @@ from ..models.ribbon_node import RibbonNode
 _CUSTOMUI_NAMESPACES = (OFFICE_2007_NS, OFFICE_2010_NS)
 # Compartments whose descendant <tab>/<tabs> elements are NOT part of the visual tree.
 _NON_VISUAL_COMPARTMENTS = ("commands", "qat", "contextualTabs", "backstage")
+_NO_LABEL_TAGS = ("separator", "menuSeparator", "splitButton", "box", "buttonGroup", "dialogBoxLauncher")
+_XML_HEADER = '<?xml version="1.0" encoding="UTF-8"?>'
 
 
 def strip_xml_namespace(tag: str) -> str:
@@ -27,9 +28,10 @@ def _parse_xml_with_comments(xml_text: str) -> ET.Element:
     return ET.fromstring(xml_text, parser=parser)
 
 
-def _collect_prefixed_namespaces(xml_content: str) -> dict[str, str]:
-    """Return `prefix -> uri` declarations (e.g. `xmlns:x` used by idQ) that ElementTree drops."""
-    found: dict[str, str] = {}
+def _collect_all_namespaces(xml_content: str) -> tuple[str, dict[str, str]]:
+    """Return `(default_ns, prefixed_ns_map)` declared in `xml_content`."""
+    default_ns = ""
+    prefixed: dict[str, str] = {}
     parser = ET.XMLPullParser(events=("start-ns",))
     try:
         parser.feed(xml_content)
@@ -37,9 +39,17 @@ def _collect_prefixed_namespaces(xml_content: str) -> dict[str, str]:
     except ET.ParseError:
         pass
     for _event, (prefix, uri) in parser.read_events():
-        if prefix and uri not in _CUSTOMUI_NAMESPACES:
-            found.setdefault(prefix, uri)
-    return found
+        if not prefix and not default_ns:
+            default_ns = uri
+        elif prefix:
+            prefixed.setdefault(prefix, uri)
+    return default_ns, prefixed
+
+
+def _collect_prefixed_namespaces(xml_content: str) -> dict[str, str]:
+    """Return `prefix -> uri` declarations (e.g. `xmlns:x` used by idQ) that ElementTree drops."""
+    _default_ns, prefixed = _collect_all_namespaces(xml_content)
+    return {p: u for p, u in prefixed.items() if u not in _CUSTOMUI_NAMESPACES}
 
 
 def _retarget_customui_namespace(elem: ET.Element, namespace: str) -> None:
@@ -52,23 +62,38 @@ def _retarget_customui_namespace(elem: ET.Element, namespace: str) -> None:
 
 
 def format_xml_string(xml_input: str | bytes) -> str:
-    """Pretty-print XML with 4-space indentation and no blank lines."""
-    raw = xml_input.encode("utf-8") if isinstance(xml_input, str) else xml_input
-    parsed = minidom.parseString(raw)
-    pretty = parsed.toprettyxml(indent="    ", encoding="UTF-8").decode("utf-8")
-    return "\n".join(line for line in pretty.splitlines() if line.strip())
+    """Pretty-print XML with 4-space indentation, preserving comments and namespaces."""
+    text = xml_input.decode("utf-8-sig") if isinstance(xml_input, bytes) else xml_input.lstrip("\ufeff")
+    root = _parse_xml_with_comments(text)
+    default_ns, prefixed = _collect_all_namespaces(text)
+    if default_ns:
+        ET.register_namespace("", default_ns)
+    used_uris: set[str] = set()
+    for el in root.iter():
+        if isinstance(el.tag, str) and el.tag.startswith("{"):
+            used_uris.add(el.tag[1:].split("}", 1)[0])
+        for k in el.attrib:
+            if k.startswith("{"):
+                used_uris.add(k[1:].split("}", 1)[0])
+    for prefix, uri in prefixed.items():
+        if uri in used_uris:
+            ET.register_namespace(prefix, uri)
+        else:
+            root.set(f"xmlns:{prefix}", uri)
+    ET.indent(root, space="    ")
+    return f"{_XML_HEADER}\n{ET.tostring(root, encoding='unicode')}"
 
 
 def _append_preserved_block(
     parent_elem: ET.Element, xml_snippet: str | None, namespace: str
 ) -> None:
-    """Safely parse and append a preserved XML block string to a parent element."""
+    """Parse and append a preserved XML block string to a parent element."""
     if not xml_snippet:
         return
     try:
         block = _parse_xml_with_comments(xml_snippet)
-    except Exception:
-        return
+    except ET.ParseError as exc:
+        raise ValueError(f"Corrupt preserved XML block: {exc}") from exc
     _retarget_customui_namespace(block, namespace)
     parent_elem.append(block)
 
@@ -104,9 +129,6 @@ def model_to_xml(root_node: RibbonNode, namespace: str = OFFICE_2010_NS) -> str:
     pb = getattr(root_node, "preserved_blocks", {})
     _copy_clean_attribs(pb.get("customui_attribs", {}), root.attrib)
     _copy_clean_attribs(root_node.attributes, root.attrib)
-    # Re-declare prefixes such as `xmlns:x` referenced by idQ="x:..." values.
-    for prefix, uri in pb.get("namespaces", {}).items():
-        root.set(f"xmlns:{prefix}", uri)
 
     _append_comments(root, pb.get("customui_leading_comments"))
     _append_preserved_block(root, pb.get("documentation"), namespace)
@@ -122,8 +144,8 @@ def model_to_xml(root_node: RibbonNode, namespace: str = OFFICE_2010_NS) -> str:
     # 2.1. [VÙNG 2.1]: <qat> (MUST precede <tabs>)
     _append_preserved_block(ribbon, pb.get("qat"), namespace)
 
-    # 2.2. [VÙNG 2.2]: <tabs> (Visual Tree Controls)
-    tabs = ET.SubElement(ribbon, "tabs")
+    # 2.2. [VÙNG 2.2]: <tabs> (Visual Tree Controls — customUI14.xsd requires >= 1 <tab>)
+    tab_nodes = [n for n in root_node.children if n.node_type == "tab"]
 
     def identity_attribs(node: RibbonNode) -> dict[str, str]:
         if node.node_type == "dialogBoxLauncher":
@@ -134,57 +156,74 @@ def model_to_xml(root_node: RibbonNode, namespace: str = OFFICE_2010_NS) -> str:
             return {"idQ": str(node.attributes["idQ"])}
         return {"id": str(node.node_id)}
 
-    def static_label_allowed(node: RibbonNode) -> bool:
-        # `label` and `getLabel` are mutually exclusive in the customUI schema.
-        return bool(node.label) and "getLabel" not in node.attributes
+    def static_label_allowed(node: RibbonNode, parent_type: str = "") -> bool:
+        # `label` is forbidden with `getLabel`, on built-in `idMso` nodes, on non-label tags,
+        # and on a <menu> child of <splitButton>.
+        if not node.label or "getLabel" in node.attributes or "idMso" in node.attributes:
+            return False
+        if node.node_type in _NO_LABEL_TAGS:
+            return False
+        if node.node_type == "menu" and parent_type == "splitButton":
+            return False
+        return True
 
-    def serialize_control(node: RibbonNode, parent_elem: ET.Element) -> None:
+    def serialize_control(node: RibbonNode, parent_elem: ET.Element, parent_type: str) -> None:
         _append_comments(parent_elem, node.attributes.get("_leading_comments"))
         tag_name = node.node_type
         attribs = identity_attribs(node)
 
-        if static_label_allowed(node) and tag_name not in ("separator", "menuSeparator"):
+        if static_label_allowed(node, parent_type):
             attribs["label"] = node.label
 
         for k, v in node.attributes.items():
-            if k not in ("idMso", "idQ") and not k.startswith("_") and v is not None and v != "":
+            if (
+                k not in ("idMso", "idQ", "label")
+                and not k.startswith("{")
+                and not k.startswith("_")
+                and v is not None
+                and v != ""
+            ):
                 attribs[k] = str(v)
 
         elem = ET.SubElement(parent_elem, tag_name, attribs)
         for doc_snip in node.attributes.get("_documentation", ()):
             _append_preserved_block(elem, doc_snip, namespace)
         for child in node.children:
-            serialize_control(child, elem)
+            serialize_control(child, elem, tag_name)
         _append_comments(elem, node.attributes.get("_trailing_comments"))
 
-    for tab_node in root_node.children:
-        if tab_node.node_type != "tab":
-            continue
-        _append_comments(tabs, tab_node.attributes.get("_leading_comments"))
-        tab_attribs = identity_attribs(tab_node)
-        if static_label_allowed(tab_node) and "idMso" not in tab_node.attributes:
-            tab_attribs["label"] = str(tab_node.label)
+    if tab_nodes:
+        tabs = ET.SubElement(ribbon, "tabs")
+        for tab_node in tab_nodes:
+            _append_comments(tabs, tab_node.attributes.get("_leading_comments"))
+            tab_attribs = identity_attribs(tab_node)
+            if static_label_allowed(tab_node, "tabs"):
+                tab_attribs["label"] = str(tab_node.label)
 
-        _copy_clean_attribs(tab_node.attributes, tab_attribs, exclude=("idMso", "idQ"))
-        tab_elem = ET.SubElement(tabs, "tab", tab_attribs)
+            _copy_clean_attribs(tab_node.attributes, tab_attribs, exclude=("idMso", "idQ"))
+            tab_elem = ET.SubElement(tabs, "tab", tab_attribs)
+            for doc_snip in tab_node.attributes.get("_documentation", ()):
+                _append_preserved_block(tab_elem, doc_snip, namespace)
 
-        for grp_node in tab_node.children:
-            if grp_node.node_type != "group":
-                continue
-            _append_comments(tab_elem, grp_node.attributes.get("_leading_comments"))
-            grp_attribs = identity_attribs(grp_node)
-            if static_label_allowed(grp_node):
-                grp_attribs["label"] = str(grp_node.label)
+            for grp_node in tab_node.children:
+                if grp_node.node_type != "group":
+                    continue
+                _append_comments(tab_elem, grp_node.attributes.get("_leading_comments"))
+                grp_attribs = identity_attribs(grp_node)
+                if static_label_allowed(grp_node, "tab"):
+                    grp_attribs["label"] = str(grp_node.label)
 
-            _copy_clean_attribs(grp_node.attributes, grp_attribs, exclude=("idMso", "idQ"))
-            grp_elem = ET.SubElement(tab_elem, "group", grp_attribs)
+                _copy_clean_attribs(grp_node.attributes, grp_attribs, exclude=("idMso", "idQ"))
+                grp_elem = ET.SubElement(tab_elem, "group", grp_attribs)
+                for doc_snip in grp_node.attributes.get("_documentation", ()):
+                    _append_preserved_block(grp_elem, doc_snip, namespace)
 
-            for ctrl_node in grp_node.children:
-                serialize_control(ctrl_node, grp_elem)
-            _append_comments(grp_elem, grp_node.attributes.get("_trailing_comments"))
-        _append_comments(tab_elem, tab_node.attributes.get("_trailing_comments"))
+                for ctrl_node in grp_node.children:
+                    serialize_control(ctrl_node, grp_elem, "group")
+                _append_comments(grp_elem, grp_node.attributes.get("_trailing_comments"))
+            _append_comments(tab_elem, tab_node.attributes.get("_trailing_comments"))
 
-    _append_comments(tabs, root_node.attributes.get("_trailing_comments"))
+        _append_comments(tabs, root_node.attributes.get("_trailing_comments"))
 
     # 2.3. [VÙNG 2.3]: <contextualTabs> (MUST follow <tabs> inside <ribbon>)
     _append_preserved_block(ribbon, pb.get("contextualTabs"), namespace)
@@ -194,8 +233,24 @@ def model_to_xml(root_node: RibbonNode, namespace: str = OFFICE_2010_NS) -> str:
     _append_preserved_block(root, pb.get("backstage"), namespace)
     _append_comments(root, pb.get("customui_trailing_comments"))
 
-    raw_xml = ET.tostring(root, encoding="utf-8")
-    return format_xml_string(raw_xml)
+    # Re-declare prefixes such as `xmlns:x` referenced by idQ="x:..." values without duplicating active URIs.
+    prefixed_ns = pb.get("namespaces")
+    if prefixed_ns:
+        used_uris: set[str] = set()
+        for el in root.iter():
+            if isinstance(el.tag, str) and el.tag.startswith("{"):
+                used_uris.add(el.tag[1:].split("}", 1)[0])
+            for k in el.attrib:
+                if k.startswith("{"):
+                    used_uris.add(k[1:].split("}", 1)[0])
+        for prefix, uri in prefixed_ns.items():
+            if uri in used_uris:
+                ET.register_namespace(prefix, uri)
+            else:
+                root.set(f"xmlns:{prefix}", uri)
+
+    ET.indent(root, space="    ")
+    return f"{_XML_HEADER}\n{ET.tostring(root, encoding='unicode')}"
 
 
 def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
@@ -203,10 +258,16 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
     errors: list[str] = []
     root_node = RibbonNode("root", "customUI")
 
+    stripped = (xml_content or "").lstrip("\ufeff").strip()
     try:
-        xml_root = _parse_xml_with_comments(xml_content.strip())
+        xml_root = _parse_xml_with_comments(stripped)
     except Exception as e:
         errors.append(f"XML parse error: {str(e)}")
+        return root_node, errors
+
+    root_tag = strip_xml_namespace(xml_root.tag)
+    if root_tag != "customUI":
+        errors.append(f"Root element must be <customUI>, found <{root_tag}>.")
         return root_node, errors
 
     # 1. Capture customUI attributes (e.g. onLoad)
@@ -214,7 +275,9 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
         if not k.startswith("{"):
             root_node.preserved_blocks["customui_attribs"][k] = str(v)
             root_node.attributes[k] = str(v)
-    root_node.preserved_blocks["namespaces"] = _collect_prefixed_namespaces(xml_content.strip())
+    root_node.preserved_blocks["namespaces"] = (
+        _collect_prefixed_namespaces(stripped) if "xmlns:" in stripped else {}
+    )
 
     # 2. Extract and preserve specialized schema compartments + comments
     seen_ribbon = False
@@ -319,7 +382,14 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
         tab_elements = [el for el in visual_elements if strip_xml_namespace(el.tag) == "tab"]
 
     if not tab_elements:
-        errors.append("No <tab> elements found in the XML document.")
+        has_other_customui = bool(
+            root_node.active_preserved_tags()
+            or root_node.preserved_blocks.get("ribbon_attribs")
+            or root_node.attributes.get("onLoad")
+            or root_node.preserved_blocks.get("documentation")
+        )
+        if not has_other_customui:
+            errors.append("No <tab> elements found in the XML document.")
         return root_node, errors
 
     for tab_el in tab_elements:
@@ -334,10 +404,14 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
         root_node.add_child(tab_node)
 
         pending_grp_comments: list[str] = []
+        tab_docs: list[str] = []
         for grp_el in tab_el:
             g_tag = strip_xml_namespace(grp_el.tag)
             if g_tag == "__comment__":
                 pending_grp_comments.append(grp_el.text or "")
+                continue
+            if g_tag == "documentation":
+                tab_docs.append(ET.tostring(grp_el, encoding="utf-8").decode("utf-8"))
                 continue
             if g_tag != "group":
                 continue
@@ -353,20 +427,26 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
             tab_node.add_child(grp_node)
 
             pending_ctrl_comments: list[str] = []
+            grp_docs: list[str] = []
             for ctrl_el in grp_el:
                 c_tag = strip_xml_namespace(ctrl_el.tag)
                 if c_tag == "__comment__":
                     pending_ctrl_comments.append(ctrl_el.text or "")
                     continue
                 if c_tag == "documentation":
+                    grp_docs.append(ET.tostring(ctrl_el, encoding="utf-8").decode("utf-8"))
                     continue
                 ctrl_node = parse_control_node(ctrl_el)
                 if pending_ctrl_comments:
                     ctrl_node.attributes["_leading_comments"] = list(pending_ctrl_comments)
                     pending_ctrl_comments.clear()
                 grp_node.add_child(ctrl_node)
+            if grp_docs:
+                grp_node.attributes["_documentation"] = grp_docs
             if pending_ctrl_comments:
                 grp_node.attributes["_trailing_comments"] = list(pending_ctrl_comments)
+        if tab_docs:
+            tab_node.attributes["_documentation"] = tab_docs
         if pending_grp_comments:
             tab_node.attributes["_trailing_comments"] = list(pending_grp_comments)
 

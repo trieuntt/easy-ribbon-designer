@@ -4,78 +4,16 @@ import unittest
 
 from tests import ROUNDTRIP_XML, create_default_ribbon_model
 from ribbon_studio import config, constants
-from ribbon_studio.core import validate_ribbon_xml, xml_to_model
+from ribbon_studio.core import model_to_xml, validate_ribbon_model, validate_ribbon_xml, xml_to_model
 from ribbon_studio.models import RibbonNode, safe_xml_id
 
 
-def _relative_luminance(hex_color: str) -> float:
-    h = hex_color.lstrip("#")
-    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
-
-    def lin(c: float) -> float:
-        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-
-
-def _contrast_ratio(fg: str, bg: str) -> float:
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-class TestConfigAndTheme(unittest.TestCase):
+class TestConfigAndConstants(unittest.TestCase):
     def test_resource_path_resolves_assets(self) -> None:
         ico = config.resource_path("assets/app.ico")
         self.assertTrue(os.path.exists(ico), f"Expected icon asset at {ico}")
 
-    def test_wcag_contrast_ratios_hold(self) -> None:
-        editor_bg = "#fbfcfe"
-        self.assertFalse(hasattr(config, "C_XML_TAG"))
-        self.assertFalse(hasattr(config, "C_XML_ATTR"))
-        self.assertFalse(hasattr(config, "C_XML_STRING"))
-        self.assertFalse(hasattr(config, "C_XML_COMMENT"))
-        self.assertFalse(hasattr(config, "C_XML_BRACKET"))
-
-        self.assertGreaterEqual(_contrast_ratio(config.C_SEL_FG, config.C_SEL_BG), 4.5)
-        # Primary buttons (Open, Save, OK, Assign...): white text on dark blue, hover and disabled
-        for fg, bg in (
-            ("#ffffff", config.C_ACCENT),
-            ("#ffffff", config.C_ACCENT_HOVER),
-            ("#ffffff", config.C_SUCCESS),
-        ):
-            self.assertGreaterEqual(_contrast_ratio(fg, bg), 4.5, f"{fg} on {bg} fails AA")
-        self.assertGreaterEqual(_contrast_ratio(config.C_GUTTER_FG, config.C_GUTTER_BG), 4.5)
-        self.assertGreaterEqual(
-            _contrast_ratio(config.C_GUTTER_ACTIVE_FG, config.C_GUTTER_ACTIVE_BG), 4.5
-        )
-        vba_tokens = [
-            ("C_VBA_KEYWORD", config.C_VBA_KEYWORD),
-            ("C_VBA_TYPE", config.C_VBA_TYPE),
-            ("C_VBA_PROC", config.C_VBA_PROC),
-            ("C_VBA_STRING", config.C_VBA_STRING),
-            ("C_VBA_COMMENT", config.C_VBA_COMMENT),
-            ("C_VBA_NUMBER", config.C_VBA_NUMBER),
-        ]
-        for name, fg in vba_tokens:
-            self.assertGreaterEqual(
-                _contrast_ratio(fg, editor_bg), 4.5, f"{name} fails AA on editor bg"
-            )
-            self.assertGreaterEqual(
-                _contrast_ratio(fg, config.C_SEL_BG), 4.5, f"{name} fails AA on selection bg"
-            )
-        self.assertGreaterEqual(_contrast_ratio("#ffffff", config.C_ACCENT), 4.5)
-        self.assertGreaterEqual(_contrast_ratio("#ffffff", config.C_SUCCESS), 4.5)
-        self.assertGreaterEqual(_contrast_ratio("#ffffff", config.C_WARNING), 4.5)
-        self.assertGreaterEqual(_contrast_ratio(config.C_DANGER, "#fee2e2"), 4.5)
-        self.assertGreaterEqual(_contrast_ratio(config.C_BTN_NORMAL_FG, config.C_BTN_NORMAL_BG), 4.5)
-        self.assertGreaterEqual(_contrast_ratio(config.C_BTN_DISABLED_FG, config.C_BG_WINDOW), 3.0)
-
-
-class TestConstantsAndTemplates(unittest.TestCase):
     def test_roundtrip_xml_fixtures_are_valid_and_parseable(self) -> None:
-        self.assertGreaterEqual(len(ROUNDTRIP_XML), 2)
         for tpl_name, xml_code in ROUNDTRIP_XML.items():
             issues = validate_ribbon_xml(xml_code)
             critical = [i for i in issues if "[Syntax Error]" in i or "[Duplicate ID]" in i]
@@ -99,6 +37,20 @@ class TestConstantsAndTemplates(unittest.TestCase):
                 f"Builtin tab '{tab_id}' contains non-English diacritics: {desc}",
             )
 
+    def test_starter_templates_roundtrip_and_validate_cleanly(self) -> None:
+        for key, (title, xml_code) in constants.STARTER_TEMPLATES.items():
+            model, errors = xml_to_model(xml_code)
+            self.assertEqual(errors, [], f"Template '{key}' ({title}) parse errors: {errors}")
+            self.assertEqual(validate_ribbon_model(model), [], f"Template '{key}' model issues")
+            regenerated = model_to_xml(model)
+            self.assertEqual(validate_ribbon_xml(regenerated), [], f"Template '{key}' XML issues")
+
+    def test_macro_regex_rejects_malformed_dotted_names(self) -> None:
+        for valid in ("OnClick", "modMain.OnClick", "Book1.modMain.Run_1"):
+            self.assertIsNotNone(constants.RE_MACRO_VALID.match(valid), valid)
+        for invalid in ("mod.", ".OnClick", "a..b", "mod.123", "123Bad", "bad name"):
+            self.assertIsNone(constants.RE_MACRO_VALID.match(invalid), invalid)
+
 
 class TestRibbonNodeModel(unittest.TestCase):
     def test_safe_xml_id_normalization(self) -> None:
@@ -107,7 +59,7 @@ class TestRibbonNodeModel(unittest.TestCase):
         self.assertEqual(safe_xml_id("", prefix="id", suffix="_1"), "idItem_1")
         self.assertEqual(safe_xml_id("!!!", prefix="fallback"), "fallback")
 
-    def test_hierarchy_add_remove_and_summaries(self) -> None:
+    def test_hierarchy_add_remove_and_tree_columns(self) -> None:
         root = RibbonNode("root", "customUI")
         tab = RibbonNode("tab", "tab1", "Tools")
         grp = RibbonNode("group", "grp1", "Actions")
@@ -131,12 +83,9 @@ class TestRibbonNodeModel(unittest.TestCase):
             "onAction": "RunJob",
             "image": "customLogo",
             "size": "large",
-            "supertip": "Run nightly sync",
         }
-        summary = btn2.tooltip_summary()
-        self.assertIn("RunJob()", summary)
-        self.assertIn("images/customLogo.png", summary)
-        self.assertIn("Run nightly sync", summary)
+        self.assertEqual(btn2.tree_macro(), "RunJob")
+        self.assertFalse(hasattr(btn2, "tree_info"))
 
     def test_display_text_and_preserved_tags(self) -> None:
         builtin_tab = RibbonNode("tab", "TabHome")
@@ -144,16 +93,9 @@ class TestRibbonNodeModel(unittest.TestCase):
         self.assertEqual(builtin_tab.display_text(), "Tab: TabHome [built-in]")
         builtin_tab.label = "Home"
         self.assertEqual(builtin_tab.display_text(), "Tab: Home [built-in]")
-        grp = RibbonNode("group", "g1", "Mine")
-        grp.attributes["insertBeforeMso"] = "GroupFont"
-        self.assertEqual(grp.display_text(), "Group: Mine (Before GroupFont)")
-
-        rel_tab = RibbonNode("tab", "t2", "Analytics")
-        rel_tab.attributes["insertAfterMso"] = "TabData"
-        self.assertEqual(rel_tab.display_text(), "Tab: Analytics (After TabData)")
 
         sep = RibbonNode("separator", "s1")
-        self.assertEqual(sep.display_text(), "Separator")
+        self.assertIn("Separator", sep.display_text())
 
         root = RibbonNode("root", "customUI")
         root.preserved_blocks["qat"] = "<qat/>"
@@ -169,6 +111,16 @@ class TestRibbonNodeModel(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         ctrl_types = [c.node_type for c in groups[0].children]
         self.assertEqual(ctrl_types, ["button", "separator", "dropDown", "editBox"])
+
+    def test_add_child_detaches_from_previous_parent(self) -> None:
+        g1 = RibbonNode("group", "g1", "One")
+        g2 = RibbonNode("group", "g2", "Two")
+        btn = RibbonNode("button", "b1", "Move Me")
+        g1.add_child(btn)
+        g2.add_child(btn)
+        self.assertNotIn(btn, g1.children)
+        self.assertEqual(g2.children, [btn])
+        self.assertIs(btn.parent, g2)
 
 
 if __name__ == "__main__":

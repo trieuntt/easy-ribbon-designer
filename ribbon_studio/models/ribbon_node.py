@@ -25,6 +25,58 @@ _PRESERVED_BLOCK_LABELS = (
     ("backstage", "<backstage>"),
 )
 
+ID_PREFIXES = {
+    "tab": "tab_",
+    "group": "grp_",
+    "button": "btn_",
+    "dropDown": "dd_",
+    "comboBox": "cbo_",
+    "editBox": "eb_",
+    "checkBox": "chk_",
+    "toggleButton": "tgl_",
+    "menu": "mnu_",
+    "splitButton": "spl_",
+    "item": "it_",
+    "separator": "sep_",
+    "menuSeparator": "msep_",
+}
+
+NODE_TITLES = {
+    "root": "Ribbon",
+    "tab": "Tab",
+    "group": "Group",
+    "button": "Button",
+    "dropDown": "DropDown",
+    "comboBox": "ComboBox",
+    "editBox": "EditBox",
+    "separator": "Separator",
+    "menuSeparator": "MenuSeparator",
+    "menu": "Menu",
+    "checkBox": "CheckBox",
+    "toggleButton": "ToggleButton",
+    "splitButton": "SplitButton",
+    "item": "Item",
+    "box": "Box",
+    "buttonGroup": "ButtonGroup",
+    "gallery": "Gallery",
+    "labelControl": "Label",
+    "dynamicMenu": "DynamicMenu",
+    "dialogBoxLauncher": "Launcher",
+}
+
+MACRO_CONTROL_TYPES = (
+    "button",
+    "checkBox",
+    "toggleButton",
+    "dropDown",
+    "comboBox",
+    "editBox",
+    "gallery",
+)
+
+RE_NODE_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RE_NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+
 
 def safe_xml_id(text: str, prefix: str = "id", suffix: str = "") -> str:
     """Generate a valid XML NCName identifier from arbitrary display text."""
@@ -41,69 +93,46 @@ def safe_xml_id(text: str, prefix: str = "id", suffix: str = "") -> str:
     return f"{result}{suffix}"
 
 
-# ID prefix per node type for IDs generated from a label (`btn_RunReport`).
-ID_PREFIXES = {
-    "tab": "tab_",
-    "group": "grp_",
-    "button": "btn_",
-    "dropDown": "dd_",
-    "editBox": "eb_",
-    "checkBox": "chk_",
-    "toggleButton": "tgl_",
-    "menu": "mnu_",
-    "splitButton": "spl_",
-    "item": "it_",
-}
-# Display name of each node type in dialogs and messages ("Tab Label", "Added Button ...").
-NODE_TITLES = {
-    "tab": "Tab",
-    "group": "Group",
-    "button": "Button",
-    "dropDown": "DropDown",
-    "editBox": "EditBox",
-    "separator": "Separator",
-    "menu": "Menu",
-    "checkBox": "CheckBox",
-    "toggleButton": "ToggleButton",
-    "splitButton": "SplitButton",
-    "item": "Item",
-}
-
-
 def node_title(node_type: str) -> str:
     return NODE_TITLES.get(node_type, node_type)
 
 
-MACRO_CONTROL_TYPES = (
-    "button",
-    "checkBox",
-    "toggleButton",
-    "dropDown",
-    "editBox",
-)
-
-
 def macro_attr_key(node_type: str) -> str:
-    """Ribbon attribute holding the macro name for a control type."""
-    return "onChange" if node_type == "editBox" else "onAction"
-
-
-# IDs the studio accepts: letters, digits and '_' (a valid XML NCName), not starting with a digit.
-RE_NODE_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    """Ribbon attribute holding the primary macro name for a control type."""
+    return "onChange" if node_type in ("editBox", "comboBox") else "onAction"
 
 
 def id_core_from_label(label: str) -> str:
     """PascalCase ASCII words of a label: 'Xuất báo cáo' -> 'XuatBaoCao' ('' when none)."""
-    words = re.split(r"[^A-Za-z0-9]+", (label or "").translate(_VI_TRANS))
+    words = _RE_NON_ALNUM.split((label or "").translate(_VI_TRANS))
     return "".join(w[:1].upper() + w[1:] for w in words if w)
 
 
+def _strip_type_prefix(raw: str, prefix: str, node_type: str) -> str:
+    low = raw.lower()
+    for p in (prefix, f"{node_type}_"):
+        pl = p.lower()
+        if low.startswith(pl):
+            return raw[len(p):]
+        stem = pl.rstrip("_")
+        if (
+            stem
+            and low.startswith(stem)
+            and len(raw) > len(stem)
+            and (raw[len(stem)].isupper() or raw[len(stem)].isdigit())
+        ):
+            return raw[len(stem):]
+    return raw
+
+
 def derive_node_id(node_type: str, label: str, used: set[str]) -> str:
-    """`<type prefix><PascalCase label>`, made unique with _2, _3...; '' when the label has no letters/digits."""
-    core = id_core_from_label(label)
+    """`<type prefix><PascalCase label>`, made unique with _2, _3...; '' when empty."""
+    prefix = ID_PREFIXES.get(node_type, f"{node_type}_")
+    raw = _strip_type_prefix((label or "").strip(), prefix, node_type)
+    core = id_core_from_label(raw)
     if not core:
         return ""
-    base = ID_PREFIXES.get(node_type, f"{node_type}_") + core
+    base = prefix + core
     candidate, n = base, 2
     while candidate in used:
         candidate, n = f"{base}_{n}", n + 1
@@ -120,28 +149,30 @@ class RibbonNode:
         self.attributes: dict = {}
         self.children: list["RibbonNode"] = []
         self.parent: "RibbonNode | None" = None
-        self.preserved_blocks: dict = {
-            "commands": None,
-            "ribbon_attribs": {},
-            "qat": None,
-            "contextualTabs": None,
-            "backstage": None,
-            "customui_attribs": {},
-            "namespaces": {},
-            "customui_leading_comments": [],
-            "customui_trailing_comments": [],
-            "ribbon_leading_comments": [],
-            "ribbon_trailing_comments": [],
-            "documentation": None,
-        }
+        self.preserved_blocks: dict = (
+            {
+                "commands": None,
+                "ribbon_attribs": {},
+                "qat": None,
+                "contextualTabs": None,
+                "backstage": None,
+                "customui_attribs": {},
+                "namespaces": {},
+                "customui_leading_comments": [],
+                "customui_trailing_comments": [],
+                "ribbon_leading_comments": [],
+                "ribbon_trailing_comments": [],
+                "documentation": None,
+            }
+            if node_type == "root"
+            else {}
+        )
 
     def clone(self, used_ids: set[str] | None = None) -> "RibbonNode":
-        """Deep-copy this node and its subtree, assigning unique XML IDs when `used_ids` is provided."""
-        import copy
-
+        """Deep-copy this node and its subtree, assigning unique XML IDs when `used_ids` is given."""
         if used_ids is not None and "idMso" not in self.attributes and "idQ" not in self.attributes:
             if self.node_type in ("separator", "menuSeparator"):
-                base = "sep"
+                base = "sep" if self.node_type == "separator" else "msep"
                 idx = 1
                 new_id = f"{base}_{idx}"
                 while new_id in used_ids:
@@ -161,18 +192,34 @@ class RibbonNode:
             new_id = self.node_id
 
         copied = RibbonNode(self.node_type, new_id, self.label)
-        copied.attributes = copy.deepcopy(self.attributes)
-        copied.preserved_blocks = copy.deepcopy(self.preserved_blocks)
+        if self.attributes:
+            copied.attributes = {
+                k: list(v) if isinstance(v, list) else v
+                for k, v in self.attributes.items()
+            }
+        if self.preserved_blocks:
+            copied.preserved_blocks = {
+                k: (v.copy() if isinstance(v, (dict, list)) else v)
+                for k, v in self.preserved_blocks.items()
+            }
         for child in self.children:
             copied.add_child(child.clone(used_ids))
         return copied
 
     def add_child(self, child: "RibbonNode", index: int | None = None) -> None:
+        if child.parent is not None:
+            if child.parent is self and child in self.children:
+                old_idx = self.children.index(child)
+                self.children.pop(old_idx)
+                if index is not None and index > old_idx:
+                    index -= 1
+            else:
+                child.parent.remove_child(child)
         child.parent = self
         if index is None or index >= len(self.children):
             self.children.append(child)
         else:
-            self.children.insert(index, child)
+            self.children.insert(max(0, index), child)
 
     def remove_child(self, child: "RibbonNode") -> None:
         if child in self.children:
@@ -185,86 +232,28 @@ class RibbonNode:
         return [tag for key, tag in _PRESERVED_BLOCK_LABELS if pb.get(key)]
 
     def display_text(self) -> str:
+        """Compact label rendered in the primary column of the structure Treeview."""
+        if self.node_type == "root":
+            return "Ribbon (customUI)"
         if self.node_type == "tab" and "idMso" in self.attributes:
             return f"Tab: {self.label or self.attributes['idMso']} [built-in]"
-        if self.node_type in ("tab", "group"):
-            kind = "Tab" if self.node_type == "tab" else "Group"
-            text = f"{kind}: {self.label or self.node_id}"
-            if self.attributes.get("insertAfterMso"):
-                text += f" (After {self.attributes['insertAfterMso']})"
-            elif self.attributes.get("insertBeforeMso"):
-                text += f" (Before {self.attributes['insertBeforeMso']})"
-            return text
+        if self.node_type in ("separator", "menuSeparator"):
+            title = self.attributes.get("title")
+            return f"── {title} ──" if title else "── Separator ──"
+        if self.node_type == "dialogBoxLauncher":
+            return "Launcher"
+        prefix = node_title(self.node_type)
+        name = self.label or self.attributes.get("idMso") or self.node_id
+        return f"{prefix}: {name}"
 
-        prefixes = {
-            "group": "Group: ",
-            "button": "Button: ",
-            "separator": "Separator",
-            "menuSeparator": "Separator",
-            "menu": "Menu: ",
-            "dropDown": "DropDown: ",
-            "editBox": "EditBox: ",
-            "item": "Item: ",
-            "checkBox": "CheckBox: ",
-            "toggleButton": "Toggle: ",
-            "splitButton": "SplitButton: ",
-            "box": "Box: ",
-            "gallery": "Gallery: ",
-            "dialogBoxLauncher": "Launcher",
-        }
-        prefix = prefixes.get(self.node_type, f"{self.node_type}: ")
-        if self.node_type in ("separator", "menuSeparator", "dialogBoxLauncher"):
-            return prefix
-        return f"{prefix}{self.label or self.node_id}"
-
-    def tooltip_summary(self) -> str:
-        """Detailed multi-line summary of node attributes for hover cards."""
-        lines = [self.display_text()]
-        if "idMso" in self.attributes:
-            lines.append(f"• Office Built-in ID (idMso): {self.attributes['idMso']}")
-        else:
-            lines.append(f"• Unique XML ID: {self.node_id}")
-
-        macro = self.attributes.get("onAction") or self.attributes.get("onChange")
-        if macro:
-            lines.append(f"• Callback Macro: {macro}()")
-
-        dyn_pairs = [
-            f"{k}={self.attributes[k]}()"
-            for k in ("getEnabled", "getVisible", "getLabel", "getPressed", "getImage", "getSupertip")
-            if self.attributes.get(k)
-        ]
-        if dyn_pairs:
-            lines.append(f"• Dynamic Callbacks: {', '.join(dyn_pairs)}")
-
-        custom_img = self.attributes.get("image")
-        if custom_img:
-            lines.append(f"• Custom PNG Icon: images/{custom_img}.png")
-        else:
-            icon = self.attributes.get("imageMso")
-            if icon:
-                lines.append(f"• Preset Icon (imageMso): {icon}")
-
-        size = self.attributes.get("size")
-        if size:
-            lines.append(f"• Size: {size.capitalize()}")
-
-        sl = self.attributes.get("showLabel")
-        si = self.attributes.get("showImage")
-        if sl or si:
-            lines.append(f"• Display: Label={sl or 'true'} | Icon={si or 'true'}")
-
-        tip = self.attributes.get("supertip")
-        if tip:
-            lines.append(f'• Tooltip: "{tip}"')
-
-        if self.node_type == "dropDown":
-            lines.append(f"• Dropdown Items: {len(self.children)} item(s)")
-        elif self.node_type == "group":
-            lines.append(f"• Contains: {len(self.children)} control(s)")
-        elif self.node_type == "tab":
-            lines.append(f"• Contains: {len(self.children)} group(s)")
-        elif self.children:
-            lines.append(f"• Sub-items: {len(self.children)} item(s)")
-
-        return "\n".join(lines)
+    def tree_macro(self) -> str:
+        """Primary callback name shown in the Treeview's Callback column."""
+        if self.node_type == "root":
+            return (
+                self.attributes.get("onLoad")
+                or self.preserved_blocks.get("customui_attribs", {}).get("onLoad")
+                or ""
+            )
+        if self.node_type == "dynamicMenu":
+            return self.attributes.get("getContent") or ""
+        return self.attributes.get("onAction") or self.attributes.get("onChange") or ""

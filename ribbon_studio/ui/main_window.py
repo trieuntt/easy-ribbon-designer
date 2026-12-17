@@ -1,1827 +1,1516 @@
 """
-Main Pure-GUI Visual Studio window (`RibbonDesignerStudio`) — Single-Source-of-Truth
-Proposal A coordinator:
-  - Top: MenuBar + CommandBar + Permanently Docked Full-Width Interactive Ribbon Canvas
-  - Bottom Left (30%): Ribbon Structure Explorer (search filter, drag-drop, quick insert)
-  - Bottom Right (70%): Tabbed Visual Workspace (Properties | VBA Macros | Icons)
-  - Core I/O: OpenXML safe working-copy packaging + File > XML Exchange (Import/Export/Copy)
+Compact Tree-First Office Ribbon Studio main window (`RibbonDesignerStudio`).
+
+Pure Python Standard Library (Tkinter / ttk) — no Live Preview, no custom widget engine,
+no COM dependencies. Focused on fast hierarchical editing and safe OpenXML packaging.
 """
 
+from __future__ import annotations
+
+import ctypes
+import hashlib
 import os
-import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from ..config import (
-    C_ACCENT,
-    C_BG_CARD,
-    C_BG_WINDOW,
     C_BORDER,
-    C_BORDER_HOVER,
-    C_CHIP_BG,
-    C_CHIP_HOVER,
     C_DANGER,
-    C_SUCCESS_BG,
-    C_SUCCESS_TEXT,
-    C_SURFACE_SUBTLE,
+    C_FOCUS,
+    C_PRIMARY,
+    C_SELECT_BG,
+    C_SUCCESS,
+    C_SURFACE_CODE,
+    C_TEXT,
     C_TEXT_MUTED,
-    C_TEXT_PRIMARY,
     C_TEXT_SECONDARY,
-    C_TREE_BG,
-    C_TREE_FG,
-    C_TREE_HOVER_BG,
-    C_TREE_SEL_BG,
-    C_TREE_SEL_FG,
-    C_WARNING_BG,
-    C_WARNING_TEXT,
-    FONT_UI_BODY,
-    FONT_UI_BODY_BOLD,
-    FONT_UI_CAPTION,
-    FONT_UI_CAPTION_BOLD,
-    FONT_UI_TREE,
+    FONT_CODE,
+    FONT_UI,
+    FONT_UI_SMALL,
     __app_name__,
     __version__,
     add_recent_file,
     clear_recent_files,
     get_recent_files,
+    get_window_layout,
+    load_user_settings,
     resource_path,
+    save_window_size,
 )
 from ..constants import (
+    COMMON_BUILTIN_TABS,
     CUSTOM_UI_07_PATH,
     CUSTOM_UI_14_PATH,
+    EXCEL_BUILTIN_RIBBON,
     OFFICE_2007_NS,
     OFFICE_2010_NS,
-    RE_MACRO_VALID,
     STARTER_TEMPLATES,
 )
 from ..core import (
-    VbaProjectSnapshot,
-    WorkCopy,
-    atomic_copy_file,
-    build_ribbon_preview,
-    builtin_tab_choices,
     check_file_open_by_other_app,
     clean_office_package,
-    create_session_backup,
-    create_work_copy,
-    detect_office_host,
-    find_leftover_work_copy,
+    create_backup_file,
+    generate_callback_stub,
+    generate_dynamic_callback_stub,
     generate_vba_code,
     inject_office_package,
-    launch_document_in_office,
-    list_session_backups,
     model_to_xml,
     read_office_package,
-    read_vba_project_com,
     validate_ribbon_model,
     validate_ribbon_xml,
-    verify_office_package,
     xml_to_model,
 )
-from ..core.vba_com import office_doc_has_unsaved_changes
-from ..models import (
-    RE_NODE_ID,
-    RibbonNode,
-    derive_node_id,
-    macro_attr_key,
-    node_title,
-)
-from .dialogs import (
-    DropdownItemsDialog,
-    IconPickerDialog,
-    group_position_choices,
-    prompt_label_id_dialog,
-    prompt_text_dialog,
-    run_vba_scan_async,
-    show_vba_scan_error,
-    show_vba_stub_dialog,
-    tab_position_choices,
-)
-from .explorer_pane import ExplorerPane
-from .icons import UIIconVault
-from .icons_pane import CustomIconsPane
-from .macro_manager import MacroManagerPane
-from .preview_pane import LivePreviewPane
-from .properties_inspector import PropertiesInspector
-from .tooltip import attach_tooltip
-from .widgets import (
-    FlatMenuBar,
-    FlatPopupMenu,
-    button_icon_size,
-    create_studio_button,
-)
-from .workspace_tabs import WorkspaceTabsPane
+from ..models import ID_PREFIXES, RE_NODE_ID, RibbonNode, derive_node_id, node_title
+from .native_dialog import ask_choice_win32, ask_text_win32
+from .prop_pane import PropPane
+from .tree_pane import TreePane
 
-_TREE_ROW_HEIGHT = 30
-_SCROLLBAR_SIZE = 14
-_SPLIT_DEFAULT_RATIO = 0.30
-_SPLIT_LEFT_MIN = 250
-_SPLIT_RIGHT_MIN = 460
-_SPLIT_SASH_WIDTH = 8
+try:
+    from .vba_workbench import (
+        open_vba_workbench as _open_vba_workbench,
+        refresh_vba_workbench as _refresh_vba_workbench,
+    )
+except ImportError:
+    _open_vba_workbench = None
+    _refresh_vba_workbench = None
+
+# Schema-valid child control types per container (customUI14.xsd)
+_CONTAINER_ALLOWED_CHILDREN: dict[str, frozenset[str]] = {
+    "group": frozenset(
+        {
+            "button",
+            "toggleButton",
+            "checkBox",
+            "dropDown",
+            "comboBox",
+            "editBox",
+            "menu",
+            "splitButton",
+            "separator",
+            "box",
+            "buttonGroup",
+            "gallery",
+            "labelControl",
+            "dynamicMenu",
+            "dialogBoxLauncher",
+        }
+    ),
+    "menu": frozenset(
+        {
+            "button",
+            "toggleButton",
+            "checkBox",
+            "menu",
+            "splitButton",
+            "dynamicMenu",
+            "gallery",
+            "menuSeparator",
+        }
+    ),
+    "buttonGroup": frozenset(
+        {"button", "toggleButton", "menu", "splitButton", "dynamicMenu", "gallery"}
+    ),
+    "box": frozenset(
+        {
+            "button",
+            "toggleButton",
+            "checkBox",
+            "dropDown",
+            "comboBox",
+            "editBox",
+            "menu",
+            "splitButton",
+            "box",
+            "buttonGroup",
+            "gallery",
+            "labelControl",
+            "dynamicMenu",
+        }
+    ),
+    "dropDown": frozenset({"item"}),
+    "comboBox": frozenset({"item"}),
+    "gallery": frozenset({"item", "button"}),
+}
+
+_OFFICE_FILETYPES = [
+    (
+        "Office Documents",
+        "*.xlsm *.xlsx *.xlam *.docm *.docx *.dotm *.pptm *.pptx *.ppam",
+    ),
+    ("Excel Files", "*.xlsm *.xlsx *.xlam"),
+    ("Word Files", "*.docm *.docx *.dotm"),
+    ("PowerPoint Files", "*.pptm *.pptx *.ppam"),
+    ("All Files", "*.*"),
+]
 
 
 class RibbonDesignerStudio(tk.Tk):
-    """Pure-GUI Visual Office Ribbon Studio (Single Source of Truth: `self.ribbon_model`)."""
+    """Lightweight Tree-First Office Ribbon Designer main window."""
 
-    _MESSAGE_COLORS = {
-        "idle": C_TEXT_SECONDARY,
-        "active": C_ACCENT,
-        "success": C_SUCCESS_TEXT,
-        "warning": C_WARNING_TEXT,
-        "error": C_DANGER,
-    }
-
-    def __init__(self, initial_file: str | None = None):
+    def __init__(self, initial_file: str | None = None) -> None:
         super().__init__()
         self.withdraw()
         self.title(f"{__app_name__} v{__version__}")
-        self.configure(bg=C_BG_WINDOW)
 
-        # Document & Working-Copy Layer
-        self.work_copy: WorkCopy | None = None
-        self.output_path: str = ""
-        self._last_saved_at: str = ""
-        self._detected_host: str | None = None
-        self._detected_macro_enabled: bool | None = None
-
-        # Single Source of Truth Ribbon Model Layer
+        # Document & model state
+        self.file_path: str = ""
+        self.detected_host: str | None = None
+        self.is_macro_enabled: bool | None = None
         self.ribbon_model: RibbonNode = RibbonNode("root", "customUI")
-        self.selected_node: RibbonNode | None = None
-        self._xml_namespace: str = OFFICE_2010_NS
-        self._xml_part_label: str = "customUI14.xml"
+        self.selected_node: RibbonNode | None = self.ribbon_model
+        self.xml_namespace: str = OFFICE_2010_NS
         self.custom_icons: dict[str, bytes] = {}
-        self._tree_undo_stack: list[tuple[RibbonNode, str, dict[str, bytes], str, str]] = []
-        self._tree_redo_stack: list[tuple[RibbonNode, str, dict[str, bytes], str, str]] = []
+        self._icon_hash_cache: dict[str, tuple[bytes, bytes]] = {}
+        self._backed_up_paths: set[str] = set()
+        self._viewers: dict[str, tuple[tk.Toplevel, tk.Text]] = {}
+        saved_size, self._pending_sash_ratio = get_window_layout()
+
+        # Undo / Redo / Clipboard
+        self._undo_stack: list[tuple[RibbonNode, str, dict[str, bytes]]] = []
+        self._redo_stack: list[tuple[RibbonNode, str, dict[str, bytes]]] = []
         self._clipboard_node: RibbonNode | None = None
-        self._vba_dirty: bool = False
-        self._saved_signature: tuple = ("", OFFICE_2010_NS, ())
+        self._saved_signature = self._design_signature()
 
-        # VBA COM State
-        self.vba_snapshot: VbaProjectSnapshot | None = None
-        self._vba_scanning: bool = False
-        self._vba_scan_error: str | None = None
-
-        # UI State & Icons (bound to THIS Tk interpreter)
-        self._message_detail: str = ""
-        self._split_ratio: float = _SPLIT_DEFAULT_RATIO
-        self._split_last_width: int = 0
-        self._split_after_id: str | None = None
-        self._initial_load_after_id: str | None = None
-        self.ui_icons = UIIconVault.get_photos(16, master=self)
-        self.ui_disabled_icons = UIIconVault.get_disabled_photos(16, master=self)
-        self._tree_icon_size = min(button_icon_size(self), _TREE_ROW_HEIGHT - 4)
-        self.tree_icons = UIIconVault.get_photos(self._tree_icon_size, master=self)
-
-        self._init_theme()
+        self._init_style()
+        self._build_menubar()
         self._build_ui()
+        self._bind_shortcuts()
 
+        self.protocol("WM_DELETE_WINDOW", self.on_close_request)
+        # Populate initial tree/inspector/status while still withdrawn so the window renders in one clean frame
+        self._refresh_all()
+        self.set_status("Ready — Open an Office file or use Insert ▸ Load Template.")
+
+        # Compact centered window (restoring last saved width/height clamped to current screen)
         self.update_idletasks()
-        scr_w = self.winfo_screenwidth()
-        scr_h = self.winfo_screenheight()
-        w = min(1320, int(scr_w * 0.90))
-        h = min(800, int(scr_h * 0.88))
-        x = max(0, (scr_w - w) // 2)
-        y = max(0, (scr_h - h) // 2)
+        min_left, min_right = self._pane_min_widths()
+        min_win_w = min_left + min_right + 10
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        if saved_size is not None:
+            w = max(min_win_w, min(saved_size[0], max(min_win_w, int(sw * 0.95))))
+            h = max(420, min(saved_size[1], max(420, int(sh * 0.95))))
+        else:
+            w = max(min_win_w, min(900, int(sw * 0.85)))
+            h = min(560, int(sh * 0.85))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
-        self.minsize(980, 600)
-
+        self.minsize(min_win_w, 420)
         self._set_app_icon()
         self.deiconify()
 
-        self.notify_model_changed()
-        self.set_message("Ready", level="idle")
-
-        self.protocol("WM_DELETE_WINDOW", self.on_close_request)
-        self._bind_shortcuts()
-
         if initial_file and os.path.isfile(initial_file):
-            self._initial_load_after_id = self.after_idle(
-                lambda p=initial_file: self._run_initial_load(p)
-            )
+            self.after_idle(lambda p=initial_file: self.load_office_file(p))
 
-    def _run_initial_load(self, path: str) -> None:
-        self._initial_load_after_id = None
-        if self.winfo_exists():
-            self.load_office_file(path)
+    @property
+    def xml_part_label(self) -> str:
+        return "customUI.xml" if self.xml_namespace == OFFICE_2007_NS else "customUI14.xml"
 
-    # =========================================================================
-    # THEME & ICON SETUP
-    # =========================================================================
+    @property
+    def xml_part_path(self) -> str:
+        return CUSTOM_UI_07_PATH if self.xml_namespace == OFFICE_2007_NS else CUSTOM_UI_14_PATH
+
+    # ------------------------------------------------------------------ styling & layout
     def _set_app_icon(self) -> None:
-        ico_file = resource_path("assets/app.ico")
-        if os.path.exists(ico_file):
+        ico = resource_path("assets/app.ico")
+        if os.path.exists(ico):
             try:
-                self.iconbitmap(default=ico_file)
+                self.iconbitmap(default=ico)
             except tk.TclError:
                 pass
 
-    def _init_theme(self) -> None:
-        style = ttk.Style(self)
+    def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
+        """Return `(vx, vy, vw, vh)` covering all monitors on Windows (fallback to primary screen)."""
         try:
-            style.theme_use("clam")
+            user32 = ctypes.windll.user32
+            vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return vx, vy, vw, vh
+        except Exception:
+            pass
+        return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+
+    def _center_dialog(
+        self,
+        dlg: tk.Toplevel,
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        modal: bool = False,
+    ) -> None:
+        """Center `dlg` over the main window (clamped to virtual desktop) without (0, 0) flicker."""
+        self.update_idletasks()
+        dlg.update_idletasks()
+
+        w = width or dlg.winfo_reqwidth()
+        h = height or dlg.winfo_reqheight()
+
+        px, py = self.winfo_x(), self.winfo_y()
+        pw, ph = self.winfo_width(), self.winfo_height()
+        if pw <= 1 or ph <= 1:
+            pw, ph = self.winfo_reqwidth(), self.winfo_reqheight()
+
+        x = px + (pw - w) // 2
+        y = py + (ph - h) // 2
+
+        vx, vy, vw, vh = self._virtual_screen_bounds()
+        x = max(vx, min(x, vx + vw - w))
+        y = max(vy, min(y, vy + vh - h))
+
+        if self.winfo_viewable():
+            dlg.transient(self)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        dlg.deiconify()
+        if modal:
+            dlg.grab_set()
+
+    def ask_text(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        initialvalue: str = "",
+    ) -> str | None:
+        """Show a native modal text-input dialog (Win32 ComCtl32 v6 on Windows, ttk fallback elsewhere)."""
+        handled, value = ask_text_win32(self, title, prompt, initialvalue=initialvalue)
+        if handled:
+            return value
+        return self._ask_text_ttk(title, prompt, initialvalue=initialvalue)
+
+    def _ask_text_ttk(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        initialvalue: str = "",
+    ) -> str | None:
+        """Fallback native ttk modal text-input dialog centered over the main window."""
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title(title)
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=prompt).pack(anchor="w", pady=(0, 6))
+
+        init = initialvalue or ""
+        var = tk.StringVar(master=dlg, value=init)
+        ent = ttk.Entry(frm, textvariable=var, width=36)
+        ent.pack(fill="x", pady=(0, 10))
+
+        result: dict[str, str | None] = {"value": None}
+
+        def ok() -> None:
+            result["value"] = var.get()
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        def cancel() -> None:
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+        btn_group = ttk.Frame(btns)
+        btn_group.pack(side="right")
+        # Create OK before Cancel so Tab order is Entry -> OK -> Cancel
+        btn_ok = ttk.Button(btn_group, text="OK", width=9, default="active", command=ok)
+        btn_ok.pack(side="left", padx=(0, 6))
+        btn_cancel = ttk.Button(btn_group, text="Cancel", width=9, command=cancel)
+        btn_cancel.pack(side="left")
+
+        def set_default(active_btn: ttk.Button) -> None:
+            btn_ok.configure(default="active" if active_btn is btn_ok else "normal")
+            btn_cancel.configure(default="active" if active_btn is btn_cancel else "normal")
+
+        ent.bind("<FocusIn>", lambda _e: set_default(btn_ok))
+        btn_ok.bind("<FocusIn>", lambda _e: set_default(btn_ok))
+        btn_cancel.bind("<FocusIn>", lambda _e: set_default(btn_cancel))
+        btn_ok.bind("<Right>", lambda _e: (btn_cancel.focus_set(), "break")[1])
+        btn_cancel.bind("<Left>", lambda _e: (btn_ok.focus_set(), "break")[1])
+
+        def on_return(_e=None) -> None:
+            if dlg.focus_get() is btn_cancel:
+                cancel()
+            else:
+                ok()
+
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        dlg.bind("<Escape>", lambda _e: cancel())
+        dlg.bind("<Return>", on_return)
+        dlg.bind("<KP_Enter>", on_return)
+
+        self._center_dialog(dlg, modal=True)
+        ent.focus_set()
+        if init:
+            ent.selection_range(0, "end")
+            ent.icursor("end")
+        self.wait_window(dlg)
+        return result["value"]
+
+    def ask_choice(
+        self,
+        title: str,
+        prompt: str,
+        choices: list[str] | tuple[str, ...],
+        *,
+        initial_index: int = 0,
+        ok_text: str = "OK",
+    ) -> int | None:
+        """Show a native modal ComboBox selection dialog (Win32 ComCtl32 v6 on Windows, ttk fallback elsewhere)."""
+        if not choices:
+            return None
+        handled, idx = ask_choice_win32(
+            self, title, prompt, choices, initial_index=initial_index, ok_text=ok_text
+        )
+        if handled:
+            return idx
+        return self._ask_choice_ttk(
+            title, prompt, choices, initial_index=initial_index, ok_text=ok_text
+        )
+
+    def _ask_choice_ttk(
+        self,
+        title: str,
+        prompt: str,
+        choices: list[str] | tuple[str, ...],
+        *,
+        initial_index: int = 0,
+        ok_text: str = "OK",
+    ) -> int | None:
+        """Fallback native ttk modal ComboBox selection dialog centered over the main window."""
+        if not choices:
+            return None
+        safe_idx = initial_index if 0 <= initial_index < len(choices) else 0
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title(title)
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=prompt).pack(anchor="w", pady=(0, 6))
+
+        var = tk.StringVar(master=dlg, value=choices[safe_idx])
+        cb = ttk.Combobox(frm, textvariable=var, values=list(choices), state="readonly", width=36)
+        cb.pack(fill="x", pady=(0, 10))
+
+        result: dict[str, int | None] = {"idx": None}
+
+        def ok() -> None:
+            idx = cb.current()
+            if idx >= 0:
+                result["idx"] = idx
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        def cancel() -> None:
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+        btn_group = ttk.Frame(btns)
+        btn_group.pack(side="right")
+        btn_ok = ttk.Button(btn_group, text=ok_text, width=9, default="active", command=ok)
+        btn_ok.pack(side="left", padx=(0, 6))
+        btn_cancel = ttk.Button(btn_group, text="Cancel", width=9, command=cancel)
+        btn_cancel.pack(side="left")
+
+        def set_default(active_btn: ttk.Button | None) -> None:
+            btn_ok.configure(default="active" if active_btn is btn_ok else "normal")
+            btn_cancel.configure(default="active" if active_btn is btn_cancel else "normal")
+
+        cb.bind("<FocusIn>", lambda _e: set_default(None))
+        btn_ok.bind("<FocusIn>", lambda _e: set_default(btn_ok))
+        btn_cancel.bind("<FocusIn>", lambda _e: set_default(btn_cancel))
+        btn_ok.bind("<Right>", lambda _e: (btn_cancel.focus_set(), "break")[1])
+        btn_cancel.bind("<Left>", lambda _e: (btn_ok.focus_set(), "break")[1])
+
+        def on_return(_e=None) -> None:
+            if dlg.focus_get() is btn_cancel:
+                cancel()
+            else:
+                ok()
+
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        dlg.bind("<Escape>", lambda _e: cancel())
+        dlg.bind("<Return>", on_return)
+        dlg.bind("<KP_Enter>", on_return)
+
+        self._center_dialog(dlg, modal=True)
+        cb.focus_set()
+        self.wait_window(dlg)
+        return result["idx"]
+
+    def _init_style(self) -> None:
+        style = ttk.Style(self)
+        active_theme = ""
+        for theme in ("vista", "xpnative", "clam"):
+            if theme in style.theme_names():
+                try:
+                    style.theme_use(theme)
+                    active_theme = theme
+                    break
+                except tk.TclError:
+                    pass
+        if active_theme == "vista":
+            # Replace Win95 dotted focus rect on TButton & TCombobox with crisp Windows 10 blue focus borders
+            style.layout(
+                "TButton",
+                [
+                    (
+                        "Button.button",
+                        {
+                            "sticky": "nswe",
+                            "children": [
+                                (
+                                    "Button.padding",
+                                    {
+                                        "sticky": "nswe",
+                                        "children": [("Button.label", {"sticky": "nswe"})],
+                                    },
+                                )
+                            ],
+                        },
+                    )
+                ],
+            )
+            style.layout(
+                "TCombobox",
+                [
+                    (
+                        "Combobox.border",
+                        {
+                            "sticky": "nswe",
+                            "children": [
+                                ("Combobox.rightdownarrow", {"side": "right", "sticky": "ns"}),
+                                (
+                                    "Combobox.padding",
+                                    {
+                                        "sticky": "nswe",
+                                        "children": [
+                                            (
+                                                "Combobox.background",
+                                                {
+                                                    "sticky": "nswe",
+                                                    "children": [("Combobox.textarea", {"sticky": "nswe"})],
+                                                },
+                                            )
+                                        ],
+                                    },
+                                ),
+                            ],
+                        },
+                    )
+                ],
+            )
+            style.map(
+                "TCombobox",
+                selectbackground=[("readonly", "SystemWindow"), ("!focus", "SystemWindow")],
+                selectforeground=[("readonly", C_TEXT), ("!focus", C_TEXT)],
+                foreground=[("disabled", "SystemGrayText"), ("readonly", "focus", C_TEXT)],
+            )
+            btn_pad, entry_pad, combo_pad = (6, 1), (4, 1), (4, 3)
+        elif active_theme == "xpnative":
+            btn_pad, entry_pad, combo_pad = (6, 0), (4, 2), (4, 1)
+        else:
+            btn_pad, entry_pad, combo_pad = (6, 1), (4, 1), (4, 1)
+        style.configure("TLabel", font=FONT_UI, foreground=C_TEXT)
+        style.configure("TButton", font=FONT_UI, padding=btn_pad)
+        style.configure("TEntry", padding=entry_pad)
+        style.configure("TCombobox", padding=combo_pad)
+        style.configure("TCheckbutton", font=FONT_UI, foreground=C_TEXT)
+        style.configure("TRadiobutton", font=FONT_UI, foreground=C_TEXT)
+        style.configure("Treeview", rowheight=26, font=FONT_UI, foreground=C_TEXT)
+        style.configure("Treeview.Heading", font=FONT_UI, foreground=C_TEXT_SECONDARY)
+
+        # Native Windows 10 button focus: blue outline on FocusIn, Enter activates focused button
+        def _btn_focus_in(e) -> None:
+            if isinstance(e.widget, ttk.Button):
+                e.widget.state(["alternate"])
+
+        def _btn_focus_out(e) -> None:
+            if isinstance(e.widget, ttk.Button) and str(e.widget.cget("default")) != "active":
+                e.widget.state(["!alternate"])
+
+        def _btn_invoke_enter(e) -> str | None:
+            if isinstance(e.widget, ttk.Button) and not e.widget.instate(["disabled"]):
+                e.widget.invoke()
+                return "break"
+            return None
+
+        self.bind_class("TButton", "<FocusIn>", _btn_focus_in, add="+")
+        self.bind_class("TButton", "<FocusOut>", _btn_focus_out, add="+")
+        self.bind_class("TButton", "<Return>", _btn_invoke_enter)
+        self.bind_class("TButton", "<KP_Enter>", _btn_invoke_enter)
+
+        # Prevent mouse wheel / touchpad scroll over closed Comboboxes from changing values accidentally
+        for seq in ("<MouseWheel>", "<Shift-MouseWheel>", "<Alt-MouseWheel>", "<TouchpadScroll>"):
+            try:
+                self.unbind_class("TCombobox", seq)
+            except tk.TclError:
+                pass
+
+    def _build_menubar(self) -> None:
+        mb = tk.Menu(self)
+
+        # File
+        m_file = tk.Menu(mb, tearoff=False, postcommand=self._sync_file_menu)
+        self._m_file = m_file
+        m_file.add_command(label="Open Office File...", accelerator="Ctrl+O", command=self.on_open_file)
+        self._recent_menu = tk.Menu(m_file, tearoff=False, postcommand=self._populate_recent_menu)
+        m_file.add_cascade(label="Open Recent", menu=self._recent_menu)
+        m_file.add_separator()
+        m_file.add_command(label="Save", accelerator="Ctrl+S", command=self.on_save)
+        m_file.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.on_save_as)
+        m_file.add_command(label="Open in Office", command=self.on_open_in_office)
+        m_file.add_separator()
+        m_file.add_command(label="Import XML File...", command=self.on_import_xml)
+        m_file.add_command(label="Export XML File...", command=self.on_export_xml)
+        m_file.add_command(label="Copy XML to Clipboard", command=self.on_copy_xml)
+        m_file.add_separator()
+        m_file.add_command(label="Remove Custom UI from File...", command=self.on_remove_custom_ui)
+        m_file.add_command(label="Close Document", accelerator="Ctrl+W", command=self.on_close_document)
+        m_file.add_separator()
+        m_file.add_command(label="Exit", command=self.on_close_request)
+        mb.add_cascade(label="File", menu=m_file)
+
+        # Edit
+        m_edit = tk.Menu(mb, tearoff=False, postcommand=self._sync_edit_menu)
+        self._m_edit = m_edit
+        m_edit.add_command(label="Undo", accelerator="Ctrl+Z", command=self.on_undo)
+        m_edit.add_command(label="Redo", accelerator="Ctrl+Y", command=self.on_redo)
+        m_edit.add_separator()
+        m_edit.add_command(label="Copy Node", accelerator="Ctrl+C", command=self.on_copy_node)
+        m_edit.add_command(label="Paste Node", accelerator="Ctrl+V", command=self.on_paste_node)
+        m_edit.add_command(label="Duplicate Node", accelerator="Ctrl+D", command=self.on_duplicate_node)
+        m_edit.add_command(label="Rename", accelerator="F2", command=self.on_rename_node)
+        m_edit.add_separator()
+        m_edit.add_command(label="Move Up", accelerator="Alt+Up", command=self.on_move_up)
+        m_edit.add_command(label="Move Down", accelerator="Alt+Down", command=self.on_move_down)
+        m_edit.add_separator()
+        m_edit.add_command(label="Delete", accelerator="Del", command=self.on_delete_node)
+        mb.add_cascade(label="Edit", menu=m_edit)
+
+        # Insert
+        m_ins = tk.Menu(mb, tearoff=False)
+        m_ins.add_command(label="New Custom Tab", command=self.on_add_tab)
+        m_ins.add_command(label="Add Built-in Tab (idMso)...", command=self.on_add_builtin_tab)
+        m_ins.add_command(label="New Group", command=self.on_add_group)
+        m_ins.add_separator()
+        for ctype in ("button", "toggleButton", "checkBox", "dropDown", "comboBox", "editBox", "menu", "splitButton", "separator"):
+            m_ins.add_command(label=node_title(ctype), command=lambda t=ctype: self.on_add_control(t))
+        m_ins.add_separator()
+        m_ins.add_command(
+            label="Load Template: Basic & Medium",
+            command=lambda: self.on_apply_template("basic_medium"),
+        )
+        m_ins.add_command(
+            label="Load Template: Advanced (All Controls)",
+            command=lambda: self.on_apply_template("advanced_all"),
+        )
+        mb.add_cascade(label="Insert", menu=m_ins)
+
+        # Tools
+        m_tools = tk.Menu(mb, tearoff=False)
+        m_tools.add_command(label="View XML...", accelerator="F6", command=self.on_view_xml)
+        m_tools.add_command(label="View / Copy VBA Stubs...", accelerator="F7", command=self.on_view_vba)
+        if _open_vba_workbench is not None:
+            m_tools.add_command(
+                label="VBA Callback Workbench (COM)...",
+                accelerator="Shift+F7",
+                command=self.on_open_vba_workbench,
+            )
+        m_tools.add_command(label="Validate Ribbon", accelerator="F8", command=self.on_validate)
+        m_tools.add_separator()
+        m_tools.add_command(label="Manage Custom PNG Icons...", command=self.on_manage_icons)
+        mb.add_cascade(label="Tools", menu=m_tools)
+
+        self.configure(menu=mb)
+
+    def _open_recent_file(self, path: str) -> None:
+        if not self._confirm_discard_changes():
+            return
+        self.load_office_file(path)
+
+    def _populate_recent_menu(self) -> None:
+        self._recent_menu.delete(0, "end")
+        recents = get_recent_files(existing_only=True)
+        if not recents:
+            self._recent_menu.add_command(label="(No recent files)", state="disabled")
+            return
+        name_counts: dict[str, int] = {}
+        for path in recents:
+            bn = os.path.basename(path).lower()
+            name_counts[bn] = name_counts.get(bn, 0) + 1
+        for path in recents:
+            bn = os.path.basename(path)
+            label = f"{bn}  ({os.path.dirname(path)})" if name_counts[bn.lower()] > 1 else bn
+            self._recent_menu.add_command(
+                label=label,
+                command=lambda p=path: self._open_recent_file(p),
+            )
+        self._recent_menu.add_separator()
+        self._recent_menu.add_command(label="Clear Recent Files", command=clear_recent_files)
+
+    def _build_ui(self) -> None:
+        # 1. Slim Toolbar
+        tb = ttk.Frame(self, padding=(8, 5))
+        tb.pack(side="top", fill="x")
+
+        ttk.Button(tb, text="Open", width=7, command=self.on_open_file).pack(side="left", padx=(0, 3))
+        self.btn_save = ttk.Button(tb, text="Save", width=7, command=self.on_save)
+        self.btn_save.pack(side="left", padx=(0, 6))
+        ttk.Separator(tb, orient="vertical").pack(side="left", fill="y", padx=4, pady=2)
+
+        self.btn_undo = ttk.Button(tb, text="Undo", width=6, command=self.on_undo)
+        self.btn_undo.pack(side="left", padx=(0, 3))
+        self.btn_redo = ttk.Button(tb, text="Redo", width=6, command=self.on_redo)
+        self.btn_redo.pack(side="left", padx=(0, 6))
+        ttk.Separator(tb, orient="vertical").pack(side="left", fill="y", padx=4, pady=2)
+
+        ttk.Button(tb, text="XML", width=6, command=self.on_view_xml).pack(side="left", padx=(0, 3))
+        ttk.Button(tb, text="VBA", width=6, command=self.on_view_vba).pack(side="left", padx=(0, 3))
+        if _open_vba_workbench is not None:
+            ttk.Button(tb, text="COM VBA", width=9, command=self.on_open_vba_workbench).pack(
+                side="left", padx=(0, 3)
+            )
+        ttk.Button(tb, text="Validate", width=8, command=self.on_validate).pack(side="left")
+
+        self.lbl_doc_badge = ttk.Label(tb, text="Untitled", font=FONT_UI_SMALL, foreground=C_TEXT_MUTED)
+        self.lbl_doc_badge.pack(side="right", padx=(6, 2))
+
+        ttk.Separator(self, orient="horizontal").pack(side="top", fill="x")
+
+        # 2. Slim Status Bar (pack bottom-first so separator sits cleanly ABOVE status bar, never below)
+        sb = ttk.Frame(self, padding=(10, 4))
+        sb.pack(side="bottom", fill="x")
+        ttk.Separator(self, orient="horizontal").pack(side="bottom", fill="x")
+
+        self.lbl_status = ttk.Label(sb, text="Ready", font=FONT_UI_SMALL, foreground=C_TEXT_SECONDARY)
+        self.lbl_status.pack(side="left")
+
+        self.lbl_counts = ttk.Label(sb, text="", font=FONT_UI_SMALL, foreground=C_TEXT_MUTED)
+        self.lbl_counts.pack(side="right")
+
+        # 3. Main 2-column PanedWindow (Tree | Properties) fills remaining workspace
+        self.paned = ttk.PanedWindow(self, orient="horizontal")
+        self.paned.pack(side="top", fill="both", expand=True)
+
+        self.tree_pane = TreePane(self.paned, self, on_select=self._on_tree_select)
+        self.prop_pane = PropPane(self.paned, self)
+
+        self.paned.add(self.tree_pane, weight=45)
+        self.paned.add(self.prop_pane, weight=55)
+        self.paned.bind("<Configure>", self._on_paned_configure)
+        self.paned.bind("<B1-Motion>", self._clamp_sash, add="+")
+        self.paned.bind("<ButtonRelease-1>", self._clamp_sash, add="+")
+
+    def _pane_min_widths(self) -> tuple[int, int]:
+        """Return DPI-aware `(min_tree_w, min_prop_w)` so neither pane clips its controls."""
+        min_left = max(380, self.tree_pane.min_required_width())
+        min_right = max(360, int(round(360 * min_left / 380)))
+        return min_left, min_right
+
+    def _clamp_sash(self, _event=None) -> None:
+        pw = self.paned.winfo_width()
+        if pw <= 1:
+            return
+        min_left, min_right = self._pane_min_widths()
+        max_left = pw - min_right
+        if max_left < min_left:
+            return
+        try:
+            cur = self.paned.sashpos(0)
+            clamped = max(min_left, min(cur, max_left))
+            if clamped != cur:
+                self.paned.sashpos(0, clamped)
         except tk.TclError:
             pass
 
-        style.configure(
-            "Treeview",
-            background=C_TREE_BG,
-            fieldbackground=C_TREE_BG,
-            foreground=C_TREE_FG,
-            rowheight=_TREE_ROW_HEIGHT,
-            font=FONT_UI_TREE,
-            borderwidth=0,
-            relief="flat",
-            indent=18,
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", C_TREE_SEL_BG)],
-            foreground=[("selected", C_TREE_SEL_FG)],
-        )
-        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-        style.layout(
-            "Treeview.Item",
-            [
-                (
-                    "Treeitem.padding",
-                    {
-                        "sticky": "nswe",
-                        "children": [
-                            ("Treeitem.image", {"side": "left", "sticky": ""}),
-                            (
-                                "Treeitem.focus",
-                                {
-                                    "side": "left",
-                                    "sticky": "",
-                                    "children": [("Treeitem.text", {"side": "left", "sticky": ""})],
-                                },
-                            ),
-                        ],
-                    },
-                )
-            ],
-        )
+    def _on_paned_configure(self, event) -> None:
+        if event.width < 300:
+            return
+        min_left, min_right = self._pane_min_widths()
+        max_left = event.width - min_right
+        if max_left < min_left:
+            return
+        if self._pending_sash_ratio is not None:
+            ratio = self._pending_sash_ratio
+            self._pending_sash_ratio = None
+            pos = max(min_left, min(int(round(event.width * ratio)), max_left))
+            try:
+                self.paned.sashpos(0, pos)
+            except tk.TclError:
+                pass
+            return
+        self._clamp_sash()
 
-        for orient in ("Vertical", "Horizontal"):
-            sname = f"{orient}.TScrollbar"
-            style.configure(
-                sname,
-                background=C_CHIP_BG,
-                troughcolor=C_SURFACE_SUBTLE,
-                bordercolor=C_SURFACE_SUBTLE,
-                arrowcolor=C_TEXT_MUTED,
-                lightcolor=C_CHIP_BG,
-                darkcolor=C_CHIP_BG,
-                gripcount=0,
-                width=_SCROLLBAR_SIZE,
-            )
-            style.map(
-                sname,
-                background=[("active", C_CHIP_HOVER), ("pressed", C_BORDER_HOVER)],
-            )
-
-    def _focus_in_text_input(self) -> bool:
+    def _focus_in_input(self) -> bool:
         try:
             w = self.focus_get()
         except (tk.TclError, KeyError):
             return False
-        return isinstance(w, (tk.Entry, tk.Text))
+        return isinstance(w, (tk.Entry, tk.Text, tk.Listbox, ttk.Entry, ttk.Combobox))
+
+    def _handle_ctrl_s(self, event) -> str:
+        # Check physical Shift modifier bit (0x0001) so CapsLock never hijacks Ctrl+S into Save As.
+        if event.state & 0x0001:
+            self.on_save_as()
+        else:
+            self.on_save()
+        return "break"
 
     def _bind_shortcuts(self) -> None:
-        always = (
+        self.bind("<Control-s>", self._handle_ctrl_s)
+        self.bind("<Control-S>", self._handle_ctrl_s)
+        self.bind("<Control-Shift-s>", lambda _e: (self.on_save_as(), "break")[1])
+        self.bind("<Control-Shift-S>", lambda _e: (self.on_save_as(), "break")[1])
+
+        for seq, fn in (
             ("<Control-o>", self.on_open_file),
             ("<Control-O>", self.on_open_file),
-            ("<Control-s>", self.on_save),
-            ("<Control-S>", self.on_save_as),
-            ("<Control-Shift-s>", self.on_save_as),
-            ("<Control-Shift-S>", self.on_save_as),
+            ("<Control-f>", self.tree_pane.focus_filter),
+            ("<Control-F>", self.tree_pane.focus_filter),
             ("<Control-w>", self.on_close_document),
             ("<Control-W>", self.on_close_document),
-            ("<F9>", self.on_test_in_office),
-        )
-        for seq, action in always:
-            self.bind(seq, lambda _e, a=action: (a(), "break")[1])
+            ("<F6>", self.on_view_xml),
+            ("<F7>", self.on_view_vba),
+            ("<F8>", self.on_validate),
+        ):
+            self.bind(seq, lambda _e, f=fn: (f(), "break")[1])
+        if _open_vba_workbench is not None:
+            self.bind("<Shift-F7>", lambda _e: (self.on_open_vba_workbench(), "break")[1])
 
-        non_text = (
-            ("<Control-z>", self.on_tree_undo),
-            ("<Control-Z>", self.on_tree_undo),
-            ("<Control-y>", self.on_tree_redo),
-            ("<Control-Y>", self.on_tree_redo),
-            ("<Control-d>", self.on_duplicate_node),
-            ("<Control-D>", self.on_duplicate_node),
+        for seq, fn in (
+            ("<Control-z>", self.on_undo),
+            ("<Control-Z>", self.on_undo),
+            ("<Control-y>", self.on_redo),
+            ("<Control-Y>", self.on_redo),
             ("<Control-c>", self.on_copy_node),
             ("<Control-C>", self.on_copy_node),
             ("<Control-v>", self.on_paste_node),
             ("<Control-V>", self.on_paste_node),
-            ("<F2>", self.on_ctx_rename),
-            ("<Delete>", self.on_ctx_delete),
+            ("<Control-d>", self.on_duplicate_node),
+            ("<Control-D>", self.on_duplicate_node),
+            ("<F2>", self.on_rename_node),
+            ("<Delete>", self.on_delete_node),
             ("<Alt-Up>", self.on_move_up),
             ("<Alt-Down>", self.on_move_down),
-        )
-        for seq, action in non_text:
-            self.bind(
-                seq,
-                lambda _e, a=action: None if self._focus_in_text_input() else (a(), "break")[1],
-            )
-
-    # =========================================================================
-    # UI CONSTRUCTION (PROPOSAL A — PURE-GUI VISUAL STUDIO)
-    # =========================================================================
-    def _build_ui(self) -> None:
-        self._build_menubar()
-
-        self.main_container = tk.Frame(self, bg=C_BG_WINDOW, padx=12, pady=0)
-        self.main_container.pack(fill="both", expand=True)
-
-        self._build_status_bar()
-        self._build_welcome_screen()
-
-        self.studio_body = tk.Frame(self.main_container, bg=C_BG_WINDOW)
-        self._build_command_bar()
-        self._build_top_ribbon_canvas()
-        self._build_bottom_workspace()
-
-    def _build_welcome_screen(self) -> None:
-        """Minimal Single-Column Welcome Studio shown when no document is open (zero dead voids)."""
-        self.welcome_frame = tk.Frame(self.main_container, bg=C_BG_WINDOW)
-
-        card = tk.Frame(
-            self.welcome_frame,
-            bg=C_BG_CARD,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
-            padx=40,
-            pady=32,
-        )
-        card.place(relx=0.5, rely=0.47, anchor="center", width=660)
-
-        # Header emblem + title
-        self._welcome_icons_32 = UIIconVault.get_photos(32, master=self)
-        top = tk.Frame(card, bg=C_BG_CARD)
-        top.pack(fill="x")
-        tk.Label(
-            top,
-            image=self._welcome_icons_32.get("office_excel", ""),
-            bg=C_BG_CARD,
-        ).pack(side="left", padx=(0, 12))
-
-        title_col = tk.Frame(top, bg=C_BG_CARD)
-        title_col.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            title_col,
-            text=f"{__app_name__}",
-            font=("Segoe UI", 17, "bold"),
-            bg=C_BG_CARD,
-            fg=C_TEXT_PRIMARY,
-            anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            title_col,
-            text="Design custom Excel, Word & PowerPoint ribbons visually — zero XML coding required.",
-            font=("Segoe UI", 10),
-            bg=C_BG_CARD,
-            fg=C_TEXT_MUTED,
-            anchor="w",
-        ).pack(fill="x", pady=(2, 0))
-
-        # Primary CTA row
-        cta_row = tk.Frame(card, bg=C_BG_CARD, pady=18)
-        cta_row.pack(fill="x")
-        self._welcome_open_btn = create_studio_button(
-            cta_row,
-            "Open Office File...  (Ctrl+O)",
-            self.on_open_file,
-            primary=True,
-        )
-        self._welcome_open_btn.pack(side="left")
-
-        # Recent Documents section
-        self._welcome_recents_wrap = tk.Frame(card, bg=C_BG_CARD)
-        self._welcome_recents_wrap.pack(fill="x", pady=(0, 14))
-
-        # Subtle divider + 3-step workflow strip
-        tk.Frame(card, bg=C_BORDER, height=1).pack(fill="x", pady=(4, 14))
-        steps_row = tk.Frame(card, bg=C_BG_CARD)
-        steps_row.pack(fill="x")
-        step_specs = (
-            ("1. Open Document", "Supports .xlsm, .docx, .pptx with safe working copy"),
-            ("2. Design Visually", "Click directly on the Ribbon to add tabs, icons & controls"),
-            ("3. Link VBA & Test", "Scan macros, fix signatures & test in Office (F9)"),
-        )
-        for idx, (st_title, st_desc) in enumerate(step_specs):
-            col = tk.Frame(steps_row, bg=C_SURFACE_SUBTLE, padx=10, pady=8)
-            col.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
-            steps_row.columnconfigure(idx, weight=1, uniform="welcome_step")
-            tk.Label(
-                col, text=st_title, font=FONT_UI_BODY_BOLD, bg=C_SURFACE_SUBTLE, fg=C_ACCENT, anchor="w"
-            ).pack(fill="x")
-            tk.Label(
-                col,
-                text=st_desc,
-                font=FONT_UI_CAPTION,
-                bg=C_SURFACE_SUBTLE,
-                fg=C_TEXT_MUTED,
-                anchor="w",
-                justify="left",
-                wraplength=170,
-            ).pack(fill="x", pady=(2, 0))
-
-    def _refresh_welcome_recents(self) -> None:
-        for child in self._welcome_recents_wrap.winfo_children():
-            child.destroy()
-        recents = get_recent_files(existing_only=True)[:5]
-        if not recents:
-            return
-        tk.Label(
-            self._welcome_recents_wrap,
-            text="RECENT DOCUMENTS",
-            font=FONT_UI_CAPTION_BOLD,
-            bg=C_BG_CARD,
-            fg=C_TEXT_MUTED,
-            anchor="w",
-        ).pack(fill="x", pady=(0, 6))
-
-        list_box = tk.Frame(
-            self._welcome_recents_wrap,
-            bg=C_BG_CARD,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
-        )
-        list_box.pack(fill="x")
-        for idx, path in enumerate(recents):
-            if idx > 0:
-                tk.Frame(list_box, bg="#eef2f7", height=1).pack(fill="x")
-            ext = os.path.splitext(path)[1].lower()
-            ico_key = (
-                "office_word" if ext.startswith((".doc", ".dot"))
-                else "office_powerpoint" if ext.startswith((".ppt", ".pot"))
-                else "office_excel"
-            )
-            row = tk.Frame(list_box, bg=C_BG_CARD, padx=10, pady=7, cursor="hand2")
-            row.pack(fill="x")
-            ico = tk.Label(row, image=self.ui_icons.get(ico_key, ""), bg=C_BG_CARD, cursor="hand2")
-            ico.pack(side="left", padx=(0, 8))
-            name_lbl = tk.Label(
-                row, text=os.path.basename(path), font=FONT_UI_BODY_BOLD, bg=C_BG_CARD, fg=C_TEXT_PRIMARY, cursor="hand2"
-            )
-            name_lbl.pack(side="left")
-            dir_lbl = tk.Label(
-                row, text=os.path.dirname(path), font=FONT_UI_CAPTION, bg=C_BG_CARD, fg=C_TEXT_MUTED, anchor="e", cursor="hand2"
-            )
-            dir_lbl.pack(side="right", fill="x", expand=True, padx=(12, 0))
-            ws = (row, ico, name_lbl, dir_lbl)
-
-            def _enter(_e, items=ws):
-                for w in items:
-                    w.configure(bg=C_TREE_HOVER_BG)
-
-            def _leave(_e, items=ws):
-                for w in items:
-                    w.configure(bg=C_BG_CARD)
-
-            def _click(_e, p=path):
-                self._open_recent_file(p)
-
-            for w in ws:
-                w.bind("<Enter>", _enter, add="+")
-                w.bind("<Leave>", _leave, add="+")
-                w.bind("<Button-1>", _click, add="+")
-
-    def _sync_workspace_visibility(self) -> None:
-        has_doc = self.work_copy is not None
-        if has_doc:
-            if self.welcome_frame.winfo_manager():
-                self.welcome_frame.pack_forget()
-            if not self.studio_body.winfo_manager():
-                self.studio_body.pack(side="top", fill="both", expand=True)
-        else:
-            self._refresh_welcome_recents()
-            if self.studio_body.winfo_manager():
-                self.studio_body.pack_forget()
-            if not self.welcome_frame.winfo_manager():
-                self.welcome_frame.pack(side="top", fill="both", expand=True)
-
-    def _build_menubar(self) -> None:
-        menubar = FlatMenuBar(self)
-        menubar.pack(side="top", fill="x")
-        self.menubar = menubar
-        self._menus: dict[str, FlatPopupMenu] = {}
-
-        def make_menu() -> FlatPopupMenu:
-            return FlatPopupMenu(self)
-
-        def icon_opts(key: str) -> dict[str, object]:
-            return {
-                "image": self.ui_icons[key],
-                "disabled_image": self.ui_disabled_icons[key],
-            }
-
-        def menu(title: str, refresh=None) -> FlatPopupMenu:
-            m = menubar.add_menu(title, postcommand=refresh)
-            self._menus[title] = m
-            return m
-
-        # File Menu (includes XML Exchange submenu — zero XML editor)
-        m = menu("File", self._refresh_file_menu)
-        m.add_command(label="Open...", accelerator="Ctrl+O", command=self.on_open_file, **icon_opts("open_file"))
-        self._recent_menu = make_menu()
-        m.add_cascade(label="Open Recent", menu=self._recent_menu, **icon_opts("open_file"))
-        m.add_command(label="Close", accelerator="Ctrl+W", command=self.on_close_document, **icon_opts("clear"))
-        m.add_command(label="Save", accelerator="Ctrl+S", command=self.on_save, **icon_opts("save"))
-        m.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.on_save_as, **icon_opts("save"))
-        m.add_separator()
-        xml_ex = make_menu()
-        xml_ex.add_command(label="Import XML File...", command=self.on_import_xml_file, **icon_opts("open_file"))
-        xml_ex.add_command(label="Export XML File...", command=self.on_export_xml_file, **icon_opts("save"))
-        xml_ex.add_command(label="Copy XML to Clipboard", command=self.on_copy_xml, **icon_opts("copy"))
-        m.add_cascade(label="XML Exchange", menu=xml_ex, **icon_opts("sync"))
-        m.add_separator()
-        m.add_command(label="Test in Office", accelerator="F9", command=self.on_test_in_office, **icon_opts("vba_scan"))
-        m.add_command(label="Restore Session Backup...", command=self.on_restore_backup, **icon_opts("sync"))
-        m.add_separator()
-        m.add_command(label="Remove Custom UI...", command=self.on_remove_custom_ui, **icon_opts("delete"))
-        m.add_separator()
-        m.add_command(label="Exit", command=self.on_close_request, **icon_opts("clear"))
-
-        # Edit Menu
-        m = menu("Edit", self._refresh_edit_menu)
-        m.add_command(label="Undo", accelerator="Ctrl+Z", command=self.on_tree_undo, **icon_opts("sync"))
-        m.add_command(label="Redo", accelerator="Ctrl+Y", command=self.on_tree_redo, **icon_opts("sync"))
-        m.add_separator()
-        m.add_command(label="Duplicate", accelerator="Ctrl+D", command=self.on_duplicate_node, **icon_opts("copy"))
-        m.add_command(label="Copy Node", accelerator="Ctrl+C", command=self.on_copy_node, **icon_opts("copy"))
-        m.add_command(label="Paste Node", accelerator="Ctrl+V", command=self.on_paste_node, **icon_opts("insert_after"))
-        m.add_separator()
-        m.add_command(label="Rename Label...", accelerator="F2", command=self.on_ctx_rename, **icon_opts("rename"))
-        m.add_command(label="Move Up", accelerator="Alt+Up", command=self.on_move_up, **icon_opts("move_up"))
-        m.add_command(label="Move Down", accelerator="Alt+Down", command=self.on_move_down, **icon_opts("move_down"))
-        m.add_separator()
-        m.add_command(label="Delete", accelerator="Del", command=self.on_ctx_delete, **icon_opts("delete"))
-
-        # Insert Menu
-        m = menu("Insert", self._refresh_insert_menu)
-        m.add_command(label="New Custom Tab...", command=self.on_add_tab, **icon_opts("add_tab"))
-        m.add_command(label="New Group in Built-in Tab...", command=self.on_add_builtin_group, **icon_opts("tab_builtin"))
-        m.add_command(label="Add Group inside Tab...", command=self.on_add_group, **icon_opts("add_group"))
-        controls = make_menu()
-        for label, ico_key, cmd in (
-            ("Button...", "button", self.on_add_button),
-            ("DropDown...", "dropdown", self.on_add_dropdown),
-            ("EditBox...", "editbox", self.on_add_editbox),
-            ("Menu...", "menu", self.on_add_menu),
-            ("CheckBox...", "checkbox", lambda: self.on_add_special_control("checkBox")),
-            ("ToggleButton...", "togglebutton", lambda: self.on_add_special_control("toggleButton")),
-            ("Separator", "separator", self.on_add_separator),
         ):
-            controls.add_command(label=label, command=cmd, **icon_opts(ico_key))
-        m.add_cascade(label="Insert Control", menu=controls, **icon_opts("add_button"))
-        m.add_separator()
-        templates = make_menu()
-        for tpl_key, (tpl_title, _tpl_xml) in STARTER_TEMPLATES.items():
-            templates.add_command(
-                label=tpl_title,
-                command=lambda k=tpl_key: self.on_apply_template(k),
-                **icon_opts("star"),
-            )
-        m.add_cascade(label="Apply Starter Template", menu=templates, **icon_opts("star"))
+            self.bind(seq, lambda _e, f=fn: None if self._focus_in_input() else (f(), "break")[1])
 
-        # Tools Menu
-        m = menu("Tools", self._refresh_tools_menu)
-        m.add_command(label="Test in Office", accelerator="F9", command=self.on_test_in_office, **icon_opts("vba_scan"))
-        m.add_separator()
-        m.add_command(label="VBA Macros Tab", command=lambda: self.open_macro_manager(), **icon_opts("macro"))
-        m.add_command(label="Custom Icons Tab", command=self.on_open_custom_icons, **icon_opts("image"))
-        m.add_separator()
-        m.add_command(label="Scan VBA Project", command=self.on_scan_vba, **icon_opts("vba_scan"))
-        m.add_command(label="Generate All VBA Callbacks...", command=self.on_generate_all_vba, **icon_opts("copy"))
+    # ------------------------------------------------------------------ state & refresh
+    @staticmethod
+    def _freeze_value(val):
+        if isinstance(val, dict):
+            return tuple((k, RibbonDesignerStudio._freeze_value(v)) for k, v in sorted(val.items()))
+        if isinstance(val, list):
+            return tuple(RibbonDesignerStudio._freeze_value(v) for v in val)
+        return val
 
-    def _build_command_bar(self) -> None:
-        bar = tk.Frame(self.studio_body, bg=C_BG_WINDOW, pady=6)
-        bar.pack(side="top", fill="x")
-
-        self.btn_open = create_studio_button(
-            bar,
-            "Open",
-            self.on_open_file,
-            variant="chip",
-            icon=self.ui_icons["open_file"],
-            disabled_icon=self.ui_disabled_icons["open_file"],
-            tooltip="Open",
-            tooltip_shortcut="Ctrl+O",
+    @classmethod
+    def _node_signature(cls, node: RibbonNode) -> tuple:
+        return (
+            node.node_type,
+            node.node_id,
+            node.label,
+            cls._freeze_value(node.attributes),
+            cls._freeze_value(node.preserved_blocks) if node.node_type == "root" else (),
+            tuple(cls._node_signature(ch) for ch in node.children),
         )
-        self.btn_open.pack(side="left", padx=(0, 6))
 
-        self.btn_save = create_studio_button(
-            bar,
-            "Save",
-            self.on_save,
-            variant="chip",
-            icon=self.ui_icons["save"],
-            disabled_icon=self.ui_disabled_icons["save"],
-            tooltip="Save",
-            tooltip_shortcut="Ctrl+S",
+    def _design_signature(self) -> tuple:
+        model_sig = self._node_signature(self.ribbon_model) if self._has_content() else None
+        cache = self._icon_hash_cache
+        icons_sig_list: list[tuple[str, bytes]] = []
+        for k, v in sorted(self.custom_icons.items()):
+            cached = cache.get(k)
+            if cached is not None and cached[0] is v:
+                digest = cached[1]
+            else:
+                digest = hashlib.blake2b(v, digest_size=16).digest()
+                cache[k] = (v, digest)
+            icons_sig_list.append((k, digest))
+        if len(cache) > len(self.custom_icons):
+            for stale in set(cache.keys()) - self.custom_icons.keys():
+                cache.pop(stale, None)
+        return (model_sig, self.xml_namespace, tuple(icons_sig_list))
+
+    def _has_content(self) -> bool:
+        pb = self.ribbon_model.preserved_blocks
+        return bool(
+            self.ribbon_model.children
+            or self.ribbon_model.active_preserved_tags()
+            or self.ribbon_model.attributes
+            or pb.get("customui_attribs")
+            or pb.get("ribbon_attribs")
+            or pb.get("documentation")
+            or pb.get("customui_leading_comments")
+            or pb.get("customui_trailing_comments")
+            or pb.get("ribbon_leading_comments")
+            or pb.get("ribbon_trailing_comments")
         )
-        self.btn_save.pack(side="left", padx=(0, 10))
 
-        self.btn_undo = create_studio_button(
-            bar,
-            "Undo",
-            self.on_tree_undo,
-            variant="chip",
-            tooltip="Undo",
-            tooltip_shortcut="Ctrl+Z",
+    def is_dirty(self) -> bool:
+        return self._design_signature() != self._saved_signature
+
+    def _mark_saved(self) -> None:
+        self._saved_signature = self._design_signature()
+
+    def set_status(self, message: str, *, error: bool = False, ok: bool = False) -> None:
+        fg = C_DANGER if error else (C_SUCCESS if ok else C_TEXT_SECONDARY)
+        self.lbl_status.configure(text=message, foreground=fg)
+
+    def _refresh_all(self, select_node: RibbonNode | None = None) -> None:
+        if select_node is not None:
+            self.selected_node = select_node
+        if self.selected_node is None:
+            self.selected_node = self.ribbon_model
+
+        self.tree_pane.refresh(select_node=self.selected_node)
+        self.prop_pane.refresh(self.selected_node)
+        self._update_chrome()
+
+    def _refresh_node_in_place(self, node: RibbonNode, *, refresh_inspector: bool = False) -> None:
+        self.tree_pane.update_node(node)
+        if refresh_inspector and self.selected_node is node:
+            self.prop_pane.refresh(node)
+        elif self.selected_node is node:
+            self.prop_pane.update_header(node)
+        self._update_chrome()
+
+    def _update_chrome(self) -> None:
+        dirty = self.is_dirty()
+        fname = os.path.basename(self.file_path) if self.file_path else "Untitled"
+        star = " *" if dirty else ""
+        self.title(f"{fname}{star} — {__app_name__} v{__version__}")
+        self.lbl_doc_badge.configure(
+            text=f"{fname}  ({self.xml_part_label}){star}",
+            foreground=C_PRIMARY if dirty else C_TEXT_MUTED,
         )
-        self.btn_undo.pack(side="left", padx=(0, 4))
 
-        self.btn_redo = create_studio_button(
-            bar,
-            "Redo",
-            self.on_tree_redo,
-            variant="chip",
-            tooltip="Redo",
-            tooltip_shortcut="Ctrl+Y",
-        )
-        self.btn_redo.pack(side="left", padx=(0, 10))
+        tabs = len(self.ribbon_model.children)
+        groups = sum(len(t.children) for t in self.ribbon_model.children)
+        controls = self._count_controls(self.ribbon_model)
+        self.lbl_counts.configure(text=f"{tabs} Tab · {groups} Group · {controls} Control")
+        self._update_action_states()
+        if self._viewers:
+            self._sync_open_viewers()
+        if _refresh_vba_workbench is not None:
+            _refresh_vba_workbench(self)
 
-        self.btn_test = create_studio_button(
-            bar,
-            "Test in Office",
-            self.on_test_in_office,
-            variant="chip",
-            icon=self.ui_icons["vba_scan"],
-            disabled_icon=self.ui_disabled_icons["vba_scan"],
-            tooltip="Test in Office",
-            tooltip_shortcut="F9",
-        )
-        self.btn_test.pack(side="left")
-
-        # Right-aligned Document Pill
-        self._doc_pill = tk.Label(
-            bar,
-            text="No document open",
-            font=FONT_UI_CAPTION_BOLD,
-            bg=C_SURFACE_SUBTLE,
-            fg=C_TEXT_MUTED,
-            highlightbackground=C_BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=4,
-        )
-        self._doc_pill.pack(side="right")
-        attach_tooltip(self._doc_pill, self._get_document_status_tooltip)
-
-    def _build_top_ribbon_canvas(self) -> None:
-        self.ribbon_canvas = LivePreviewPane(
-            self.studio_body,
-            ui_icons=self.ui_icons,
-            on_select_key=self.select_node_by_key,
-            on_open_file=self.on_open_file,
-            on_open_recent=self._open_recent_file,
-            on_add_tab=self.on_add_tab,
-            on_add_builtin_group=self.on_add_builtin_group,
-            on_add_group=self._on_canvas_add_group,
-            on_add_control=self._on_canvas_add_control,
-            on_apply_template=self.on_apply_template,
-        )
-        self.ribbon_canvas.pack(side="top", fill="x", pady=(0, 8))
-
-    def _build_bottom_workspace(self) -> None:
-        self.workspace = tk.PanedWindow(
-            self.studio_body,
-            orient="horizontal",
-            bg=C_BG_WINDOW,
-            bd=0,
-            sashwidth=_SPLIT_SASH_WIDTH,
-            sashrelief="flat",
-            sashcursor="sb_h_double_arrow",
-            showhandle=False,
-            opaqueresize=True,
-        )
-        self.workspace.pack(side="top", fill="both", expand=True)
-        self.workspace.bind("<Configure>", self._apply_split_ratio, add="+")
-        self.workspace.bind("<ButtonRelease-1>", self._remember_split_ratio, add="+")
-
-        # Left Pane: Full-Height Structure Explorer
-        self.explorer_pane = ExplorerPane(
-            self.workspace,
-            studio=self,
-            on_select_node=self._on_explorer_selection,
-        )
-        self.workspace.add(self.explorer_pane, minsize=_SPLIT_LEFT_MIN, stretch="always")
-
-        # Right Pane: Tabbed Visual Workspace (Properties | VBA Macros | Icons)
-        self.workspace_tabs = WorkspaceTabsPane(
-            self.workspace,
-            on_before_switch=self._flush_inspector_edits,
-            on_after_switch=self._on_workspace_tab_changed,
-        )
-        self.workspace.add(self.workspace_tabs, minsize=_SPLIT_RIGHT_MIN, stretch="always")
-
-        self.properties_inspector = PropertiesInspector(self.workspace_tabs.content_area, studio=self)
-        self.macro_pane = MacroManagerPane(self.workspace_tabs.content_area, studio=self)
-        self.icons_pane = CustomIconsPane(self.workspace_tabs.content_area, studio=self)
-
-        self.workspace_tabs.add_tab("properties", "Properties", self.properties_inspector, icon=self.ui_icons["rename"])
-        self.workspace_tabs.add_tab("vba", "VBA Macros", self.macro_pane, icon=self.ui_icons["macro"])
-        self.workspace_tabs.add_tab("icons", "Icons", self.icons_pane, icon=self.ui_icons["image"])
-
-    def _build_status_bar(self) -> None:
-        bar = tk.Frame(self.main_container, bg=C_BG_WINDOW, pady=5)
-        bar.pack(side="bottom", fill="x")
-
-        self.lbl_status = tk.Label(
-            bar,
-            text="Ready",
-            font=FONT_UI_BODY,
-            bg=C_BG_WINDOW,
-            fg=C_TEXT_SECONDARY,
-            anchor="w",
-        )
-        self.lbl_status.pack(side="left", fill="x", expand=True)
-        attach_tooltip(self.lbl_status, lambda: self._message_detail)
-
-        self.lbl_meta = tk.Label(
-            bar,
-            text="",
-            font=FONT_UI_CAPTION,
-            bg=C_BG_WINDOW,
-            fg=C_TEXT_MUTED,
-            anchor="e",
-        )
-        self.lbl_meta.pack(side="right")
-
-    # =========================================================================
-    # SPLITTER RATIO
-    # =========================================================================
-    def _split_position_for(self, width: int, ratio: float) -> int:
-        x = int(width * ratio)
-        upper = width - _SPLIT_RIGHT_MIN - _SPLIT_SASH_WIDTH
-        return max(_SPLIT_LEFT_MIN, min(x, upper)) if upper >= _SPLIT_LEFT_MIN else _SPLIT_LEFT_MIN
-
-    def _apply_split_ratio(self, _event=None) -> None:
-        width = self.workspace.winfo_width()
-        if width <= 1 or width == self._split_last_width:
-            return
-        self._split_last_width = width
-        if self._split_after_id is not None:
-            try:
-                self.after_cancel(self._split_after_id)
-            except tk.TclError:
-                pass
-        self._split_after_id = self.after_idle(self._place_sash)
-
-    def _place_sash(self) -> None:
-        self._split_after_id = None
-        if not self.winfo_exists():
-            return
-        w = self.workspace.winfo_width()
-        if w > _SPLIT_LEFT_MIN + _SPLIT_RIGHT_MIN:
-            try:
-                self.workspace.sash_place(0, self._split_position_for(w, self._split_ratio), 0)
-            except tk.TclError:
-                pass
-
-    def _remember_split_ratio(self, _event=None) -> None:
-        w = self.workspace.winfo_width()
-        if w > _SPLIT_LEFT_MIN + _SPLIT_RIGHT_MIN:
-            try:
-                sx, _ = self.workspace.sash_coord(0)
-                self._split_ratio = max(0.18, min(0.55, sx / w))
-            except tk.TclError:
-                pass
-
-    # =========================================================================
-    # MENU REFRESHERS
-    # =========================================================================
-    def _set_menu_states(self, title: str, states: dict[str, bool]) -> None:
-        m = self._menus[title]
-        for label, enabled in states.items():
-            m.entryconfigure(label, state="normal" if enabled else "disabled")
-
-    def _refresh_file_menu(self) -> None:
-        has_doc = self.work_copy is not None
-        has_backup = bool(has_doc and self.work_copy and list_session_backups(self.work_copy.source_path))
-        self._recent_menu.delete(0, "end")
-        recents = get_recent_files(existing_only=True)
-        if recents:
-            for idx, r_path in enumerate(recents[:10], start=1):
-                ext = os.path.splitext(r_path)[1].lower()
-                r_ico = (
-                    "office_word" if ext.startswith((".doc", ".dot"))
-                    else "office_powerpoint" if ext.startswith((".ppt", ".pot"))
-                    else "office_excel" if ext.startswith(".xls")
-                    else "open_file"
-                )
-                self._recent_menu.add_command(
-                    label=f"{idx}. {os.path.basename(r_path)}  ({os.path.dirname(r_path)})",
-                    image=self.ui_icons[r_ico],
-                    disabled_image=self.ui_disabled_icons[r_ico],
-                    compound="left",
-                    command=lambda p=r_path: self._open_recent_file(p),
-                )
-            self._recent_menu.add_separator()
-            self._recent_menu.add_command(
-                label="Clear Recent Files",
-                image=self.ui_icons["clear"],
-                disabled_image=self.ui_disabled_icons["clear"],
-                compound="left",
-                command=lambda: (clear_recent_files(), self.set_message("Cleared recent files list.")),
-            )
+    @staticmethod
+    def _set_btn_enabled(btn: ttk.Button, enabled: bool) -> None:
+        if enabled:
+            btn.state(["!disabled"])
         else:
-            self._recent_menu.add_command(label="(No recent files)", state="disabled")
+            btn.state(["disabled", "!alternate"])
 
-        self._set_menu_states(
-            "File",
-            {
-                "Close": has_doc,
-                "Save": has_doc,
-                "Save As...": has_doc,
-                "XML Exchange": has_doc,
-                "Test in Office": has_doc,
-                "Restore Session Backup...": has_backup,
-                "Remove Custom UI...": has_doc,
-            },
-        )
-
-    def _refresh_edit_menu(self) -> None:
-        node = self.selected_node
-        is_node = node is not None
-        builtin_tab = is_node and node.node_type == "tab" and "idMso" in node.attributes
-        self._set_menu_states(
-            "Edit",
-            {
-                "Undo": bool(self._tree_undo_stack),
-                "Redo": bool(self._tree_redo_stack),
-                "Duplicate": is_node and not builtin_tab,
-                "Copy Node": is_node and not builtin_tab,
-                "Paste Node": self._clipboard_node is not None,
-                "Rename Label...": is_node and not builtin_tab and node.node_type not in ("separator", "menuSeparator"),
-                "Move Up": is_node,
-                "Move Down": is_node,
-                "Delete": is_node,
-            },
-        )
-
-    def _refresh_insert_menu(self) -> None:
-        has_doc = self.work_copy is not None
-        self._set_menu_states(
-            "Insert",
-            {
-                "New Custom Tab...": has_doc,
-                "New Group in Built-in Tab...": has_doc,
-                "Add Group inside Tab...": has_doc and self._get_target_tab() is not None,
-                "Insert Control": has_doc and self._get_target_group() is not None,
-                "Apply Starter Template": has_doc,
-            },
-        )
-
-    def _refresh_tools_menu(self) -> None:
-        has_doc = self.work_copy is not None
-        self._set_menu_states(
-            "Tools",
-            {
-                "Test in Office": has_doc,
-                "Scan VBA Project": has_doc,
-                "Generate All VBA Callbacks...": has_doc,
-            },
-        )
-
-    # =========================================================================
-    # SINGLE SOURCE OF TRUTH & UNIFIED REFRESH
-    # =========================================================================
-    def _office_host(self) -> str:
-        if self.work_copy is None:
-            return "excel"
-        if self._detected_host in ("excel", "word", "powerpoint"):
-            return self._detected_host
-        detected = detect_office_host(self.work_copy.path)
-        if detected in ("excel", "word", "powerpoint"):
-            self._detected_host = detected
-            return detected
-        ext = os.path.splitext(self.work_copy.source_path)[1].lower()
-        if ext.startswith((".doc", ".dot")):
-            return "word"
-        if ext.startswith((".ppt", ".pot", ".ppa", ".pps")):
-            return "powerpoint"
-        return "excel"
-
-    def _model_has_custom_ui(self) -> bool:
-        m = self.ribbon_model
-        if m.children or m.active_preserved_tags():
-            return True
-        if m.attributes.get("onLoad"):
-            return True
-        rib_attrs = m.preserved_blocks.get("ribbon_attribs", {})
-        return bool(rib_attrs.get("startFromScratch") == "true")
-
-    def _serialize_current_xml(self) -> str:
-        if not self._model_has_custom_ui():
-            return ""
-        return model_to_xml(self.ribbon_model, namespace=self._xml_namespace)
-
-    def _icons_signature(self) -> tuple:
-        return tuple(sorted((k, hash(v)) for k, v in self.custom_icons.items()))
-
-    def _current_design_signature(self, xml_str: str | None = None) -> tuple:
-        raw_xml = self._serialize_current_xml() if xml_str is None else xml_str
-        return (raw_xml.strip(), self._xml_namespace, self._icons_signature())
-
-    def _mark_saved_state(self, xml_str: str | None = None) -> None:
-        self._saved_signature = self._current_design_signature(xml_str=xml_str)
-        self._vba_dirty = False
-        self._refresh_document_status(xml_str=xml_str)
-
-    def _unsaved_parts(self, xml_str: str | None = None) -> list[str]:
-        if self.work_copy is None:
-            return []
-        cur_xml, cur_ns, cur_icons = self._current_design_signature(xml_str=xml_str)
-        saved_xml, saved_ns, saved_icons = self._saved_signature
-        parts = []
-        if cur_xml != saved_xml or cur_ns != saved_ns:
-            parts.append("Ribbon Design")
-        if cur_icons != saved_icons:
-            parts.append("Custom Icons")
-        if self._vba_dirty:
-            parts.append("VBA Code")
-        return parts
-
-    def is_dirty(self, xml_str: str | None = None) -> bool:
-        return bool(self._unsaved_parts(xml_str=xml_str))
-
-    def _flush_inspector_edits(self) -> None:
-        if hasattr(self, "properties_inspector"):
-            self.properties_inspector.flush_pending_edits()
-
-    def _on_workspace_tab_changed(self, key: str) -> None:
-        if key == "vba":
-            self.macro_pane.refresh(select=self.selected_node)
-        elif key == "icons":
-            self.icons_pane.refresh()
-        elif key == "properties":
-            self.properties_inspector.refresh()
-
-    def _selected_preview_key(self) -> str | None:
-        n = self.selected_node
-        if n is None:
-            return None
-        return n.attributes.get("idMso") or n.attributes.get("idQ") or n.node_id
-
-    def notify_model_changed(self) -> None:
-        """Single unified UI sync from `self.ribbon_model` to all Pure-GUI panes."""
-        self._sync_workspace_visibility()
-        has_doc = self.work_copy is not None
-        if not has_doc:
-            self._refresh_document_status(xml_str="")
-            return
-
-        host = self._office_host()
-        host_label = {"excel": "Excel", "word": "Word", "powerpoint": "PowerPoint"}[host]
-        xml_str = self._serialize_current_xml()
-        pv = build_ribbon_preview(xml_str, host=host) if xml_str else build_ribbon_preview("", host=host)
-
-        self.ribbon_canvas.update_preview(
-            pv,
-            self.custom_icons,
-            host_label=host_label,
-            has_document=True,
-            selected_key=self._selected_preview_key(),
-            preserved_tags=self.ribbon_model.active_preserved_tags(),
-            recent_files=[],
-        )
-        self.explorer_pane.refresh()
-
-        active_tab = self.workspace_tabs.active_tab()
-        if active_tab == "properties":
-            self.properties_inspector.refresh()
-        elif active_tab == "vba":
-            self.macro_pane.refresh(select=self.selected_node)
-        elif active_tab == "icons":
-            self.icons_pane.refresh()
-
-        vba_badge, vba_level = self.macro_pane.badge_summary()
-        self.workspace_tabs.set_badge("vba", vba_badge, vba_level)
-        icon_n = len(self.custom_icons)
-        self.workspace_tabs.set_badge("icons", str(icon_n) if icon_n else "", "idle")
-
-        self._refresh_document_status(xml_str=xml_str)
-
-    def _refresh_document_status(self, xml_str: str | None = None) -> None:
-        has_doc = self.work_copy is not None
-        dirty = self.is_dirty(xml_str=xml_str)
-
-        self.btn_save.set_variant("primary" if (has_doc and dirty) else "chip")
-        self.btn_save.config(state="normal" if has_doc else "disabled")
-        self.btn_undo.config(state="normal" if self._tree_undo_stack else "disabled")
-        self.btn_redo.config(state="normal" if self._tree_redo_stack else "disabled")
-        self.btn_test.config(state="normal" if has_doc else "disabled")
-
-        if not has_doc:
-            self._doc_pill.configure(
-                text="No document open",
-                bg=C_SURFACE_SUBTLE,
-                fg=C_TEXT_MUTED,
-                highlightbackground=C_BORDER,
+    @staticmethod
+    def _can_move_node(node: RibbonNode | None) -> tuple[bool, bool]:
+        if node is None or node.parent is None:
+            return False, False
+        parent = node.parent
+        if parent.node_type == "splitButton" or node.node_type == "dialogBoxLauncher":
+            return False, False
+        siblings = parent.children
+        try:
+            idx = siblings.index(node)
+        except ValueError:
+            return False, False
+        max_idx = len(siblings) - 1
+        if parent.node_type == "group":
+            launcher_idx = next(
+                (i for i, ch in enumerate(siblings) if ch.node_type == "dialogBoxLauncher"),
+                None,
             )
-            self.lbl_meta.configure(text="")
-            return
+            if launcher_idx is not None:
+                max_idx = launcher_idx - 1
+        return idx > 0, idx < max_idx
 
-        host = {"excel": "Excel", "word": "Word", "powerpoint": "PowerPoint"}[self._office_host()]
-        fname = os.path.basename(self.output_path)
-        if dirty:
-            self._doc_pill.configure(
-                text=f"{fname}  •  {host}  •  Unsaved",
-                bg=C_WARNING_BG,
-                fg=C_WARNING_TEXT,
-                highlightbackground=C_WARNING_TEXT,
-            )
-        else:
-            self._doc_pill.configure(
-                text=f"{fname}  •  {host}  •  Saved",
-                bg=C_SUCCESS_BG,
-                fg=C_SUCCESS_TEXT,
-                highlightbackground=C_SUCCESS_TEXT,
-            )
-
-        tabs = len([c for c in self.ribbon_model.children if c.node_type == "tab"])
-        groups = sum(len([g for g in t.children if g.node_type == "group"]) for t in self.ribbon_model.children)
-        ctrls = sum(len(g.children) for t in self.ribbon_model.children for g in t.children)
-        self.lbl_meta.configure(text=f"{host}  •  {tabs} tab(s)  •  {groups} group(s)  •  {ctrls} control(s)")
-
-    def _get_document_status_tooltip(self) -> str:
-        if self.work_copy is None:
-            return "Open an Office document (.xlsm, .docx, .pptx) to begin."
-        lines = [f"File: {self.output_path}"]
-        unsaved = self._unsaved_parts()
-        if unsaved:
-            lines.append("Unsaved changes: " + ", ".join(unsaved))
-        elif self._last_saved_at:
-            lines.append(f"All changes saved ({self._last_saved_at})")
-        else:
-            lines.append("No unsaved changes")
-        return "\n".join(lines)
-
-    def set_message(self, text: str, level: str = "idle", detail: str = "") -> None:
-        self._message_detail = detail
-        if hasattr(self, "lbl_status") and self.lbl_status.winfo_exists():
-            self.lbl_status.configure(text=text, fg=self._MESSAGE_COLORS.get(level, C_TEXT_SECONDARY))
-
-    # =========================================================================
-    # SELECTION SYNC (RIBBON CANVAS <-> EXPLORER <-> INSPECTOR <-> VBA TAB)
-    # =========================================================================
-    def _on_explorer_selection(self, node: RibbonNode | None, special: str | None) -> None:
-        # Update `selected_node` BEFORE flushing pending inline edits: PropertiesInspector commits
-        # against its previous `_active_node`, while any triggered `explorer_pane.refresh()` reads
-        # `studio.selected_node` so selection stays on the newly clicked row instead of snapping back.
-        self.selected_node = node
-        self._flush_inspector_edits()
-        if node is not None:
-            self.properties_inspector.refresh()
-            self.ribbon_canvas.set_selected_key(self._selected_preview_key())
-            if self.workspace_tabs.active_tab() == "vba":
-                self.macro_pane.refresh(select=node)
-            elif self.workspace_tabs.active_tab() == "icons":
-                self.icons_pane._update_action_states()
-        elif special in ("file", "document"):
-            self.properties_inspector.set_file_selected(True)
-            self.ribbon_canvas.set_selected_key(None)
-            if self.workspace_tabs.active_tab() == "icons":
-                self.icons_pane._update_action_states()
-        elif special and special.startswith("preserved:"):
-            self.properties_inspector.set_preserved_block(special.split(":", 1)[1])
-            self.ribbon_canvas.set_selected_key(None)
-            if self.workspace_tabs.active_tab() == "icons":
-                self.icons_pane._update_action_states()
-        else:
-            self.properties_inspector.clear_selection()
-            self.ribbon_canvas.set_selected_key(None)
-            if self.workspace_tabs.active_tab() == "icons":
-                self.icons_pane._update_action_states()
-
-    def select_node_in_tree(self, node: RibbonNode) -> None:
-        self.selected_node = node
-        self._flush_inspector_edits()
-        self.explorer_pane.select_node(node)
-        self.properties_inspector.refresh()
-        self.ribbon_canvas.set_selected_key(self._selected_preview_key())
-        if self.workspace_tabs.active_tab() == "vba":
-            self.macro_pane.refresh(select=node)
-        elif self.workspace_tabs.active_tab() == "icons":
-            self.icons_pane._update_action_states()
-
-    def select_node_by_key(self, _tag: str, key: str) -> None:
-        node = self._find_node_by_key(key)
-        if node is not None:
-            self.select_node_in_tree(node)
-
-    def _find_node_by_key(self, key: str) -> RibbonNode | None:
-        def walk(node: RibbonNode) -> RibbonNode | None:
-            if key in (node.node_id, node.attributes.get("idQ"), node.attributes.get("idMso")):
-                return node
-            for ch in node.children:
-                hit = walk(ch)
-                if hit is not None:
-                    return hit
-            return None
-
-        return walk(self.ribbon_model)
-
-    def on_expand_all(self) -> None:
-        self.explorer_pane.expand_all()
-
-    def on_collapse_all(self) -> None:
-        self.explorer_pane.collapse_all()
-
-    # =========================================================================
-    # PURE-MODEL UNDO / REDO & CLIPBOARD
-    # =========================================================================
-    def _push_tree_undo(self, label: str = "Edit") -> None:
-        sel_id = self.selected_node.node_id if self.selected_node else ""
-        self._tree_undo_stack.append(
-            (self.ribbon_model.clone(), self._xml_namespace, dict(self.custom_icons), sel_id, label)
-        )
-        if len(self._tree_undo_stack) > 40:
-            self._tree_undo_stack.pop(0)
-        self._tree_redo_stack.clear()
-
-    def on_tree_undo(self) -> bool:
-        self._flush_inspector_edits()
-        if not self._tree_undo_stack:
-            self.set_message("Nothing to undo.", level="idle")
+    @staticmethod
+    def _can_rename_node(node: RibbonNode | None) -> bool:
+        if not node or node.node_type in (
+            "root",
+            "separator",
+            "menuSeparator",
+            "dialogBoxLauncher",
+            "splitButton",
+            "box",
+            "buttonGroup",
+        ):
             return False
-        cur_sel = self.selected_node.node_id if self.selected_node else ""
-        prev_model, prev_ns, prev_icons, prev_sel, label = self._tree_undo_stack.pop()
-        self._tree_redo_stack.append(
-            (self.ribbon_model.clone(), self._xml_namespace, dict(self.custom_icons), cur_sel, label)
-        )
-        self.ribbon_model = prev_model
-        self.custom_icons = dict(prev_icons)
-        self._set_xml_schema_version(prev_ns)
-        self.selected_node = self._find_node_by_key(prev_sel) if prev_sel else None
-        self.notify_model_changed()
-        self.set_message(f"Undid: {label}", level="idle")
-        return True
-
-    def on_tree_redo(self) -> bool:
-        self._flush_inspector_edits()
-        if not self._tree_redo_stack:
-            self.set_message("Nothing to redo.", level="idle")
+        if node.node_type == "menu" and node.parent and node.parent.node_type == "splitButton":
             return False
-        cur_sel = self.selected_node.node_id if self.selected_node else ""
-        next_model, next_ns, next_icons, next_sel, label = self._tree_redo_stack.pop()
-        self._tree_undo_stack.append(
-            (self.ribbon_model.clone(), self._xml_namespace, dict(self.custom_icons), cur_sel, label)
-        )
-        self.ribbon_model = next_model
-        self.custom_icons = dict(next_icons)
-        self._set_xml_schema_version(next_ns)
-        self.selected_node = self._find_node_by_key(next_sel) if next_sel else None
-        self.notify_model_changed()
-        self.set_message(f"Redid: {label}", level="idle")
-        return True
+        return "idMso" not in node.attributes
 
-    def on_copy_node(self) -> bool:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if not node or not node.parent:
-            self.set_message("Select a node to copy.", level="warning")
+    @staticmethod
+    def _can_duplicate_node(node: RibbonNode | None) -> bool:
+        if not node or node.parent is None:
+            return False
+        if node.node_type == "dialogBoxLauncher" or node.parent.node_type == "splitButton":
             return False
         if node.node_type == "tab" and "idMso" in node.attributes:
-            self.set_message("Built-in Office tabs cannot be copied.", level="warning")
             return False
-        self._clipboard_node = node.clone(set())
-        self.set_message(f"Copied {node_title(node.node_type)} '{node.display_text()}'.", level="idle")
         return True
 
-    def on_paste_node(self) -> RibbonNode | None:
-        self._flush_inspector_edits()
-        src = self._clipboard_node
-        if src is None or self.work_copy is None:
-            return None
-        if src.node_type == "tab" and "idMso" in src.attributes:
-            return None
-        used = self._collect_node_ids()
-        cloned = src.clone(used)
-        if cloned.node_type == "tab":
-            parent = self.ribbon_model
-            after = self._selected_ancestor("tab")
-            idx = parent.children.index(after) + 1 if after in parent.children else None
-        elif cloned.node_type == "group":
-            parent = self._get_target_tab()
-            if parent is None:
-                return None
-            after = self._selected_ancestor("group")
-            idx = parent.children.index(after) + 1 if after in parent.children else None
-        else:
-            parent = self._get_target_group()
-            if parent is None:
-                return None
-            idx = (
-                parent.children.index(self.selected_node) + 1
-                if self.selected_node in parent.children
-                else None
-            )
-        self._push_tree_undo(f"Paste {node_title(cloned.node_type)}")
-        parent.add_child(cloned, index=idx)
-        self.selected_node = cloned
-        self.notify_model_changed()
-        self.set_message(f"Pasted {cloned.display_text()}", level="success")
-        return cloned
+    @staticmethod
+    def _can_add_item(node: RibbonNode | None) -> bool:
+        if node is None:
+            return False
+        if node.node_type in ("dropDown", "comboBox", "gallery"):
+            return True
+        return bool(node.parent and node.parent.node_type in ("dropDown", "comboBox", "gallery"))
 
-    def on_duplicate_node(self) -> RibbonNode | None:
-        self._flush_inspector_edits()
+    def _update_action_states(self) -> None:
+        """Synchronize enabled/disabled state of context-sensitive toolbar and tree buttons."""
+        self._set_btn_enabled(self.btn_save, bool(self.file_path))
+        self._set_btn_enabled(self.btn_undo, bool(self._undo_stack))
+        self._set_btn_enabled(self.btn_redo, bool(self._redo_stack))
+
         node = self.selected_node
-        if not node or not node.parent or (node.node_type == "tab" and "idMso" in node.attributes):
-            return None
-        self._push_tree_undo(f"Duplicate {node_title(node.node_type)}")
-        cloned = node.clone(self._collect_node_ids())
-        idx = node.parent.children.index(node) + 1
-        node.parent.add_child(cloned, index=idx)
-        self.selected_node = cloned
-        self.notify_model_changed()
-        self.set_message(f"Duplicated {node.display_text()}", level="success")
-        return cloned
+        can_up, can_down = self._can_move_node(node)
+        can_delete = bool(node is not None and node.node_type != "root" and node.parent is not None)
+        self.tree_pane.set_action_states(
+            can_expand=bool(self.ribbon_model.children),
+            can_up=can_up,
+            can_down=can_down,
+            can_delete=can_delete,
+        )
 
-    # =========================================================================
-    # VISUAL PROPERTY MUTATORS (CALLED BY INSPECTOR, EXPLORER & CANVAS)
-    # =========================================================================
-    def _collect_node_ids(self) -> set[str]:
-        used: set[str] = set()
+    def _sync_file_menu(self) -> None:
+        doc_state = "normal" if self.file_path else "disabled"
+        for label in ("Save", "Save As...", "Open in Office", "Remove Custom UI from File...", "Close Document"):
+            self._m_file.entryconfigure(label, state=doc_state)
+
+    def _sync_edit_menu(self) -> None:
+        node = self.selected_node
+        can_up, can_down = self._can_move_node(node)
+        can_delete = bool(node is not None and node.node_type != "root" and node.parent is not None)
+        states = (
+            ("Undo", bool(self._undo_stack)),
+            ("Redo", bool(self._redo_stack)),
+            ("Copy Node", bool(node is not None and node.node_type != "root")),
+            ("Paste Node", self.has_clipboard()),
+            ("Duplicate Node", self._can_duplicate_node(node)),
+            ("Rename", self._can_rename_node(node)),
+            ("Move Up", can_up),
+            ("Move Down", can_down),
+            ("Delete", can_delete),
+        )
+        for label, enabled in states:
+            self._m_edit.entryconfigure(label, state="normal" if enabled else "disabled")
+
+    def _sync_open_viewers(self) -> None:
+        for key, (dlg, txt) in list(self._viewers.items()):
+            if not dlg.winfo_exists():
+                self._viewers.pop(key, None)
+                continue
+            if key == "xml":
+                title = f"Ribbon XML ({self.xml_part_label})"
+                content = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+            elif key == "vba":
+                title = "VBA Callback Stubs"
+                content = generate_vba_code(self.ribbon_model)
+            else:
+                continue
+            if dlg.title() != title:
+                dlg.title(title)
+            if txt.get("1.0", "end-1c") != content:
+                yview = txt.yview()
+                txt.configure(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("1.0", content)
+                txt.configure(state="disabled")
+                if yview:
+                    txt.yview_moveto(yview[0])
+
+    def _count_controls(self, node: RibbonNode) -> int:
+        total = 0
+        for ch in node.children:
+            if ch.node_type not in ("tab", "group", "item"):
+                total += 1
+            total += self._count_controls(ch)
+        return total
+
+    def _on_tree_select(self, node: RibbonNode | None) -> None:
+        target = node or self.ribbon_model
+        if target is self.selected_node and self.prop_pane._node is target:
+            self._update_action_states()
+            return
+        self.prop_pane.flush()
+        self.selected_node = target
+        self.prop_pane.refresh(self.selected_node)
+        self._update_action_states()
+
+    # ------------------------------------------------------------------ undo / redo
+    def _selection_index_path(self, node: RibbonNode | None) -> tuple[int, ...]:
+        if node is None or node is self.ribbon_model:
+            return ()
+        path: list[int] = []
+        cur = node
+        while cur is not None and cur.parent is not None:
+            try:
+                path.append(cur.parent.children.index(cur))
+            except ValueError:
+                return ()
+            cur = cur.parent
+        path.reverse()
+        return tuple(path)
+
+    def _resolve_index_path(self, path: tuple[int, ...]) -> RibbonNode:
+        cur = self.ribbon_model
+        for idx in path:
+            if 0 <= idx < len(cur.children):
+                cur = cur.children[idx]
+            else:
+                break
+        return cur
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(
+            (self.ribbon_model.clone(), self.xml_namespace, dict(self.custom_icons))
+        )
+        if len(self._undo_stack) > 40:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def on_undo(self) -> None:
+        self.prop_pane.flush()
+        if not self._undo_stack:
+            return
+        sel_path = self._selection_index_path(self.selected_node)
+        self._redo_stack.append(
+            (self.ribbon_model.clone(), self.xml_namespace, dict(self.custom_icons))
+        )
+        self.ribbon_model, self.xml_namespace, self.custom_icons = self._undo_stack.pop()
+        restored = self._resolve_index_path(sel_path)
+        self._refresh_all(restored)
+        self.set_status("Undone")
+
+    def on_redo(self) -> None:
+        self.prop_pane.flush()
+        if not self._redo_stack:
+            return
+        sel_path = self._selection_index_path(self.selected_node)
+        self._undo_stack.append(
+            (self.ribbon_model.clone(), self.xml_namespace, dict(self.custom_icons))
+        )
+        self.ribbon_model, self.xml_namespace, self.custom_icons = self._redo_stack.pop()
+        restored = self._resolve_index_path(sel_path)
+        self._refresh_all(restored)
+        self.set_status("Redone")
+
+    # ------------------------------------------------------------------ ID & property mutations
+    def collect_all_ids(self, exclude: RibbonNode | None = None) -> set[str]:
+        ids: set[str] = set()
 
         def walk(n: RibbonNode) -> None:
-            if n.node_type != "root" and n.node_id:
-                used.add(n.node_id)
+            if (
+                n is not exclude
+                and n.node_type not in ("root", "dialogBoxLauncher")
+                and "idMso" not in n.attributes
+                and "idQ" not in n.attributes
+            ):
+                ids.add(n.node_id)
             for ch in n.children:
                 walk(ch)
 
         walk(self.ribbon_model)
-        return used
+        return ids
 
-    def _next_unique_id(self, prefix: str, start: int = 1) -> str:
-        used = self._collect_node_ids()
-        idx = start
-        while f"{prefix}_{idx}" in used:
+    def _next_unique_id(self, node_type: str, label: str = "") -> str:
+        used = self.collect_all_ids()
+        derived = derive_node_id(node_type, label, used)
+        if derived:
+            return derived
+        prefix = ID_PREFIXES.get(node_type, f"{node_type}_")
+        idx = 1
+        while f"{prefix}{idx}" in used:
             idx += 1
-        return f"{prefix}_{idx}"
+        return f"{prefix}{idx}"
 
-    def apply_node_label(self, node: RibbonNode, new_label: str) -> bool:
-        clean = (new_label or "").strip()
-        if clean == node.label:
-            return True
-        self._push_tree_undo(f"Rename {node_title(node.node_type)}")
-        node.label = clean
-        if clean:
-            node.attributes.pop("getLabel", None)
-        self.notify_model_changed()
-        self.set_message(f"Updated label to '{clean}'", level="success")
-        return True
+    def set_xml_namespace(self, ns: str) -> None:
+        if ns == self.xml_namespace:
+            return
+        self._push_undo()
+        self.xml_namespace = ns
+        self._refresh_node_in_place(self.ribbon_model)
+        self.set_status(f"Switched schema to {self.xml_part_label}")
 
-    def apply_node_id(self, node: RibbonNode, new_id: str) -> bool:
-        clean = (new_id or "").strip()
-        if clean == node.node_id:
-            return True
-        if not clean or not RE_NODE_ID.match(clean):
+    def apply_onload_callback(self, value: str, *, refresh_inspector: bool = False) -> None:
+        old = (
+            self.ribbon_model.attributes.get("onLoad")
+            or self.ribbon_model.preserved_blocks.get("customui_attribs", {}).get("onLoad")
+            or ""
+        )
+        if value == old:
+            return
+        self._push_undo()
+        if value:
+            self.ribbon_model.attributes["onLoad"] = value
+            self.ribbon_model.preserved_blocks["customui_attribs"]["onLoad"] = value
+        else:
+            self.ribbon_model.attributes.pop("onLoad", None)
+            self.ribbon_model.preserved_blocks["customui_attribs"].pop("onLoad", None)
+        self._refresh_node_in_place(self.ribbon_model, refresh_inspector=refresh_inspector)
+
+    def apply_start_from_scratch(self, enabled: bool) -> None:
+        ra = self.ribbon_model.preserved_blocks["ribbon_attribs"]
+        old = ra.get("startFromScratch") == "true"
+        if enabled == old:
+            return
+        self._push_undo()
+        if enabled:
+            ra["startFromScratch"] = "true"
+        else:
+            ra.pop("startFromScratch", None)
+        self._refresh_node_in_place(self.ribbon_model)
+
+    def apply_node_label(
+        self, node: RibbonNode, label: str, *, refresh_inspector: bool = False
+    ) -> None:
+        if label == node.label:
+            return
+        self._push_undo()
+        node.label = label
+        self._refresh_node_in_place(node, refresh_inspector=refresh_inspector)
+
+    def apply_node_id(
+        self, node: RibbonNode, new_id: str, *, refresh_inspector: bool = False
+    ) -> None:
+        if not new_id:
+            if self.selected_node is node:
+                self.prop_pane.refresh(node)
+            return
+        if new_id == node.node_id:
+            return
+        if not RE_NODE_ID.match(new_id):
             messagebox.showwarning(
-                "Invalid Control ID",
+                "Invalid ID",
                 "Control ID must start with a letter or '_' and contain only letters, digits, and '_'.",
                 parent=self,
             )
-            return False
-        used = self._collect_node_ids() - {node.node_id}
-        if clean in used:
-            messagebox.showerror("Duplicate ID", f"ID '{clean}' is already used by another control.", parent=self)
-            return False
-        self._push_tree_undo("Change Control ID")
-        node.node_id = clean
-        self.notify_model_changed()
-        return True
+            self.prop_pane.refresh(node)
+            return
+        if new_id in self.collect_all_ids(exclude=node):
+            messagebox.showwarning("Duplicate ID", f"ID '{new_id}' is already used.", parent=self)
+            self.prop_pane.refresh(node)
+            return
+        self._push_undo()
+        node.node_id = new_id
+        self._refresh_node_in_place(node, refresh_inspector=refresh_inspector)
 
-    def apply_node_attr(self, node: RibbonNode, key: str, value: str) -> bool:
-        clean = (value or "").strip()
-        if node.attributes.get(key, "") == clean:
-            return True
-        self._push_tree_undo(f"Change {key}")
-        if clean:
-            node.attributes[key] = clean
+    def apply_node_attr(
+        self, node: RibbonNode, key: str, value: str, *, refresh_inspector: bool = False
+    ) -> None:
+        old = node.attributes.get(key, "")
+        if value == old:
+            return
+        self._push_undo()
+        if value:
+            node.attributes[key] = value
         else:
             node.attributes.pop(key, None)
-        self.notify_model_changed()
-        return True
+        self._refresh_node_in_place(node, refresh_inspector=refresh_inspector)
 
-    def apply_node_icon_mso(self, node: RibbonNode, icon_name: str) -> bool:
-        clean = (icon_name or "").strip()
-        if not clean:
-            return self.clear_node_icon(node)
-        if node.attributes.get("imageMso") == clean and "image" not in node.attributes:
-            return True
-        self._push_tree_undo("Set Built-in Icon")
-        node.attributes["imageMso"] = clean
-        node.attributes.pop("image", None)
-        self.notify_model_changed()
-        self.set_message(f"Set icon to '{clean}'", level="success")
-        return True
+    def apply_callback_binding(
+        self,
+        node: RibbonNode,
+        attr_name: str,
+        value: str,
+        *,
+        refresh_inspector: bool = True,
+    ) -> None:
+        """Apply or clear any RibbonX callback (`onLoad`, `onAction`, `onChange`, `get*`) with Undo/Redo."""
+        if attr_name == "onLoad" or node.node_type == "root":
+            self.apply_onload_callback(value, refresh_inspector=refresh_inspector)
+        else:
+            self.apply_node_attr(node, attr_name, value, refresh_inspector=refresh_inspector)
 
-    def apply_node_custom_image(self, node: RibbonNode, icon_id: str) -> bool:
-        clean = (icon_id or "").strip()
-        if not clean:
-            return self.clear_node_icon(node)
-        if node.attributes.get("image") == clean and "imageMso" not in node.attributes:
-            return True
-        self._push_tree_undo("Set Custom PNG Icon")
-        node.attributes["image"] = clean
+    def apply_node_position(self, node: RibbonNode, key: str, value: str) -> None:
+        other = "insertBeforeMso" if key == "insertAfterMso" else "insertAfterMso"
+        old = node.attributes.get(key, "")
+        had_other = other in node.attributes
+        if value == old and (not value or not had_other):
+            return
+        self._push_undo()
+        if value:
+            node.attributes[key] = value
+            node.attributes.pop(other, None)
+        else:
+            node.attributes.pop(key, None)
+        self._refresh_node_in_place(node, refresh_inspector=bool(value and had_other))
+
+    def apply_node_icon_mso(self, node: RibbonNode, icon_mso: str) -> None:
+        old = node.attributes.get("imageMso", "")
+        had_image = "image" in node.attributes
+        if icon_mso == old and (not icon_mso or not had_image):
+            return
+        self._push_undo()
+        if icon_mso:
+            node.attributes["imageMso"] = icon_mso
+            node.attributes.pop("image", None)
+        else:
+            node.attributes.pop("imageMso", None)
+        self._refresh_node_in_place(node, refresh_inspector=bool(icon_mso and had_image))
+
+    def attach_custom_png(self, node: RibbonNode, icon_id: str, png_bytes: bytes) -> None:
+        self._push_undo()
+        self.custom_icons[icon_id] = png_bytes
+        node.attributes["image"] = icon_id
         node.attributes.pop("imageMso", None)
-        self.notify_model_changed()
-        self.set_message(f"Set custom PNG icon '{clean}'", level="success")
-        return True
+        self._refresh_node_in_place(node, refresh_inspector=True)
+        self.set_status(f"Attached custom PNG '{icon_id}'")
 
-    def clear_node_icon(self, node: RibbonNode) -> bool:
-        if "imageMso" not in node.attributes and "image" not in node.attributes:
-            return True
-        self._push_tree_undo("Clear Icon")
-        node.attributes.pop("imageMso", None)
+    def clear_node_icon(self, node: RibbonNode) -> None:
+        if "image" not in node.attributes and "imageMso" not in node.attributes:
+            return
+        self._push_undo()
         node.attributes.pop("image", None)
-        self.notify_model_changed()
-        self.set_message("Cleared icon.", level="idle")
-        return True
+        node.attributes.pop("imageMso", None)
+        self._refresh_node_in_place(node, refresh_inspector=True)
 
-    def apply_node_position(self, node: RibbonNode, attr: str | None, target: str) -> bool:
-        clean_target = (target or "").strip()
-        new_after = clean_target if attr == "insertAfterMso" and clean_target else ""
-        new_before = clean_target if attr == "insertBeforeMso" and clean_target else ""
-        if (
-            node.attributes.get("insertAfterMso", "") == new_after
-            and node.attributes.get("insertBeforeMso", "") == new_before
-        ):
-            return True
-        self._push_tree_undo("Change Position")
-        node.attributes.pop("insertAfterMso", None)
-        node.attributes.pop("insertBeforeMso", None)
-        if new_after:
-            node.attributes["insertAfterMso"] = new_after
-        elif new_before:
-            node.attributes["insertBeforeMso"] = new_before
-        self.notify_model_changed()
-        return True
-
-    def apply_node_macro(self, node: RibbonNode, macro_name: str) -> bool:
-        attr_key = macro_attr_key(node.node_type)
-        clean = (macro_name or "").strip()
-        if clean and not RE_MACRO_VALID.match(clean):
-            messagebox.showwarning(
-                "Invalid Macro Name",
-                f"'{clean}' is not a valid VBA macro name (e.g. RunReport or modMain.RunReport).",
-                parent=self,
-            )
-            return False
-        if node.attributes.get(attr_key, "") == clean:
-            return True
-        self._push_tree_undo("Assign Macro")
-        if clean:
-            node.attributes[attr_key] = clean
-        else:
-            node.attributes.pop(attr_key, None)
-        self.notify_model_changed()
-        return True
-
-    def assign_macro(self, node: RibbonNode, macro_name: str) -> bool:
-        return self.apply_node_macro(node, macro_name)
-
-    def apply_callback_binding(self, node: RibbonNode, attr_name: str, macro_name: str) -> bool:
-        """Unified Undo-safe mutator for any RibbonX callback (`onLoad`, `onAction`, `onChange`, `get*`)."""
-        if attr_name == "onLoad":
-            return self.apply_onload_callback(macro_name)
-        if attr_name in ("onAction", "onChange"):
-            return self.apply_node_macro(node, macro_name)
-        return self.apply_node_dynamic_callback(node, attr_name, macro_name)
-
-    def confirm_clear_macro(self, node: RibbonNode, parent=None) -> bool:
-        attr_key = macro_attr_key(node.node_type)
-        cur = (node.attributes.get(attr_key) or "").strip()
-        if not cur:
-            return False
-        return bool(
-            messagebox.askyesno(
-                "Clear Macro",
-                f"Remove macro '{cur}' from '{node.label or node.node_id}'?",
-                icon="warning",
-                parent=parent or self,
-            )
-        )
-
-    def on_macro_manager_rescan(self) -> None:
-        self.on_scan_vba()
-
-    def apply_node_dynamic_callback(self, node: RibbonNode, attr: str, value: str) -> bool:
-        clean = (value or "").strip()
-        if clean and not RE_MACRO_VALID.match(clean):
-            messagebox.showwarning(
-                "Invalid Callback Name",
-                f"'{clean}' is not a valid VBA callback name (e.g. GetEnabled or modMain.GetEnabled).",
-                parent=self,
-            )
-            return False
-        return self.apply_node_attr(node, attr, clean)
-
-    def apply_onload_callback(self, value: str) -> bool:
-        clean = (value or "").strip()
-        if clean and not RE_MACRO_VALID.match(clean):
-            messagebox.showwarning(
-                "Invalid Callback Name",
-                f"'{clean}' is not a valid VBA callback name (e.g. Ribbon_OnLoad).",
-                parent=self,
-            )
-            return False
-        if self.ribbon_model.attributes.get("onLoad", "") == clean:
-            return True
-        self._push_tree_undo("Set onLoad Callback")
-        if clean:
-            self.ribbon_model.attributes["onLoad"] = clean
-        else:
-            self.ribbon_model.attributes.pop("onLoad", None)
-        self.notify_model_changed()
-        return True
-
-    def apply_start_from_scratch(self, enabled: bool) -> bool:
-        rib_attrs = self.ribbon_model.preserved_blocks.get("ribbon_attribs", {})
-        currently = rib_attrs.get("startFromScratch", "false").lower() == "true"
-        if bool(enabled) == currently:
-            return True
-        self._push_tree_undo("Toggle Start From Scratch")
-        rib_attrs = self.ribbon_model.preserved_blocks.setdefault("ribbon_attribs", {})
-        if enabled:
-            rib_attrs["startFromScratch"] = "true"
-        else:
-            rib_attrs.pop("startFromScratch", None)
-        self.notify_model_changed()
-        return True
-
-    def builtin_tabs(self) -> list[tuple[str, str, list[tuple[str, str]]]]:
-        return builtin_tab_choices(self._office_host())
-
-    def builtin_groups_of(self, tab: RibbonNode | None) -> list[tuple[str, str]]:
-        if tab is None:
-            return []
-        tab_mso = tab.attributes.get("idMso", "")
-        for tid, _lbl, groups in self.builtin_tabs():
-            if tid == tab_mso:
-                return groups
-        return []
-
-    def register_custom_icon(self, icon_id: str, data: bytes) -> None:
-        self.custom_icons[icon_id] = data
-
-    def remove_custom_icon(self, icon_id: str) -> None:
-        self.custom_icons.pop(icon_id, None)
-
-    # =========================================================================
-    # STRUCTURAL ACTIONS (ADD / RENAME / MOVE / DELETE / TEMPLATES)
-    # =========================================================================
-    def _selected_ancestor(self, node_type: str) -> RibbonNode | None:
-        cur = self.selected_node
+    # ------------------------------------------------------------------ structural CRUD
+    def _ancestor_of_type(self, node: RibbonNode | None, target_type: str) -> RibbonNode | None:
+        cur = node
         while cur is not None:
-            if cur.node_type == node_type:
+            if cur.node_type == target_type:
                 return cur
             cur = cur.parent
         return None
 
-    def _get_target_tab(self) -> RibbonNode | None:
-        tab = self._selected_ancestor("tab")
+    def _ensure_tab(self) -> RibbonNode:
+        tab = self._ancestor_of_type(self.selected_node, "tab")
         if tab is not None:
             return tab
-        return next((c for c in self.ribbon_model.children if c.node_type == "tab"), None)
+        if self.ribbon_model.children:
+            return self.ribbon_model.children[-1]
+        tab = RibbonNode("tab", self._next_unique_id("tab", "Custom"), "Custom")
+        self.ribbon_model.add_child(tab)
+        return tab
 
-    def _get_target_group(self) -> RibbonNode | None:
-        grp = self._selected_ancestor("group")
+    def _ensure_group(self) -> RibbonNode:
+        grp = self._ancestor_of_type(self.selected_node, "group")
         if grp is not None:
             return grp
-        tab = self._get_target_tab()
-        if tab is not None:
-            return next((c for c in tab.children if c.node_type == "group"), None)
-        return None
-
-    def _on_canvas_add_group(self, tab_key: str) -> None:
-        tab = self._find_node_by_key(tab_key) if tab_key else None
-        if tab is not None and tab.node_type == "tab":
-            self.selected_node = tab
-            self.on_add_group()
-        elif tab_key:
-            # Clicked "+ Add Group" while viewing a built-in Office tab -> insert group into that built-in tab
-            builtin_match = next((t for t in self.builtin_tabs() if t[0] == tab_key), None)
-            if builtin_match is not None:
-                self._add_group_into_builtin_tab(builtin_match[0], builtin_match[1])
-                return
-            self.on_add_group()
-        else:
-            self.on_add_group()
-
-    def _on_canvas_add_control(self, group_key: str) -> None:
-        grp = self._find_node_by_key(group_key) if group_key else None
-        if grp is not None and grp.node_type == "group":
-            self.selected_node = grp
-        self.on_add_button()
-
-    def on_add_tab(self, after: RibbonNode | None = None) -> None:
-        if self.work_copy is None:
-            return
-        self._flush_inspector_edits()
-        ans = prompt_label_id_dialog(
-            self,
-            "New Custom Tab",
-            "tab",
-            self._collect_node_ids(),
-            positions=tab_position_choices(self.builtin_tabs()),
-        )
-        if not ans:
-            return
-        self._push_tree_undo("Add Custom Tab")
-        tab = RibbonNode("tab", ans.node_id, ans.label)
-        if ans.position:
-            tab.attributes[ans.position[0]] = ans.position[1]
-        grp_id = derive_node_id("group", "Main", self._collect_node_ids() | {tab.node_id}) or self._next_unique_id("grp")
-        grp = RibbonNode("group", grp_id, "Main")
+        tab = self._ensure_tab()
+        if tab.children:
+            return tab.children[-1]
+        grp = RibbonNode("group", self._next_unique_id("group", "Main"), "Main")
         tab.add_child(grp)
-        idx = self.ribbon_model.children.index(after) + 1 if after in self.ribbon_model.children else None
-        self.ribbon_model.add_child(tab, index=idx)
-        self.selected_node = grp
-        self.notify_model_changed()
-        self.set_message(f"Added Tab '{tab.label}' with Group 'Main'.", level="success")
+        return grp
 
-    def _add_group_into_builtin_tab(self, tab_mso: str, tab_label: str) -> None:
-        self._flush_inspector_edits()
-        existing = next(
-            (c for c in self.ribbon_model.children if c.node_type == "tab" and c.attributes.get("idMso") == tab_mso),
-            None,
-        )
-        groups = next((g for tid, _lbl, g in self.builtin_tabs() if tid == tab_mso), [])
-        ans = prompt_label_id_dialog(
-            self,
-            f"Add Group to {tab_label}",
-            "group",
-            self._collect_node_ids(),
-            positions=group_position_choices(groups),
-        )
-        if not ans:
+    def on_add_tab(self) -> None:
+        self.prop_pane.flush()
+        label = self.ask_text("Add Tab", "Tab label:", initialvalue="My Tools")
+        if not label or not label.strip():
             return
-        self._push_tree_undo(f"Add Group in {tab_label}")
-        if existing is None:
-            existing = RibbonNode("tab", tab_mso, tab_label)
-            existing.attributes["idMso"] = tab_mso
-            self.ribbon_model.add_child(existing)
-        grp = RibbonNode("group", ans.node_id, ans.label)
-        if ans.position:
-            grp.attributes[ans.position[0]] = ans.position[1]
-        existing.add_child(grp)
-        self.selected_node = grp
-        self.notify_model_changed()
-        self.set_message(f"Added Group '{grp.label}' to built-in Tab '{tab_label}'.", level="success")
+        self._push_undo()
+        tab = RibbonNode("tab", self._next_unique_id("tab", label.strip()), label.strip())
+        self.ribbon_model.add_child(tab)
+        self._refresh_all(tab)
+        self.set_status(f"Added Tab '{tab.label}'")
 
-    def on_add_builtin_group(self) -> None:
-        if self.work_copy is None:
-            return
-        self._flush_inspector_edits()
-        tabs = self.builtin_tabs()
-        if not tabs:
-            self.on_add_tab()
-            return
-        ans = prompt_label_id_dialog(
-            self,
-            "New Group in Built-in Tab",
-            "group",
-            self._collect_node_ids(),
-            builtin_tabs=tabs,
+    def on_add_builtin_tab(self) -> None:
+        self.prop_pane.flush()
+        choices = (
+            [(t[0], t[1]) for t in EXCEL_BUILTIN_RIBBON]
+            if self.detected_host in (None, "excel")
+            else list(COMMON_BUILTIN_TABS)
         )
-        if not ans:
-            return
-        tab_mso = ans.builtin_tab or tabs[0][0]
-        tab_label = next((lbl for tid, lbl, _g in tabs if tid == tab_mso), tab_mso)
-        existing = next(
-            (c for c in self.ribbon_model.children if c.node_type == "tab" and c.attributes.get("idMso") == tab_mso),
-            None,
+        labels = [f"{lbl} ({mso})" for mso, lbl in choices]
+        idx = self.ask_choice(
+            "Add Built-in Tab",
+            "Select an Office built-in tab (idMso):",
+            labels,
+            ok_text="Add",
         )
-        self._push_tree_undo(f"Add Group in {tab_label}")
-        if existing is None:
-            existing = RibbonNode("tab", tab_mso, tab_label)
-            existing.attributes["idMso"] = tab_mso
-            self.ribbon_model.add_child(existing)
-        grp = RibbonNode("group", ans.node_id, ans.label)
-        if ans.position:
-            grp.attributes[ans.position[0]] = ans.position[1]
-        existing.add_child(grp)
-        self.selected_node = grp
-        self.notify_model_changed()
-        self.set_message(f"Added Group '{grp.label}' to built-in Tab '{tab_label}'.", level="success")
+        if idx is None or not (0 <= idx < len(choices)):
+            return
+        mso_id, lbl = choices[idx]
+        if any(t.attributes.get("idMso") == mso_id for t in self.ribbon_model.children):
+            messagebox.showinfo(
+                "Already Exists",
+                f"Built-in Tab '{mso_id}' is already in the Ribbon.",
+                parent=self,
+            )
+            return
+        self._push_undo()
+        tab = RibbonNode("tab", mso_id, lbl)
+        tab.attributes["idMso"] = mso_id
+        self.ribbon_model.add_child(tab)
+        self._refresh_all(tab)
+        self.set_status(f"Added built-in Tab '{mso_id}'")
+
+    @staticmethod
+    def _can_contain(parent_type: str, child_type: str) -> bool:
+        allowed = _CONTAINER_ALLOWED_CHILDREN.get(parent_type)
+        return allowed is not None and child_type in allowed
+
+    @staticmethod
+    def _insert_control_into_parent(parent: RibbonNode, node: RibbonNode, index: int | None = None) -> None:
+        """Insert a control while keeping `<dialogBoxLauncher>` strictly as the last child of `<group>`."""
+        if parent.node_type == "group" and node.node_type != "dialogBoxLauncher":
+            launcher_idx = next(
+                (i for i, ch in enumerate(parent.children) if ch.node_type == "dialogBoxLauncher"),
+                None,
+            )
+            if launcher_idx is not None:
+                if index is None or index > launcher_idx:
+                    index = launcher_idx
+        parent.add_child(node, index=index)
 
     def on_add_group(self) -> None:
-        if self.work_copy is None:
+        self.prop_pane.flush()
+        label = self.ask_text("Add Group", "Group label:", initialvalue="Actions")
+        if not label or not label.strip():
             return
-        self._flush_inspector_edits()
-        tab = self._get_target_tab()
-        if tab is None:
-            self.on_add_tab()
-            return
-        positions = (
-            group_position_choices(self.builtin_groups_of(tab))
-            if "idMso" in tab.attributes
-            else None
-        )
-        ans = prompt_label_id_dialog(
-            self,
-            f"Add Group inside '{tab.label or tab.node_id}'",
-            "group",
-            self._collect_node_ids(),
-            positions=positions,
-        )
-        if not ans:
-            return
-        self._push_tree_undo("Add Group")
-        grp = RibbonNode("group", ans.node_id, ans.label)
-        if ans.position:
-            grp.attributes[ans.position[0]] = ans.position[1]
+        self._push_undo()
+        tab = self._ensure_tab()
+        grp = RibbonNode("group", self._next_unique_id("group", label.strip()), label.strip())
         tab.add_child(grp)
-        self.selected_node = grp
-        self.notify_model_changed()
-        self.set_message(f"Added Group '{grp.label}'.", level="success")
-
-    def _add_control(
-        self,
-        node_type: str,
-        default_label: str,
-        extra_attrs: dict | None = None,
-        *,
-        initial_children: list[RibbonNode] | None = None,
-    ) -> RibbonNode | None:
-        if self.work_copy is None:
-            return None
-        self._flush_inspector_edits()
-        parent = (
-            self.selected_node
-            if self.selected_node is not None and self.selected_node.node_type == "menu"
-            else self._get_target_group()
-        )
-        if parent is None:
-            messagebox.showinfo("No Group", "Create a Tab and Group first before adding controls.", parent=self)
-            return None
-        if node_type in ("separator", "menuSeparator"):
-            actual_type = "menuSeparator" if parent.node_type == "menu" else "separator"
-            self._push_tree_undo("Add Separator")
-            node = RibbonNode(actual_type, self._next_unique_id("sep"), "")
-            parent.add_child(node)
-            self.selected_node = node
-            self.notify_model_changed()
-            self.set_message("Added Separator.", level="success")
-            return node
-
-        ans = prompt_label_id_dialog(
-            self,
-            f"New {node_title(node_type)}",
-            node_type,
-            self._collect_node_ids(),
-        )
-        if not ans:
-            return None
-        self._push_tree_undo(f"Add {node_title(node_type)}")
-        node = RibbonNode(node_type, ans.node_id, ans.label)
-        if extra_attrs:
-            node.attributes.update(extra_attrs)
-        for ch in initial_children or ():
-            node.add_child(ch)
-        parent.add_child(node)
-        self.selected_node = node
-        self.notify_model_changed()
-        self.set_message(f"Added {node_title(node_type)} '{node.label}'.", level="success")
-        return node
+        self._refresh_all(grp)
+        self.set_status(f"Added Group '{grp.label}'")
 
     def on_add_button(self) -> None:
-        self._add_control("button", "New Button", {"size": "large", "imageMso": "HappyFace"})
+        self.on_add_control("button")
 
-    def on_add_dropdown(self) -> None:
-        self._add_control(
-            "dropDown",
-            "Options",
-            initial_children=[RibbonNode("item", self._next_unique_id("it"), "Option 1")],
-        )
+    def on_add_control(self, control_type: str) -> None:
+        self.prop_pane.flush()
 
-    def on_add_editbox(self) -> None:
-        self._add_control("editBox", "Input", {"sizeString": "WWWWWWWW"})
-
-    def on_add_menu(self) -> None:
-        self._add_control("menu", "More", {"size": "large", "imageMso": "RecordsRefreshRecords"})
-
-    def on_add_separator(self) -> None:
-        self._add_control("separator", "")
-
-    def on_add_special_control(self, ctrl_type: str) -> None:
-        extra = {"size": "normal", "imageMso": "HappyFace"} if ctrl_type == "toggleButton" else None
-        self._add_control(ctrl_type, f"New {node_title(ctrl_type)}", extra)
-
-    def on_apply_template(self, template_key: str) -> bool:
-        if self.work_copy is None:
-            return False
-        self._flush_inspector_edits()
-        entry = STARTER_TEMPLATES.get(template_key)
-        if not entry:
-            return False
-        title, tpl_xml = entry
-        if self._model_has_custom_ui():
-            if not messagebox.askyesno(
-                "Apply Starter Template",
-                f"Replace the current Ribbon design with template '{title}'?",
-                icon="warning",
-                parent=self,
-            ):
-                return False
-        new_model, errors = xml_to_model(tpl_xml)
-        if errors:
-            return False
-        self._push_tree_undo(f"Apply Template '{title}'")
-        self.ribbon_model = new_model
-        self.selected_node = new_model.children[0] if new_model.children else None
-        self.notify_model_changed()
-        self.set_message(f"Applied starter template: {title}", level="success")
-        return True
-
-    def on_ctx_rename(self) -> None:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if not node or (node.node_type == "tab" and "idMso" in node.attributes):
-            return
-        val = prompt_text_dialog(self, "Rename Label", "New Label:", initial_val=node.label)
-        if val is not None:
-            self.apply_node_label(node, val)
-
-    def on_ctx_manage_items(self) -> None:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if node is None or node.node_type != "dropDown":
-            return
-        before_ids = [(c.node_id, c.label) for c in node.children]
-        snapshot = self.ribbon_model.clone()
-        icons_snap = dict(self.custom_icons)
-        undo_pushed = False
-
-        def _on_items_changed() -> None:
-            nonlocal undo_pushed
-            if not undo_pushed:
-                self._tree_undo_stack.append(
-                    (snapshot, self._xml_namespace, icons_snap, node.node_id, "Manage DropDown Items")
+        # Choose sensible parent based on control_type and current selection
+        sel = self.selected_node
+        if control_type == "item":
+            parent = sel if (sel and sel.node_type in ("dropDown", "comboBox", "gallery")) else None
+            if parent is None and sel and sel.parent and sel.parent.node_type in ("dropDown", "comboBox", "gallery"):
+                parent = sel.parent
+            if parent is None:
+                messagebox.showinfo("Select DropDown", "Select a DropDown, ComboBox, or Gallery first.", parent=self)
+                return
+        elif sel and sel.node_type in ("menu", "box", "buttonGroup"):
+            parent = sel
+        elif sel and sel.node_type == "splitButton":
+            parent = next((ch for ch in sel.children if ch.node_type == "menu"), None)
+            if parent is None:
+                messagebox.showinfo(
+                    "Invalid Container",
+                    "<splitButton> requires a child <menu> before adding menu items.",
+                    parent=self,
                 )
-                if len(self._tree_undo_stack) > 40:
-                    self._tree_undo_stack.pop(0)
-                self._tree_redo_stack.clear()
-                undo_pushed = True
-            self.notify_model_changed()
+                return
+        else:
+            parent = None
 
-        dlg = DropdownItemsDialog(self, node, on_update=_on_items_changed)
-        self.wait_window(dlg)
-        if not undo_pushed and [(c.node_id, c.label) for c in node.children] != before_ids:
-            _on_items_changed()
-
-    def on_ctx_open_icon_picker(self) -> None:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if node is None:
+        parent_type = parent.node_type if parent is not None else "group"
+        actual_type = (
+            "menuSeparator"
+            if (control_type in ("separator", "menuSeparator") and parent_type == "menu")
+            else ("separator" if control_type in ("separator", "menuSeparator") else control_type)
+        )
+        if not self._can_contain(parent_type, actual_type):
+            messagebox.showinfo(
+                "Not Allowed Here",
+                f"<{actual_type}> cannot be placed inside <{parent_type}> in Office RibbonX schema.",
+                parent=self,
+            )
             return
-        cur = node.attributes.get("imageMso", "")
-        dlg = IconPickerDialog(self, current_icon=cur)
-        self.wait_window(dlg)
-        chosen = getattr(dlg, "selected_icon", None)
-        if chosen and chosen != cur:
-            self.apply_node_icon_mso(node, chosen)
 
-    def on_open_custom_icons(self) -> None:
-        self.workspace_tabs.select_tab("icons")
-        self.icons_pane.refresh()
-
-    def open_macro_manager(
-        self, node: RibbonNode | None = None, *, attr_name: str | None = None
-    ) -> None:
-        self.workspace_tabs.select_tab("vba")
-        self.macro_pane.refresh(select=node or self.selected_node, select_attr=attr_name)
-
-    def on_ctx_delete(self) -> None:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if not node or not node.parent:
+        if actual_type in ("separator", "menuSeparator"):
+            self._push_undo()
+            target_parent = parent or self._ensure_group()
+            node = RibbonNode(actual_type, self._next_unique_id(actual_type), "")
+            self._insert_control_into_parent(target_parent, node)
+            self._refresh_all(node)
             return
-        self._push_tree_undo(f"Delete {node_title(node.node_type)}")
+
+        default_lbl = f"New {node_title(actual_type)}"
+        label = self.ask_text(
+            f"Add {node_title(actual_type)}",
+            f"{node_title(actual_type)} label:",
+            initialvalue=default_lbl,
+        )
+        if not label or not label.strip():
+            return
+        label = label.strip()
+
+        self._push_undo()
+        target_parent = parent or self._ensure_group()
+        node = RibbonNode(actual_type, self._next_unique_id(actual_type, label), label)
+
+        if actual_type in ("button", "toggleButton", "menu", "splitButton"):
+            if target_parent.node_type == "group":
+                node.attributes["size"] = "large"
+        if actual_type == "button":
+            node.attributes["imageMso"] = "HappyFace"
+        elif actual_type in ("dropDown", "comboBox"):
+            node.attributes["sizeString"] = "WWWWWWWW"
+            node.add_child(RibbonNode("item", self._next_unique_id("item", "Option1"), "Option 1"))
+        elif actual_type == "editBox":
+            node.attributes["sizeString"] = "WWWWWWWW"
+        elif actual_type == "splitButton":
+            node.label = ""
+            node.add_child(RibbonNode("button", self._next_unique_id("button", label), label))
+            node.add_child(RibbonNode("menu", self._next_unique_id("menu", label), ""))
+
+        self._insert_control_into_parent(target_parent, node)
+        self._refresh_all(node)
+        self.set_status(f"Added {node_title(actual_type)} '{label}'")
+
+    def add_dropdown_item(self, container: RibbonNode, label: str) -> None:
+        self.prop_pane.flush()
+        self._push_undo()
+        item = RibbonNode("item", self._next_unique_id("item", label), label)
+        container.add_child(item)
+        self._refresh_all(container)
+
+    def on_rename_node(self) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if not self._can_rename_node(node):
+            return
+        assert node is not None
+        new_lbl = self.ask_text("Rename", "New label:", initialvalue=node.label)
+        if new_lbl is not None and new_lbl.strip():
+            self.apply_node_label(node, new_lbl.strip(), refresh_inspector=True)
+
+    def on_delete_node(self) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if not node or node.node_type == "root" or node.parent is None:
+            return
+        child_count = len(node.children)
+        prompt = (
+            f"Delete '{node.display_text()}' and its {child_count} child item(s)?"
+            if child_count
+            else f"Delete '{node.display_text()}'?"
+        )
+        if not messagebox.askyesno("Confirm Delete", prompt, parent=self):
+            return
         parent = node.parent
+        idx = parent.children.index(node)
+        self._push_undo()
         parent.remove_child(node)
-        self.selected_node = parent if parent.node_type != "root" else None
-        self.notify_model_changed()
-        self.set_message(f"Deleted {node.display_text()}.", level="idle")
+        next_sel = parent.children[min(idx, len(parent.children) - 1)] if parent.children else parent
+        self._refresh_all(next_sel)
+        self.set_status(f"Deleted '{node.display_text()}'")
 
-    def _move_selected(self, delta: int) -> None:
-        self._flush_inspector_edits()
-        node = self.selected_node
-        if not node or not node.parent:
+    def delete_specific_node(self, node: RibbonNode, *, keep_selected: RibbonNode) -> None:
+        self.prop_pane.flush()
+        if node.parent is None:
             return
-        siblings = node.parent.children
-        idx = siblings.index(node)
-        target = idx + delta
-        if not (0 <= target < len(siblings)):
+        label = node.label or node.node_id
+        if not messagebox.askyesno("Confirm Delete", f"Delete item '{label}'?", parent=self):
             return
-        self._push_tree_undo("Reorder")
-        siblings[idx], siblings[target] = siblings[target], siblings[idx]
-        self.notify_model_changed()
+        self._push_undo()
+        node.parent.remove_child(node)
+        self._refresh_all(keep_selected)
 
     def on_move_up(self) -> None:
         self._move_selected(-1)
@@ -1829,212 +1518,167 @@ class RibbonDesignerStudio(tk.Tk):
     def on_move_down(self) -> None:
         self._move_selected(1)
 
-    def reorder_sibling_node(self, src: RibbonNode, tgt: RibbonNode) -> None:
-        if src.parent is None or src.parent is not tgt.parent or src is tgt:
+    def _move_selected(self, delta: int) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if not node or node.parent is None:
             return
-        siblings = src.parent.children
-        src_idx = siblings.index(src)
-        tgt_idx = siblings.index(tgt)
-        if src_idx == tgt_idx:
+        siblings = node.parent.children
+        idx = siblings.index(node)
+        new_idx = idx + delta
+        if 0 <= new_idx < len(siblings):
+            self.reorder_sibling_node(node, new_idx)
+
+    def reorder_sibling_node(self, node: RibbonNode, new_index: int) -> None:
+        self.prop_pane.flush()
+        if node.parent is None:
             return
-        self._push_tree_undo("Reorder")
-        siblings.pop(src_idx)
-        siblings.insert(tgt_idx, src)
-        self.selected_node = src
-        self.notify_model_changed()
+        parent = node.parent
+        if parent.node_type == "splitButton" or node.node_type == "dialogBoxLauncher":
+            self.set_status("Cannot reorder this structural element.", error=True)
+            return
+        siblings = parent.children
+        if parent.node_type == "group":
+            launcher_idx = next(
+                (i for i, ch in enumerate(siblings) if ch.node_type == "dialogBoxLauncher"),
+                None,
+            )
+            if launcher_idx is not None and new_index >= launcher_idx:
+                new_index = launcher_idx - 1
+        old_index = siblings.index(node)
+        if new_index < 0 or new_index >= len(siblings) or old_index == new_index:
+            return
+        self._push_undo()
+        siblings.pop(old_index)
+        siblings.insert(new_index, node)
+        self._refresh_all(node)
 
-    # =========================================================================
-    # SCHEMA COMPATIBILITY & XML EXCHANGE (IMPORT / EXPORT / COPY ONLY)
-    # =========================================================================
-    def _xml_part_package_path(self) -> str:
-        return CUSTOM_UI_07_PATH if self._xml_namespace == OFFICE_2007_NS else CUSTOM_UI_14_PATH
+    def has_clipboard(self) -> bool:
+        return self._clipboard_node is not None
 
-    def _detect_xml_schema_version(self, xml_text: str, xml_path: str | None = None) -> str:
-        if OFFICE_2010_NS in xml_text:
-            return OFFICE_2010_NS
-        if OFFICE_2007_NS in xml_text or xml_path == CUSTOM_UI_07_PATH:
-            return OFFICE_2007_NS
-        return self._xml_namespace if not xml_text.strip() else OFFICE_2010_NS
+    def on_copy_node(self) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if node and node.node_type != "root":
+            self._clipboard_node = node.clone()
+            self.set_status(f"Copied '{node.display_text()}'")
 
-    def _set_xml_schema_version(self, namespace: str) -> None:
-        is_2007 = namespace == OFFICE_2007_NS
-        self._xml_namespace = OFFICE_2007_NS if is_2007 else OFFICE_2010_NS
-        self._xml_part_label = "customUI.xml" if is_2007 else "customUI14.xml"
+    def on_paste_node(self) -> None:
+        self.prop_pane.flush()
+        if self._clipboard_node is None:
+            return
+        src = self._clipboard_node
+        sel = self.selected_node or self.ribbon_model
 
-    def on_switch_xml_version(self, target_ns: str | None = None) -> bool:
-        ns = OFFICE_2007_NS if target_ns == OFFICE_2007_NS else OFFICE_2010_NS
-        if ns == self._xml_namespace:
-            return True
-        target_label = "Office 2007 (customUI.xml)" if ns == OFFICE_2007_NS else "Office 2010+ (customUI14.xml)"
-        if not messagebox.askyesno(
-            "Change Compatibility Version",
-            f"Switch Ribbon compatibility target to {target_label}?",
-            icon="warning",
-            parent=self,
+        if src.node_type == "tab":
+            if "idMso" in src.attributes and any(
+                t.attributes.get("idMso") == src.attributes["idMso"] for t in self.ribbon_model.children
+            ):
+                self.set_status(f"Built-in Tab '{src.attributes['idMso']}' already exists.", error=True)
+                return
+            self._push_undo()
+            cloned = src.clone(used_ids=self.collect_all_ids())
+            self.ribbon_model.add_child(cloned)
+            self._refresh_all(cloned)
+            self.set_status(f"Pasted '{cloned.display_text()}'")
+            return
+
+        if src.node_type == "group":
+            self._push_undo()
+            target = self._ensure_tab()
+            cloned = src.clone(used_ids=self.collect_all_ids())
+            target.add_child(cloned)
+            self._refresh_all(cloned)
+            self.set_status(f"Pasted '{cloned.display_text()}'")
+            return
+
+        if src.node_type == "item":
+            target = sel if sel.node_type in ("dropDown", "comboBox", "gallery") else sel.parent
+            if not target or target.node_type not in ("dropDown", "comboBox", "gallery"):
+                return
+            self._push_undo()
+            cloned = src.clone(used_ids=self.collect_all_ids())
+            target.add_child(cloned)
+            self._refresh_all(cloned)
+            self.set_status(f"Pasted '{cloned.display_text()}'")
+            return
+
+        explicit_target = sel if sel.node_type in ("group", "menu", "box", "buttonGroup") else None
+        if explicit_target is None and sel.node_type == "splitButton":
+            explicit_target = next((ch for ch in sel.children if ch.node_type == "menu"), None)
+        target_type = explicit_target.node_type if explicit_target is not None else "group"
+
+        if not self._can_contain(target_type, src.node_type):
+            self.set_status(f"Cannot paste <{src.node_type}> into <{target_type}>.", error=True)
+            return
+
+        if src.node_type == "dialogBoxLauncher":
+            check_grp = explicit_target or self._ancestor_of_type(sel, "group")
+            if check_grp is not None and any(ch.node_type == "dialogBoxLauncher" for ch in check_grp.children):
+                self.set_status("Group already has a <dialogBoxLauncher>.", error=True)
+                return
+
+        self._push_undo()
+        target = explicit_target or self._ensure_group()
+        cloned = src.clone(used_ids=self.collect_all_ids())
+        if (
+            cloned.node_type in ("button", "toggleButton", "menu", "splitButton", "gallery", "dynamicMenu")
+            and target.node_type != "group"
         ):
-            return False
-        self._push_tree_undo("Change Compatibility Version")
-        self._set_xml_schema_version(ns)
-        self.notify_model_changed()
-        self.set_message(f"Switched compatibility target to {target_label}.", level="success")
-        return True
+            cloned.attributes.pop("size", None)
+        self._insert_control_into_parent(target, cloned)
+        self._refresh_all(cloned)
+        self.set_status(f"Pasted '{cloned.display_text()}'")
 
-    def _apply_imported_xml(self, raw_xml: str) -> bool:
-        text = (raw_xml or "").strip()
-        if not text:
-            messagebox.showwarning("Empty XML", "The selected XML file is empty.", parent=self)
-            return False
-        issues = validate_ribbon_xml(text)
-        if any("[Syntax Error]" in msg or "[Structure]" in msg for msg in issues):
-            messagebox.showerror("Invalid XML", "\n\n".join(issues), parent=self)
-            return False
-        new_model, errors = xml_to_model(text)
-        if errors:
-            messagebox.showerror("Import Error", "\n".join(errors), parent=self)
-            return False
-        self._push_tree_undo("Import XML")
-        self._set_xml_schema_version(self._detect_xml_schema_version(text))
-        self.ribbon_model = new_model
-        self.selected_node = new_model.children[0] if new_model.children else None
-        self.notify_model_changed()
-        self.set_message("Imported CustomUI XML into Visual Studio.", level="success")
-        return True
-
-    def on_import_xml_file(self) -> bool:
-        if self.work_copy is None:
-            messagebox.showwarning("No Office Document", "Open an Office document before importing XML.", parent=self)
-            return False
-        self._flush_inspector_edits()
-        path = filedialog.askopenfilename(
-            parent=self,
-            title="Import Ribbon XML File",
-            filetypes=[("XML Files (*.xml)", "*.xml"), ("All Files (*.*)", "*.*")],
-        )
-        if not path:
-            return False
-        try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
-                raw = fh.read()
-        except OSError as exc:
-            messagebox.showerror("Import Error", f"Failed to read XML file:\n{exc}", parent=self)
-            return False
-        return self._apply_imported_xml(raw)
-
-    def on_export_xml_file(self) -> bool:
-        self._flush_inspector_edits()
-        xml_text = self._serialize_current_xml().strip()
-        if not xml_text:
-            messagebox.showwarning("No Ribbon Design", "There is no Ribbon design to export yet.", parent=self)
-            return False
-        dest = filedialog.asksaveasfilename(
-            parent=self,
-            title="Export Ribbon XML File",
-            initialfile=self._xml_part_label,
-            defaultextension=".xml",
-            filetypes=[("XML Files (*.xml)", "*.xml"), ("All Files (*.*)", "*.*")],
-        )
-        if not dest:
-            return False
-        try:
-            with open(dest, "w", encoding="utf-8") as fh:
-                fh.write(xml_text + "\n")
-            self.set_message(f"Exported XML: {os.path.basename(dest)}", level="success")
-            return True
-        except OSError as exc:
-            messagebox.showerror("Export Error", f"Failed to write XML file:\n{exc}", parent=self)
-            return False
-
-    def on_copy_xml(self) -> None:
-        self._flush_inspector_edits()
-        xml_text = self._serialize_current_xml().strip()
-        if not xml_text:
-            self.set_message("No Ribbon design to copy.", level="warning")
+    def on_duplicate_node(self) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if not node or node.parent is None:
             return
-        self.clipboard_clear()
-        self.clipboard_append(xml_text)
-        self.set_message("Copied CustomUI XML to clipboard.", level="success")
+        if node.node_type == "dialogBoxLauncher" or node.parent.node_type == "splitButton":
+            self.set_status("Cannot duplicate this structural element.", error=True)
+            return
+        if node.node_type == "tab" and "idMso" in node.attributes:
+            self.set_status("Cannot duplicate a built-in Tab (idMso).", error=True)
+            return
+        self._push_undo()
+        cloned = node.clone(used_ids=self.collect_all_ids())
+        idx = node.parent.children.index(node) + 1
+        self._insert_control_into_parent(node.parent, cloned, index=idx)
+        self._refresh_all(cloned)
+        self.set_status(f"Duplicated '{node.display_text()}'")
 
-    # =========================================================================
-    # VBA COM SCANNING & CALLBACK STUBS
-    # =========================================================================
-    def _active_work_path(self) -> str:
-        return self.work_copy.path if self.work_copy is not None else ""
-
-    def _get_cached_vba_snapshot_for_active_file(self) -> VbaProjectSnapshot | None:
-        return self.vba_snapshot
-
-    def _on_vba_modified(self) -> None:
-        self._vba_dirty = True
-        self._refresh_document_status()
-
-    def _on_vba_snapshot_updated(self, snapshot: VbaProjectSnapshot) -> None:
-        self.vba_snapshot = snapshot
-        self._vba_scan_error = None
-        self.notify_model_changed()
-
-    def _is_vba_busy(self) -> bool:
-        return self._vba_scanning or self.macro_pane.is_writing_vba()
-
-    def _ensure_vba_idle(self, verb: str) -> bool:
-        if self._is_vba_busy():
-            messagebox.showwarning(
-                "VBA Operation In Progress",
-                f"Please wait until the active VBA operation finishes before trying to {verb}.",
+    def on_apply_template(self, key: str) -> None:
+        self.prop_pane.flush()
+        if key not in STARTER_TEMPLATES:
+            return
+        title, xml_str = STARTER_TEMPLATES[key]
+        if self.ribbon_model.children:
+            if not messagebox.askyesno(
+                "Load Template",
+                f"Replace current Ribbon structure with '{title}'?",
                 parent=self,
-            )
-            return False
-        return True
-
-    def on_scan_vba(self) -> None:
-        path = self._active_work_path()
-        if not path or not os.path.exists(path):
-            messagebox.showinfo("No Document", "Open a macro-enabled Office file first.", parent=self)
+            ):
+                return
+        model, errors = xml_to_model(xml_str)
+        if errors:
+            messagebox.showerror("Template Error", "\n".join(errors), parent=self)
             return
-        if not self._ensure_vba_idle("scan VBA"):
-            return
-        self._vba_scanning = True
-        self._vba_scan_error = None
-        self.macro_pane.refresh(select=self.selected_node)
-        self.set_message("Scanning VBA project via Office COM...", level="active")
+        self._push_undo()
+        self.ribbon_model = model
+        self.xml_namespace = OFFICE_2010_NS
+        first = model.children[0] if model.children else model
+        self._refresh_all(first)
+        self.set_status(f"Loaded template: {title}", ok=True)
 
-        def _done(snap: VbaProjectSnapshot) -> None:
-            self._vba_scanning = False
-            self._on_vba_snapshot_updated(snap)
-            self.set_message(
-                f"VBA scan complete: {len(snap.modules)} module(s), {len(snap.all_procedures)} procedure(s).",
-                level="success",
-            )
-
-        def _err(exc: Exception) -> None:
-            self._vba_scanning = False
-            self._vba_scan_error = str(exc)
-            self.macro_pane.refresh(select=self.selected_node)
-            self.set_message("VBA scan failed.", level="error", detail=str(exc))
-            show_vba_scan_error(self, exc)
-
-        run_vba_scan_async(self, path, read_vba_project_com, on_success=_done, on_error=_err)
-
-    def on_generate_all_vba(self) -> None:
-        self._flush_inspector_edits()
-        code = generate_vba_code(self.ribbon_model)
-        show_vba_stub_dialog(
-            self,
-            code,
-            node_label="All Ribbon Callbacks",
-            on_open_macro_manager=lambda: self.open_macro_manager(),
-        )
-
-    # =========================================================================
-    # OFFICE DOCUMENT I/O (WORKING COPY, SAVE, SAVE AS, TEST IN OFFICE)
-    # =========================================================================
-    def _confirm_leave_document(self, action: str) -> bool:
-        self._flush_inspector_edits()
-        if self.work_copy is None or not self.is_dirty():
+    # ------------------------------------------------------------------ File I/O
+    def _confirm_discard_changes(self) -> bool:
+        self.prop_pane.flush()
+        if not self.is_dirty():
             return True
         ans = messagebox.askyesnocancel(
             "Unsaved Changes",
-            f"Save changes to '{os.path.basename(self.output_path)}' before {action}?",
-            icon="warning",
+            "You have unsaved changes. Save before continuing?",
             parent=self,
         )
         if ans is None:
@@ -2043,373 +1687,522 @@ class RibbonDesignerStudio(tk.Tk):
             return self.on_save()
         return True
 
-    def _attach_document(self, path: str) -> bool:
-        if not self._ensure_vba_idle("open another file"):
-            return False
-        reuse_existing = False
-        leftover = find_leftover_work_copy(path)
-        if leftover is not None:
-            if messagebox.askyesno(
-                "Recover Unsaved Session?",
-                f"Found a leftover working copy for '{os.path.basename(path)}' from a previous session.\n\n"
-                "Recover it (Yes), or start fresh from the saved file on disk (No)?",
-                icon="warning",
-                parent=self,
-            ):
-                reuse_existing = True
-        try:
-            if office_doc_has_unsaved_changes(path):
-                messagebox.showwarning(
-                    "Unsaved Changes in Office",
-                    f"'{os.path.basename(path)}' is open in Microsoft Office with unsaved changes.\n\n"
-                    "Save and close it in Office before saving changes from Ribbon Studio.",
-                    parent=self,
-                )
-        except Exception:
-            pass
-
-        old_copy = self.work_copy
-        try:
-            new_copy = create_work_copy(path, reuse_existing=reuse_existing)
-        except Exception as exc:
-            messagebox.showerror("Open Error", f"Could not create safe working copy:\n{exc}", parent=self)
-            return False
-        self.work_copy = new_copy
-        self.output_path = path
-        self._last_saved_at = ""
-        self.vba_snapshot = None
-        self._vba_scan_error = None
-        self._vba_dirty = reuse_existing
-        if old_copy is not None and old_copy.path != new_copy.path:
-            old_copy.discard()
-        return True
-
-    def _reset_document_state(self) -> None:
-        """Discard any active working copy and reset all document-scoped state cleanly."""
-        if self.work_copy is not None:
-            self.work_copy.discard()
-            self.work_copy = None
-        self.output_path = ""
-        self._last_saved_at = ""
-        self._detected_host = None
-        self._detected_macro_enabled = None
-        self.vba_snapshot = None
-        self._vba_scan_error = None
-        self._vba_dirty = False
-        self.custom_icons.clear()
-        self._tree_undo_stack.clear()
-        self._tree_redo_stack.clear()
-        self.ribbon_model = RibbonNode("root", "customUI")
-        self.selected_node = None
-        self.explorer_pane.clear_filter(refresh=False)
-        self.properties_inspector.clear_selection(refresh=False)
-        self.notify_model_changed()
-
     def on_open_file(self) -> None:
-        if not self._confirm_leave_document("opening another file"):
+        if not self._confirm_discard_changes():
             return
+        last_dir = load_user_settings().get("last_directory") or os.getcwd()
         path = filedialog.askopenfilename(
             parent=self,
             title="Open Office Document",
-            filetypes=[
-                (
-                    "Microsoft Office Files",
-                    "*.xlsm *.xlsx *.xlam *.xltx *.xltm *.docm *.docx *.dotm *.dotx *.pptm *.pptx *.ppam *.potm *.potx",
-                ),
-                ("All Files (*.*)", "*.*"),
-            ],
+            initialdir=last_dir if os.path.isdir(last_dir) else None,
+            filetypes=_OFFICE_FILETYPES,
         )
         if path:
             self.load_office_file(path)
 
-    def _open_recent_file(self, path: str) -> None:
-        if not os.path.isfile(path):
-            messagebox.showwarning("File Not Found", f"File no longer exists:\n{path}", parent=self)
-            return
-        if self._confirm_leave_document("opening another file"):
-            self.load_office_file(path)
-
-    def load_office_file(self, path: str) -> None:
-        filename = os.path.basename(path)
-        if not self._attach_document(path):
-            return
-
-        self._tree_undo_stack.clear()
-        self._tree_redo_stack.clear()
-        self._detected_host = None
-        self._detected_macro_enabled = None
-        self.explorer_pane.clear_filter(refresh=False)
-        self.properties_inspector.clear_selection(refresh=False)
-        self._set_xml_schema_version(OFFICE_2010_NS)
+    def load_office_file(self, path: str) -> bool:
         try:
-            add_recent_file(path)
-        except Exception:
-            pass
-
-        try:
-            pkg = read_office_package(self.work_copy.path)
-            self._detected_host = pkg.host_app
-            self._detected_macro_enabled = pkg.is_macro_enabled
-            self.custom_icons.clear()
-            for img_id, raw_img in pkg.custom_images.items():
-                self.register_custom_icon(img_id, raw_img)
-
-            if pkg.xml_path and pkg.xml_content.strip():
-                self._set_xml_schema_version(self._detect_xml_schema_version(pkg.xml_content, pkg.xml_path))
-                new_model, errors = xml_to_model(pkg.xml_content)
-                if errors:
-                    detail = "\n".join(errors[:6])
-                    self._reset_document_state()
-                    self.set_message("Invalid Custom UI XML in document.", level="error", detail=detail)
-                    messagebox.showerror(
-                        "Invalid Custom UI XML",
-                        f"'{filename}' contains malformed Ribbon XML ({pkg.xml_path}) and was not opened "
-                        f"to prevent overwriting your existing Ribbon:\n\n{detail}",
-                        parent=self,
-                    )
-                    return
-                self.ribbon_model = new_model
-                self.selected_node = new_model.children[0] if new_model.children else None
-                self.notify_model_changed()
-                self._mark_saved_state()
-                self.set_message(
-                    f"Loaded {filename} ({len(new_model.children)} tab(s), {len(self.custom_icons)} custom icon(s))",
-                    level="success",
-                    detail=f"File: {path}",
-                )
-            else:
-                self.ribbon_model = RibbonNode("root", "customUI")
-                self.selected_node = None
-                self.notify_model_changed()
-                # Auto-select Document & Ribbon Settings so the right workspace is useful immediately
-                self.properties_inspector.set_file_selected(True)
-                self._mark_saved_state()
-                self.set_message(f"Loaded {filename} (No Custom Ribbon yet)", level="idle", detail=f"File: {path}")
+            pkg = read_office_package(path)
         except Exception as exc:
-            self._reset_document_state()
-            self.set_message("Error loading Office document.", level="error", detail=str(exc))
-            messagebox.showerror("Open Error", f"Failed to read Office document:\n{exc}", parent=self)
-
-    def on_remove_custom_ui(self) -> None:
-        if self.work_copy is None:
-            return
-        if not messagebox.askyesno(
-            "Remove Custom UI",
-            "Remove the entire Custom Ribbon design and custom PNG icons from this document?\n\n"
-            "Changes are applied when you click Save.",
-            icon="warning",
-            parent=self,
-        ):
-            return
-        self._push_tree_undo("Remove Custom UI")
-        self.ribbon_model = RibbonNode("root", "customUI")
-        self.selected_node = None
-        self.custom_icons.clear()
-        self.notify_model_changed()
-        self.set_message("Custom UI cleared — click Save to apply.", level="warning")
-
-    def _confirm_model_for_save(self) -> bool:
-        if not self._model_has_custom_ui():
-            return messagebox.askyesno(
-                "Save Without Custom Ribbon?",
-                "The Ribbon design is empty.\n\nSave the document with ALL Custom UI removed?",
-                icon="warning",
-                parent=self,
-            )
-        issues = validate_ribbon_model(self.ribbon_model, self.custom_icons)
-        critical = [m for m in issues if any(k in m for k in ("[Duplicate ID]", "[Invalid ID]", "[Schema]"))]
-        if critical:
-            messagebox.showerror("Cannot Save", "Fix these issues before saving:\n\n" + "\n\n".join(critical), parent=self)
+            messagebox.showerror("Open Failed", f"Cannot read '{os.path.basename(path)}':\n{exc}", parent=self)
             return False
-        warnings = [m for m in issues if m not in critical]
-        if warnings:
-            return bool(
-                messagebox.askyesno(
-                    "Save With Warnings?",
-                    "Some controls may not work as expected:\n\n" + "\n\n".join(warnings) + "\n\nSave anyway?",
-                    icon="warning",
-                    parent=self,
-                )
+
+        self.file_path = os.path.abspath(path)
+        self.detected_host = pkg.host_app
+        self.is_macro_enabled = pkg.is_macro_enabled
+        self.custom_icons = dict(pkg.custom_images)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.tree_pane.clear_filter_silent()
+
+        if pkg.xml_content.strip():
+            model, errors = xml_to_model(pkg.xml_content)
+            self.ribbon_model = model
+            self.xml_namespace = (
+                OFFICE_2007_NS
+                if (pkg.xml_path == CUSTOM_UI_07_PATH or (OFFICE_2007_NS in pkg.xml_content and OFFICE_2010_NS not in pkg.xml_content))
+                else OFFICE_2010_NS
             )
-        return True
-
-    def _prepare_for_save(self) -> tuple[str, str] | None:
-        if not self._ensure_vba_idle("save"):
-            return None
-        work_path = self._active_work_path()
-        if not work_path or self.work_copy is None:
-            messagebox.showwarning("No Office Document", "Please open an Office document first.", parent=self)
-            return None
-        self._flush_inspector_edits()
-        if not self._confirm_model_for_save():
-            return None
-        return work_path, self._serialize_current_xml().strip()
-
-    def _write_ribbon_package(self, work_path: str, dest: str, xml_code: str, action_label: str) -> bool:
-        try:
-            if xml_code:
-                inject_office_package(
-                    work_path,
-                    dest,
-                    xml_code,
-                    self.custom_icons,
-                    xml_path=self._xml_part_package_path(),
-                )
+            if errors:
+                self.set_status(f"Opened with note: {errors[0]}", error=True)
             else:
-                clean_office_package(work_path, dest)
-            return True
-        except PermissionError as exc:
-            self.set_message(f"{action_label} failed: file is open or read-only.", level="error", detail=str(exc))
-            messagebox.showerror("File in Use", str(exc), parent=self)
-            return False
-        except Exception as exc:
-            self.set_message(f"{action_label} failed.", level="error", detail=str(exc))
-            messagebox.showerror(f"{action_label} Error", f"An error occurred while saving:\n{exc}", parent=self)
-            return False
-
-    def _complete_save_state(self, dest: str, action_label: str) -> None:
-        current_src = self.work_copy.source_path if self.work_copy is not None else ""
-        same_target = bool(
-            current_src and os.path.normcase(os.path.abspath(dest)) == os.path.normcase(os.path.abspath(current_src))
-        )
-        if same_target and self.work_copy is not None:
-            self.work_copy.acknowledge_source()
+                self.set_status(f"Opened '{os.path.basename(path)}'", ok=True)
         else:
-            old_copy = self.work_copy
-            new_copy = create_work_copy(dest)
-            self.work_copy = new_copy
-            self.output_path = dest
-            add_recent_file(dest)
-            if old_copy is not None and old_copy.path != new_copy.path:
-                old_copy.discard()
-        self._last_saved_at = time.strftime("%H:%M")
-        self._mark_saved_state()
-        self.set_message(f"{action_label}: {os.path.basename(dest)}", level="success", detail=f"Saved to: {dest}")
+            self.ribbon_model = RibbonNode("root", "customUI")
+            self.xml_namespace = OFFICE_2010_NS
+            self.set_status(f"Opened '{os.path.basename(path)}' (no Custom UI yet — add a Tab or load Template)")
+
+        add_recent_file(self.file_path)
+        self._mark_saved()
+        first = self.ribbon_model.children[0] if self.ribbon_model.children else self.ribbon_model
+        self._refresh_all(first)
+        return True
 
     def on_save(self) -> bool:
-        prepared = self._prepare_for_save()
-        if prepared is None or self.work_copy is None:
-            return False
-        work_path, xml_code = prepared
-        dest = self.output_path or self.work_copy.source_path
-        if os.path.exists(dest):
-            create_session_backup(dest)
-        if not self._write_ribbon_package(work_path, dest, xml_code, "Save"):
-            return False
-        self._complete_save_state(dest, "Saved")
-        return True
+        self.prop_pane.flush()
+        if not self.file_path:
+            return self.on_save_as()
+        return self._save_to_path(self.file_path, allow_overwrite=True)
 
     def on_save_as(self) -> bool:
-        prepared = self._prepare_for_save()
-        if prepared is None or self.work_copy is None:
+        self.prop_pane.flush()
+        if not self.file_path:
+            messagebox.showinfo(
+                "No Base Office File",
+                "Open an existing Office file (.xlsm/.docx/.pptx) first, or use File ▸ Export XML.",
+                parent=self,
+            )
             return False
-        work_path, xml_code = prepared
-        src = self.work_copy.source_path
-        ext = os.path.splitext(src)[1].lower()
+        ext = os.path.splitext(self.file_path)[1] or ".xlsm"
         dest = filedialog.asksaveasfilename(
             parent=self,
-            initialdir=os.path.dirname(src),
-            initialfile=os.path.basename(src),
+            title="Save Office Document As",
+            initialdir=os.path.dirname(self.file_path),
+            initialfile=os.path.basename(self.file_path),
             defaultextension=ext,
-            filetypes=[(f"Office Document (*{ext})", f"*{ext}")],
+            filetypes=_OFFICE_FILETYPES,
         )
         if not dest:
             return False
-        if os.path.splitext(dest)[1].lower() != ext:
-            messagebox.showerror("Invalid Format", f"The file extension must remain '{ext}'.", parent=self)
+        same = os.path.normcase(os.path.abspath(dest)) == os.path.normcase(os.path.abspath(self.file_path))
+        if self._save_to_path(dest, allow_overwrite=same):
+            self.file_path = os.path.abspath(dest)
+            add_recent_file(self.file_path)
+            self._update_chrome()
+            return True
+        return False
+
+    def _ensure_backup_before_write(self, dest_path: str) -> None:
+        """Verify `dest_path` is writable & unlocked before creating a first-write `.bak` backup."""
+        if not os.path.isfile(dest_path):
+            return
+        if not os.access(dest_path, os.W_OK):
+            raise PermissionError(
+                f"The file '{os.path.basename(dest_path)}' is Read-Only and cannot be overwritten.\n"
+                "Use Save As to choose a new file, or remove the Read-Only attribute."
+            )
+        is_open, app_hint = check_file_open_by_other_app(dest_path)
+        if is_open:
+            raise PermissionError(
+                f"The file '{os.path.basename(dest_path)}' is currently open in {app_hint}.\n"
+                "Please close it and try again!"
+            )
+        norm = os.path.normcase(os.path.abspath(dest_path))
+        if norm not in self._backed_up_paths:
+            create_backup_file(dest_path)
+            self._backed_up_paths.add(norm)
+
+    def _collect_all_validation_issues(self, xml_code: str) -> list[str]:
+        issues = validate_ribbon_model(self.ribbon_model, self.custom_icons)
+        for msg in validate_ribbon_xml(xml_code):
+            if msg not in issues:
+                issues.append(msg)
+        return issues
+
+    def _save_to_path(self, dest_path: str, *, allow_overwrite: bool) -> bool:
+        xml_code = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+        issues = self._collect_all_validation_issues(xml_code)
+        if issues:
+            msg = "Validation issues detected:\n\n• " + "\n• ".join(issues[:8]) + "\n\nSave anyway?"
+            if not messagebox.askyesno("Validation Warning", msg, parent=self):
+                return False
+
+        try:
+            self._ensure_backup_before_write(dest_path)
+            inject_office_package(
+                self.file_path,
+                dest_path,
+                xml_code,
+                self.custom_icons,
+                xml_path=self.xml_part_path,
+                allow_overwrite=allow_overwrite,
+            )
+        except Exception as exc:
+            messagebox.showerror("Save Failed", str(exc), parent=self)
+            self.set_status("Save failed", error=True)
             return False
-        if os.path.exists(dest):
-            create_session_backup(dest)
-        if not self._write_ribbon_package(work_path, dest, xml_code, "Save As"):
-            return False
-        self._complete_save_state(dest, "Saved As")
+
+        self._mark_saved()
+        self._update_chrome()
+        self.set_status(f"Saved '{os.path.basename(dest_path)}'", ok=True)
         return True
 
-    def on_test_in_office(self) -> bool:
-        if self.work_copy is None:
-            return False
-        self._flush_inspector_edits()
-        if self.is_dirty():
-            if not self.on_save():
-                return False
-        try:
-            launch_document_in_office(self.output_path)
-            self.set_message(f"Launched {os.path.basename(self.output_path)} in Office.", level="success")
-            return True
-        except Exception as exc:
-            messagebox.showerror("Launch Error", str(exc), parent=self)
-            return False
-
-    def on_restore_backup(self) -> bool:
-        if self.work_copy is None:
-            return False
-        if not self._ensure_vba_idle("restore a backup"):
-            return False
-        backups = list_session_backups(self.work_copy.source_path)
-        if not backups:
-            messagebox.showinfo("No Backups", "No session backups found for this document.", parent=self)
-            return False
-        latest = backups[0]
-        is_open, app_hint = check_file_open_by_other_app(self.output_path)
-        if is_open:
-            messagebox.showerror(
-                "File in Use",
-                f"'{os.path.basename(self.output_path)}' is currently open in {app_hint}.\n"
-                "Please close it before restoring a backup.",
-                parent=self,
-            )
-            return False
-        try:
-            verify_office_package(latest)
-        except Exception as exc:
-            messagebox.showerror("Invalid Backup", f"Backup failed integrity check:\n{exc}", parent=self)
-            return False
+    def on_remove_custom_ui(self) -> None:
+        if not self.file_path:
+            return
         if not messagebox.askyesno(
-            "Restore Session Backup",
-            f"Restore the latest backup:\n{os.path.basename(latest)}\ninto '{os.path.basename(self.output_path)}'?",
-            icon="warning",
+            "Remove Custom UI",
+            f"Remove all Custom UI XML and custom icons from '{os.path.basename(self.file_path)}'?",
             parent=self,
         ):
-            return False
+            return
         try:
-            if os.path.exists(self.output_path):
-                create_session_backup(self.output_path, tag="pre_restore", force=True)
-            atomic_copy_file(latest, self.output_path, protect=(self.work_copy.path,))
-            self.load_office_file(self.output_path)
-            self.set_message("Restored document from session backup.", level="success")
-            return True
+            self._ensure_backup_before_write(self.file_path)
+            clean_office_package(self.file_path, self.file_path, allow_overwrite=True)
         except Exception as exc:
-            messagebox.showerror("Restore Error", str(exc), parent=self)
-            return False
+            messagebox.showerror("Clean Failed", str(exc), parent=self)
+            return
+
+        self.ribbon_model = RibbonNode("root", "customUI")
+        self.xml_namespace = OFFICE_2010_NS
+        self.custom_icons.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.tree_pane.clear_filter_silent()
+        self._mark_saved()
+        self._refresh_all(self.ribbon_model)
+        self.set_status("Removed Custom UI from document", ok=True)
 
     def on_close_document(self) -> None:
-        if not self._ensure_vba_idle("close the document"):
+        if not self._confirm_discard_changes():
             return
-        if not self._confirm_leave_document("closing the document"):
+        self.file_path = ""
+        self.detected_host = None
+        self.is_macro_enabled = None
+        self.ribbon_model = RibbonNode("root", "customUI")
+        self.xml_namespace = OFFICE_2010_NS
+        self.custom_icons.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.tree_pane.clear_filter_silent()
+        self._mark_saved()
+        self._refresh_all(self.ribbon_model)
+        self.set_status("Document closed")
+
+    def on_open_in_office(self) -> None:
+        self.prop_pane.flush()
+        if not self.file_path:
             return
-        self._reset_document_state()
-        self.set_message("Closed document.", level="idle")
+        if not os.path.isfile(self.file_path):
+            messagebox.showwarning(
+                "File Not Found",
+                f"Cannot find '{self.file_path}' on disk.",
+                parent=self,
+            )
+            return
+        if self.is_dirty():
+            ans = messagebox.askyesnocancel(
+                "Unsaved Changes",
+                "Save your Ribbon changes before opening in Office?",
+                parent=self,
+            )
+            if ans is None:
+                return
+            if ans and not self.on_save():
+                return
+        try:
+            os.startfile(self.file_path)  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("Open Failed", str(exc), parent=self)
+            return
+        self.set_status(f"Opened '{os.path.basename(self.file_path)}' in Office", ok=True)
+
+    def _persist_window_size(self) -> None:
+        try:
+            w = h = None
+            if self.state() == "normal":
+                cur_w, cur_h = self.winfo_width(), self.winfo_height()
+                if cur_w >= 700 and cur_h >= 420:
+                    w, h = cur_w, cur_h
+            sash_ratio = None
+            pw = self.paned.winfo_width()
+            if pw >= 300:
+                pos = self.paned.sashpos(0)
+                if 0 < pos < pw:
+                    ratio = pos / pw
+                    if 0.20 <= ratio <= 0.80:
+                        sash_ratio = ratio
+            save_window_size(w, h, sash_ratio=sash_ratio)
+        except tk.TclError:
+            pass
 
     def on_close_request(self) -> None:
-        if not self._ensure_vba_idle("exit"):
-            return
-        if not self._confirm_leave_document("exiting"):
-            return
-        self.destroy()
+        if self._confirm_discard_changes():
+            self._persist_window_size()
+            self.destroy()
 
-    def destroy(self) -> None:
-        for attr in ("_split_after_id", "_initial_load_after_id"):
-            job = getattr(self, attr, None)
-            if job is not None:
-                try:
-                    self.after_cancel(job)
-                except tk.TclError:
-                    pass
-                setattr(self, attr, None)
-        if self.work_copy is not None:
-            try:
-                self.work_copy.discard()
-            except Exception:
-                pass
-            self.work_copy = None
-        super().destroy()
+    # ------------------------------------------------------------------ XML / VBA / Tools dialogs
+    def on_import_xml(self) -> None:
+        self.prop_pane.flush()
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Import Ribbon XML",
+            filetypes=[("XML Files", "*.xml"), ("All Files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            messagebox.showerror("Import Failed", str(exc), parent=self)
+            return
+
+        model, errors = xml_to_model(raw)
+        if errors:
+            messagebox.showerror("XML Parse Error", "\n".join(errors), parent=self)
+            return
+        self._push_undo()
+        self.ribbon_model = model
+        self.xml_namespace = (
+            OFFICE_2007_NS if (OFFICE_2007_NS in raw and OFFICE_2010_NS not in raw) else OFFICE_2010_NS
+        )
+        self.tree_pane.clear_filter_silent()
+        first = model.children[0] if model.children else model
+        self._refresh_all(first)
+        self.set_status(f"Imported XML from '{os.path.basename(path)}'", ok=True)
+
+    def on_export_xml(self) -> None:
+        self.prop_pane.flush()
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export Ribbon XML",
+            initialfile=self.xml_part_label,
+            defaultextension=".xml",
+            filetypes=[("XML Files", "*.xml"), ("All Files", "*.*")],
+        )
+        if not path:
+            return
+        xml_code = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(xml_code)
+        except OSError as exc:
+            messagebox.showerror("Export Failed", str(exc), parent=self)
+            return
+        self.set_status(f"Exported XML to '{os.path.basename(path)}'", ok=True)
+
+    def on_copy_xml(self) -> None:
+        self.prop_pane.flush()
+        xml_code = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+        self.clipboard_clear()
+        self.clipboard_append(xml_code)
+        self.set_status("Copied XML to clipboard", ok=True)
+
+    def on_copy_selected_vba_stub(self) -> None:
+        self.prop_pane.flush()
+        node = self.selected_node
+        if not node or not node.tree_macro():
+            return
+        macro = node.tree_macro()
+        if node.node_type == "root":
+            code = generate_dynamic_callback_stub("onLoad", macro, "customUI")
+        elif node.node_type == "dynamicMenu":
+            code = generate_dynamic_callback_stub("getContent", macro, node.label or node.node_id)
+        else:
+            code = generate_callback_stub(macro, node.node_type, node.label or node.node_id)
+        self.clipboard_clear()
+        self.clipboard_append(code)
+        self.set_status(f"Copied VBA stub for '{macro}'", ok=True)
+
+    def on_view_xml(self) -> None:
+        self.prop_pane.flush()
+        xml_code = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+        self._show_text_viewer(
+            "xml",
+            f"Ribbon XML ({self.xml_part_label})",
+            xml_code,
+            extra_buttons=[("Export XML...", self.on_export_xml), ("Import XML...", self.on_import_xml)],
+        )
+
+    def on_view_vba(self) -> None:
+        self.prop_pane.flush()
+        code = generate_vba_code(self.ribbon_model)
+        self._show_text_viewer("vba", "VBA Callback Stubs", code)
+
+    def on_open_vba_workbench(self) -> None:
+        self.prop_pane.flush()
+        if _open_vba_workbench is not None:
+            _open_vba_workbench(self)
+
+    def on_validate(self) -> None:
+        self.prop_pane.flush()
+        xml_code = model_to_xml(self.ribbon_model, namespace=self.xml_namespace)
+        issues = self._collect_all_validation_issues(xml_code)
+        if not issues:
+            self.set_status("Validation passed — no issues found.", ok=True)
+            messagebox.showinfo("Validation Passed", "Ribbon structure and XML are valid.", parent=self)
+        else:
+            self.set_status(f"Validation found {len(issues)} issue(s).", error=True)
+            messagebox.showwarning("Validation Issues", "• " + "\n• ".join(issues), parent=self)
+
+    def on_manage_icons(self) -> None:
+        self.prop_pane.flush()
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title("Custom Icons")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both", expand=True)
+
+        btns = ttk.Frame(frm)
+        btns.pack(side="bottom", fill="x")
+
+        lb = tk.Listbox(
+            frm,
+            exportselection=False,
+            font=FONT_UI,
+            bg="#FFFFFF",
+            fg=C_TEXT,
+            selectbackground=C_SELECT_BG,
+            selectforeground=C_TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
+            highlightcolor=C_FOCUS,
+        )
+        lb.pack(side="top", fill="both", expand=True, pady=(0, 8))
+
+        def compute_usage_counts() -> dict[str, int]:
+            counts: dict[str, int] = {}
+
+            def walk(n: RibbonNode) -> None:
+                img = n.attributes.get("image")
+                if img:
+                    counts[img] = counts.get(img, 0) + 1
+                for c in n.children:
+                    walk(c)
+
+            walk(self.ribbon_model)
+            pb = self.ribbon_model.preserved_blocks
+            snippets = [pb.get(k) for k in ("commands", "qat", "contextualTabs", "backstage") if pb.get(k)]
+            if snippets:
+                for icon_id in self.custom_icons:
+                    token_d = f'image="{icon_id}"'
+                    token_s = f"image='{icon_id}'"
+                    extra = sum(s.count(token_d) + s.count(token_s) for s in snippets)
+                    if extra:
+                        counts[icon_id] = counts.get(icon_id, 0) + extra
+            return counts
+
+        keys: list[str] = []
+        usage_map: dict[str, int] = {}
+
+        def reload_list() -> None:
+            lb.delete(0, "end")
+            usage_map.clear()
+            usage_map.update(compute_usage_counts())
+            keys[:] = sorted(self.custom_icons.keys())
+            for k in keys:
+                kb = max(1, len(self.custom_icons[k]) // 1024)
+                lb.insert("end", f"{k}  ({kb} KB — used {usage_map.get(k, 0)}x)")
+            if keys:
+                lb.selection_set(0)
+                lb.activate(0)
+
+        def delete_icon() -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            icon_id = keys[sel[0]]
+            uses = usage_map.get(icon_id, 0)
+            prompt = (
+                f"'{icon_id}' is referenced by {uses} control(s). Delete anyway?"
+                if uses
+                else f"Delete custom icon '{icon_id}'?"
+            )
+            if not messagebox.askyesno("Confirm Delete", prompt, parent=dlg):
+                return
+            self._push_undo()
+            self.custom_icons.pop(icon_id, None)
+            reload_list()
+            self._refresh_all()
+
+        lb.bind("<Delete>", lambda _e: delete_icon())
+        ttk.Button(btns, text="Delete Selected", command=delete_icon).pack(side="left")
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+        reload_list()
+        dlg.minsize(300, 200)
+        self._center_dialog(dlg, width=380, height=280, modal=True)
+        lb.focus_set()
+
+    def _show_text_viewer(
+        self,
+        viewer_key: str,
+        title: str,
+        content: str,
+        extra_buttons: list[tuple[str, object]] | None = None,
+    ) -> None:
+        existing = self._viewers.get(viewer_key)
+        if existing is not None:
+            dlg, txt = existing
+            if dlg.winfo_exists():
+                dlg.title(title)
+                txt.configure(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("1.0", content)
+                txt.configure(state="disabled")
+                dlg.lift()
+                dlg.focus_force()
+                return
+            self._viewers.pop(viewer_key, None)
+
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title(title)
+
+        frm = ttk.Frame(dlg, padding=8)
+        frm.pack(fill="both", expand=True)
+
+        # Pack bottom button bar and horizontal scrollbar BEFORE the expanding text pane
+        # so buttons are never clipped vertically at default or resized window heights.
+        btns = ttk.Frame(frm)
+        btns.pack(side="bottom", fill="x")
+
+        sb_x = ttk.Scrollbar(frm, orient="horizontal")
+        sb_x.pack(side="bottom", fill="x", pady=(0, 6))
+
+        txt_wrap = ttk.Frame(frm)
+        txt_wrap.pack(side="top", fill="both", expand=True)
+
+        txt = tk.Text(
+            txt_wrap,
+            width=1,
+            height=1,
+            wrap="none",
+            font=FONT_CODE,
+            bg=C_SURFACE_CODE,
+            fg=C_TEXT,
+            selectbackground=C_SELECT_BG,
+            selectforeground=C_TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
+            highlightcolor=C_FOCUS,
+            padx=8,
+            pady=6,
+        )
+        sb_y = ttk.Scrollbar(txt_wrap, orient="vertical", command=txt.yview)
+        sb_x.configure(command=txt.xview)
+        txt.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+
+        sb_y.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+
+        def copy_all() -> None:
+            current = txt.get("1.0", "end-1c")
+            self.clipboard_clear()
+            self.clipboard_append(current)
+            self.set_status(f"Copied '{dlg.title()}' to clipboard", ok=True)
+
+        def close_dlg() -> None:
+            self._viewers.pop(viewer_key, None)
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", close_dlg)
+        dlg.bind("<Escape>", lambda _e: close_dlg())
+        self._viewers[viewer_key] = (dlg, txt)
+
+        ttk.Button(btns, text="Copy All", command=copy_all).pack(side="left", padx=(0, 6))
+        for lbl, fn in extra_buttons or ():
+            ttk.Button(btns, text=lbl, command=fn).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Close", command=close_dlg).pack(side="right")
+        dlg.minsize(420, 260)
+        self._center_dialog(dlg, width=680, height=440)
+        dlg.focus_set()

@@ -1,5 +1,2 @@
-# Runtime dependencies - exact pins (versions already installed and in use on the dev machine).
-# Install once:  py -m pip install -r requirements.txt
-# Change a pin only after review (release >= 7 days old, advisories checked).
-Pillow==12.0.0
-pywin32==311
+# Runtime dependencies: NONE (100% Python Standard Library + Tkinter/ttk).
+# Python 3.10+ on Windows includes everything needed out of the box.
