@@ -4,7 +4,7 @@ A compact, **zero-dependency** (100% Python Standard Library + native Tkinter/tt
 
 ## Design Highlights
 - **Tree-First Compact Window (`900×560`)**: Single 2-pane window with a clean native `ttk.Treeview` (`Structure`) on the left and a data-driven property form on the right.
-- **Zero External Runtime Dependencies**: Runs directly on stock Python 3.10+ with `tkinter`/`ttk` — no `Pillow`, no `pywin32`, no custom widget framework.
+- **Lightweight Runtime**: The UI uses Python 3.10+ with `tkinter`/`ttk`. Office VBA integration uses `pywin32` on Windows.
 - **Safe OpenXML Packaging**: Checks file locks, creates a `.bak` backup before first overwrite, verifies ZIP CRC + XML validity, and commits atomically via temp file + `os.replace`.
 - **Lossless XML Preservation**: Keeps existing `<commands>`, `<qat>`, `<contextualTabs>`, `<backstage>`, namespaces (`idQ`), and XML comments intact on Save.
 - **Built-in Tools**: Live tree search filter, sibling drag-and-drop reorder, Undo/Redo, Copy/Paste/Duplicate, inline DropDown items editor, custom PNG icon attachment, XML viewer/import/export, and 1-click VBA callback stub generator.
@@ -16,7 +16,7 @@ easy_ribbon_designer/
 ├── app.py                              # Entry point launcher
 ├── build.py                            # Nuitka standalone EXE compiler
 ├── run.bat                             # Windows launcher
-├── requirements.txt                    # Zero runtime dependencies (stdlib only)
+├── requirements.txt                    # Application dependencies
 ├── ribbon_studio/
 │   ├── config.py                       # App metadata, High-DPI, recent files
 │   ├── constants.py                    # Namespaces, built-in tabs, imageMso list, templates
@@ -35,6 +35,30 @@ easy_ribbon_designer/
 ```
 
 ## Quick Start
+
+### Cài trên máy Windows mới
+
+Cài Python 3.10 trở lên từ python.org, chọn thành phần Tcl/Tk và Python Launcher. Mở PowerShell tại thư mục dự án rồi chạy
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m tkinter
+.\.venv\Scripts\python.exe app.py
+```
+
+Ứng dụng cơ bản dùng thư viện chuẩn Python và Tkinter. Lệnh `-m tkinter` mở cửa sổ kiểm tra Tk. Có thể dùng `run.bat` để mở ứng dụng sau khi tạo `.venv`.
+
+Chỉ cần một file `requirements.txt` để cài thư viện ứng dụng, gồm pywin32 cho VBA trên Windows.
+
+### Build và tạo icon
+
+```powershell
+.\.venv\Scripts\python.exe build.py
+.\.venv\Scripts\python.exe make_icon.py
+```
+
+Build tự cài Nuitka và Zstandard nếu thiếu. Script tạo icon tự cài PyQt5 nếu thiếu. Các gói được cài vào Python đang chạy script. Lệnh `build.py --check` chỉ kiểm tra và không cài gói.
 
 ```bash
 # Run from source

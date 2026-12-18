@@ -13,7 +13,12 @@ import struct
 import sys
 from pathlib import Path
 
+from project_dependencies import ensure_packages
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+if __name__ == "__main__" and not ensure_packages({"PyQt5": "PyQt5"}):
+    raise SystemExit(1)
 
 try:
     from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt

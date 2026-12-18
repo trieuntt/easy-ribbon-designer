@@ -1,2 +1,5 @@
-# Runtime dependencies: NONE (100% Python Standard Library + Tkinter/ttk).
-# Python 3.10+ on Windows includes everything needed out of the box.
+# Office COM integration on Windows (VBA tools).
+pywin32; sys_platform == "win32"
+
+# The basic UI uses Python's standard library and Tkinter.
+# build.py and make_icon.py install their optional tools when needed.

@@ -31,6 +31,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from ribbon_studio.config import __app_name__, __description__, __version__
+from project_dependencies import ensure_packages
 
 
 def _ts() -> str:
@@ -194,6 +195,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if not (BASE_DIR / "ribbon_studio" / "__init__.py").exists():
             log("    [!] Khong tim thay package ribbon_studio/")
+            return 1
+
+        # A check must remain read-only. Normal builds install missing tools.
+        if not args.check and not ensure_packages({"nuitka": "Nuitka", "zstandard": "zstandard"}):
             return 1
 
         if not ICON_ICO.exists():
