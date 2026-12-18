@@ -3,6 +3,7 @@ Hierarchical Ribbon UI data model (`RibbonNode`) and ID normalization helpers.
 """
 
 import re
+from copy import deepcopy
 
 from ..constants import RE_ALPHANUMERIC
 
@@ -193,20 +194,23 @@ class RibbonNode:
 
         copied = RibbonNode(self.node_type, new_id, self.label)
         if self.attributes:
-            copied.attributes = {
-                k: list(v) if isinstance(v, list) else v
-                for k, v in self.attributes.items()
-            }
+            copied.attributes = deepcopy(self.attributes)
         if self.preserved_blocks:
-            copied.preserved_blocks = {
-                k: (v.copy() if isinstance(v, (dict, list)) else v)
-                for k, v in self.preserved_blocks.items()
-            }
+            copied.preserved_blocks = deepcopy(self.preserved_blocks)
         for child in self.children:
             copied.add_child(child.clone(used_ids))
         return copied
 
     def add_child(self, child: "RibbonNode", index: int | None = None) -> None:
+        # Check before detaching anything so a rejected move leaves the tree intact.
+        if child is self:
+            raise ValueError("A node cannot be added beneath itself or its descendants.")
+        if child.children:
+            ancestor = self.parent
+            while ancestor is not None:
+                if ancestor is child:
+                    raise ValueError("A node cannot be added beneath itself or its descendants.")
+                ancestor = ancestor.parent
         if child.parent is not None:
             if child.parent is self and child in self.children:
                 old_idx = self.children.index(child)

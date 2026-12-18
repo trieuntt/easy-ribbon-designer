@@ -127,15 +127,39 @@ class PropPane(ttk.Frame):
 
         top = self.winfo_toplevel()
         self._wheel_bind_id = top.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._focus_bind_id = top.bind("<FocusIn>", self._on_body_focus, add="+")
         self.bind("<Destroy>", self._on_destroy)
 
     def _on_destroy(self, event) -> None:
         if event.widget is self and self._wheel_bind_id:
             try:
                 self.winfo_toplevel().unbind("<MouseWheel>", self._wheel_bind_id)
+                self.winfo_toplevel().unbind("<FocusIn>", self._focus_bind_id)
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
+
+    def _on_body_focus(self, event) -> None:
+        widget = event.widget
+        if not self._is_descendant_of_body(widget):
+            return
+
+        def reveal() -> None:
+            if not self.winfo_exists() or not widget.winfo_exists() or self.focus_get() != widget:
+                return
+            bounds = self._canvas.bbox("all")
+            if not bounds:
+                return
+            top = widget.winfo_rooty() - self._canvas.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            height = self._canvas.winfo_height()
+            offset = self._canvas.canvasy(0)
+            if top < 0:
+                self._canvas.yview_moveto(max(0, offset + top - 6) / max(1, bounds[3]))
+            elif bottom > height:
+                self._canvas.yview_moveto(max(0, offset + bottom - height + 6) / max(1, bounds[3]))
+
+        self.after_idle(reveal)
 
     def _sync_scrollregion(self, _event=None) -> None:
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))

@@ -27,7 +27,7 @@ from ribbon_studio.core.vba_com import (
 )
 from ribbon_studio.models import RibbonNode
 from ribbon_studio.ui import RibbonDesignerStudio
-from ribbon_studio.ui.vba_workbench import VbaWorkbenchWindow, open_vba_workbench
+from ribbon_studio.ui.vba_event_pane import VbaEventPane, event_tree_tag
 
 
 def _make_dummy_xlsm(path: str) -> None:
@@ -423,7 +423,13 @@ class TestVbaComDirectExecution(unittest.TestCase):
             self.assertIn("pressed As Boolean", res_batch.snapshot.modules[1].source_code)
 
 
-class TestVbaWorkbenchGui(unittest.TestCase):
+class TestSingleUiVbaEventPane(unittest.TestCase):
+    def test_event_colors_distinguish_assignment_and_validation(self) -> None:
+        node = RibbonNode("button", "btnExample")
+        self.assertEqual(event_tree_tag(node, "onAction", ""), "event_muted")
+        self.assertEqual(event_tree_tag(node, "onAction", "Bad Name"), "event_danger")
+        self.assertEqual(event_tree_tag(node, "onAction", "RunExample"), "event_link")
+
     def setUp(self) -> None:
         self.app = RibbonDesignerStudio()
         self.app.withdraw()
@@ -435,128 +441,123 @@ class TestVbaWorkbenchGui(unittest.TestCase):
         except Exception:
             pass
 
-    def test_workbench_two_way_link_add_callback_and_direct_update(self) -> None:
+    def test_undo_redo_keeps_unassigned_event_selected(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app.tree_pane.insert_event_for_node(btn, "getEnabled")
+        self.app.vba_event_pane.macro_var.set("CheckEnabled")
+        self.app.vba_event_pane.on_apply_event_macro()
+
+        self.app.on_undo()
+        node, attr = self.app.selected_event
+        self.assertEqual(attr, "getEnabled")
+        self.assertFalse(node.attributes.get(attr))
+        self.assertIn((id(node), attr), self.app.tree_pane._event_to_iid)
+        self.assertEqual(self.app.vba_event_pane.winfo_manager(), "pack")
+
+        self.app.on_redo()
+        node, attr = self.app.selected_event
+        self.assertEqual(node.attributes.get(attr), "CheckEnabled")
+        self.assertIn((id(node), attr), self.app.tree_pane._event_to_iid)
+
+    def test_manual_and_existing_sub_assignment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            xlsm = os.path.join(tmp, "wb.xlsm")
-            _make_dummy_xlsm(xlsm)
-            self.assertTrue(self.app.load_office_file(xlsm))
+            path = os.path.join(tmp, "wb.xlsm")
+            _make_dummy_xlsm(path)
+            self.assertTrue(self.app.load_office_file(path))
             self.app.on_apply_template("basic_medium")
             btn = self.app.ribbon_model.children[0].children[0].children[0]
-            self.app.selected_node = btn
+            self.app.tree_pane.insert_event_for_node(btn, "onAction")
+            pane = self.app.vba_event_pane
+            self.assertEqual(pane.mode_var.get(), "manual")
+            self.assertTrue(pane.btn_scan.instate(["disabled"]))
+            self.assertTrue(pane.btn_open_office.instate(["disabled"]))
+            self.assertEqual(pane.lbl_note.winfo_manager(), "")
+            pane.macro_var.set("FreeCallback")
+            self.assertEqual(pane.lbl_note.winfo_manager(), "pack")
+            with mock.patch.object(pane, "_run_com_task") as com:
+                pane.on_apply_event_macro()
+                com.assert_not_called()
+            self.assertEqual(btn.attributes.get("onAction"), "FreeCallback")
+            self.assertEqual(pane.lbl_note.winfo_manager(), "")
 
-            wb = open_vba_workbench(self.app)
-            self.assertIsInstance(wb, VbaWorkbenchWindow)
-            # Re-opening lifts the existing singleton window
-            self.assertIs(open_vba_workbench(self.app), wb)
+            src = "Public Sub ClearTable()\nEnd Sub\n"
+            snap = VbaProjectSnapshot(file_path=path, host_app="excel", modules=[
+                VbaModuleInfo(name="modClear", module_type=1, source_code=src,
+                    procedures=parse_vba_procedures(src, "modClear", 1)),
+                VbaModuleInfo(name="modOther", module_type=1, source_code=src,
+                    procedures=parse_vba_procedures(src, "modOther", 1)),
+            ])
+            pane._apply_scanned_snapshot(snap)
+            self.assertIn("modClear.ClearTable", pane.cmb_existing["values"])
+            self.assertIn("modOther.ClearTable", pane.cmb_existing["values"])
+            pane.mode_var.set("existing")
+            pane._change_mode()
+            self.assertFalse(pane.btn_scan.instate(["disabled"]))
+            self.assertFalse(pane.btn_open_office.instate(["disabled"]))
+            self.assertIn("modules", pane.lbl_callback.cget("text"))
+            pane.existing_var.set("modClear.ClearTable")
+            pane._render_existing_preview()
+            self.assertIn("IRibbonControl", pane.txt_preview.get("1.0", "end-1c"))
+            result = mock.Mock(snapshot=snap, module_name="modClear",
+                               procedure_name="ClearTable", saved_to_disk=True)
+            with mock.patch("ribbon_studio.ui.vba_event_pane.update_vba_procedure_signature_com",
+                            return_value=result) as update, mock.patch.object(
+                pane, "_run_com_task", side_effect=lambda _msg, fn, cb: cb(fn())
+            ):
+                pane.on_apply_event_macro()
+            update.assert_called_once()
+            self.assertEqual(update.call_args.args[1:3], ("modClear", "ClearTable"))
+            self.assertEqual(btn.attributes.get("onAction"), "modClear.ClearTable")
+            self.assertTrue(os.path.isfile(path + ".bak"))
 
-            src = "Sub OnNewAction()\nEnd Sub\nPublic Sub ExistingBtn(control As IRibbonControl)\nEnd Sub\n"
-            snap = VbaProjectSnapshot(
-                file_path=xlsm,
-                host_app="excel",
-                modules=[
-                    VbaModuleInfo(
-                        name="modMain",
-                        module_type=1,
-                        source_code=src,
-                        procedures=parse_vba_procedures(src, "modMain", 1),
-                    )
-                ],
-            )
-            wb._apply_scanned_snapshot(snap)
-            self.assertIn("ExistingBtn", wb.cmb_macro["values"])
+    def test_existing_mode_requires_a_selection(self) -> None:
+        btn = self.app.ribbon_model.children[0].children[0].children[0] if self.app.ribbon_model.children else None
+        if btn is None:
+            self.app.on_apply_template("basic_medium")
+            btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app.tree_pane.insert_event_for_node(btn, "getEnabled")
+        pane = self.app.vba_event_pane
+        pane.mode_var.set("existing")
+        pane._change_mode()
+        before = dict(btn.attributes)
+        pane.on_apply_event_macro()
+        self.assertEqual(btn.attributes, before)
 
-            # 1. Control-first selection opens on `btn` with ALL schema-valid events in Event dropdown
-            self.assertIs(wb._selected_node, btn)
-            self.assertEqual(wb._selected_event, "onAction")
-            event_values = wb.cmb_event["values"]
-            self.assertTrue(any(v.startswith("onAction ") for v in event_values))
-            self.assertTrue(any(v.startswith("getEnabled ") for v in event_values))
-            self.assertTrue(any(v.startswith("getVisible ") for v in event_values))
-            self.assertTrue(any(v.startswith("getLabel ") for v in event_values))
-            self.assertEqual(
-                allowed_events_for_node(btn),
-                ("onAction", "getEnabled", "getVisible", "getLabel", "getImage", "getSupertip"),
-            )
+    def test_event_actions_fit_at_minimum_window_width(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app.tree_pane.insert_event_for_node(btn, "onAction")
+        self.app.deiconify()
+        min_left, min_right = self.app._pane_min_widths()
+        self.app.geometry(f"{min_left + min_right + 10}x520")
+        self.app.update()
+        self.app.paned.sashpos(0, min_left)
+        pane = self.app.vba_event_pane
+        pane.mode_var.set("existing")
+        pane._change_mode()
+        self.app.update()
+        self.assertIs(pane.btn_scan.master, pane._mode_row)
+        self.assertIs(pane.btn_open_office.master, pane._mode_row)
+        for child in pane._mode_row.winfo_children():
+            self.assertLessEqual(child.winfo_x() + child.winfo_width(),
+                                 pane._mode_row.winfo_width())
+        self.assertEqual(pane.btn_apply.cget("text"), "Apply & Update")
+        self.assertGreaterEqual(pane.btn_apply.winfo_width(), pane.btn_apply.winfo_reqwidth())
+        self.assertGreaterEqual(pane.btn_remove_event.winfo_width(),
+                                pane.btn_remove_event.winfo_reqwidth())
+        self.assertLessEqual(pane.btn_apply.winfo_x() + pane.btn_apply.winfo_width(),
+                             pane.btn_remove_event.winfo_x())
 
-            # 2. Switch Event to `getEnabled`, assign VBA Sub, and click Apply
-            ge_disp = wb._attr_to_event_display["getEnabled"]
-            wb.event_var.set(ge_disp)
-            wb._on_event_selected()
-            self.assertEqual(wb._selected_event, "getEnabled")
-            self.assertIn("ByRef returnedVal", wb.lbl_detail_sig.cget("text"))
-
-            wb.macro_var.set("CheckBtnEnabled")
-            wb.on_apply_event_macro()
-            self.assertEqual(btn.attributes.get("getEnabled"), "CheckBtnEnabled")
-            self.assertEqual(wb._selected_item.status, "missing")
-
-            # 3. Clicking `onAction` child row switches Event back to `onAction`, link OnNewAction -> sig_mismatch
-            on_act_disp = wb._attr_to_event_display["onAction"]
-            wb.event_var.set(on_act_disp)
-            wb._on_event_selected()
-            wb.macro_var.set("OnNewAction")
-            wb.on_apply_event_macro()
-            self.assertEqual(btn.attributes.get("onAction"), "OnNewAction")
-            self.assertEqual(wb._selected_item.status, "sig_mismatch")
-            preview_text = wb.txt_preview.get("1.0", "end-1c")
-            self.assertIn("- Sub OnNewAction()", preview_text)
-            self.assertIn("+ Public Sub OnNewAction(Optional control As IRibbonControl)", preview_text)
-
-            # 4. Direct update via Workbench creates .bak and refreshes status to ready
-            fixed_src = (
-                "Public Sub OnNewAction(Optional control As IRibbonControl)\nEnd Sub\n"
-                "Public Sub ExistingBtn(control As IRibbonControl)\nEnd Sub\n"
-            )
-            fixed_snap = VbaProjectSnapshot(
-                file_path=xlsm,
-                host_app="excel",
-                modules=[
-                    VbaModuleInfo(
-                        name="modMain",
-                        module_type=1,
-                        source_code=fixed_src,
-                        procedures=parse_vba_procedures(fixed_src, "modMain", 1),
-                    )
-                ],
-            )
-            with mock.patch(
-                "ribbon_studio.ui.vba_workbench.update_vba_procedure_signature_com",
-                return_value=mock.Mock(
-                    snapshot=fixed_snap,
-                    module_name="modMain",
-                    procedure_name="OnNewAction",
-                    saved_to_disk=True,
-                ),
-            ), mock.patch.object(wb, "_run_com_task", side_effect=lambda _m, fn, cb: cb(fn())):
-                wb.on_update_signature()
-
-            self.assertTrue(os.path.isfile(f"{xlsm}.bak"))
-            self.assertEqual(wb._selected_item.status, "ready")
-
-            # Undo reverts the XML binding on the restored model
-            self.app.on_undo()
-            restored_btn = self.app.ribbon_model.children[0].children[0].children[0]
-            self.assertEqual(restored_btn.attributes.get("onAction"), "OnRefreshData")
-
-            # Centering & geometry check when shown
-            self.app.deiconify()
-            self.app.update()
-            wb.update_idletasks()
-            self.assertGreaterEqual(wb.winfo_width(), 760)
-            self.assertGreaterEqual(wb.winfo_height(), 500)
-            self.assertGreaterEqual(wb.btn_sync_all.winfo_reqheight(), 20)
-
-            wb.on_close()
-            self.assertIsNone(getattr(self.app, "_vba_workbench_dlg", None))
-
-    def test_main_window_survives_when_optional_workbench_disabled(self) -> None:
-        with mock.patch("ribbon_studio.ui.main_window._open_vba_workbench", None), mock.patch(
-            "ribbon_studio.ui.main_window._refresh_vba_workbench", None
-        ):
+    def test_main_window_survives_when_optional_vba_event_pane_disabled(self) -> None:
+        with mock.patch("ribbon_studio.ui.main_window.VbaEventPane", None), mock.patch(
+            "ribbon_studio.ui.main_window._allowed_events_for_node", None
+        ), mock.patch("ribbon_studio.ui.main_window._list_node_events", None):
             studio = RibbonDesignerStudio()
             studio.withdraw()
             try:
-                studio.on_open_vba_workbench()
+                self.assertIsNone(studio.vba_event_pane)
+                studio.on_scan_vba_com()
             finally:
                 studio.destroy()
 

@@ -66,13 +66,21 @@ from .prop_pane import PropPane
 from .tree_pane import TreePane
 
 try:
-    from .vba_workbench import (
-        open_vba_workbench as _open_vba_workbench,
-        refresh_vba_workbench as _refresh_vba_workbench,
+    from .vba_event_pane import (
+        VbaEventPane,
+        allowed_events_for_node as _allowed_events_for_node,
+        event_tree_display as _event_tree_display,
+        event_tree_tag as _event_tree_tag,
+        list_node_events as _list_node_events,
+        node_attr_macro as _node_attr_macro,
     )
 except ImportError:
-    _open_vba_workbench = None
-    _refresh_vba_workbench = None
+    VbaEventPane = None
+    _allowed_events_for_node = None
+    _event_tree_display = None
+    _event_tree_tag = None
+    _list_node_events = None
+    _node_attr_macro = None
 
 # Schema-valid child control types per container (customUI14.xsd)
 _CONTAINER_ALLOWED_CHILDREN: dict[str, frozenset[str]] = {
@@ -158,6 +166,7 @@ class RibbonDesignerStudio(tk.Tk):
         self.is_macro_enabled: bool | None = None
         self.ribbon_model: RibbonNode = RibbonNode("root", "customUI")
         self.selected_node: RibbonNode | None = self.ribbon_model
+        self.selected_event: tuple[RibbonNode, str] | None = None
         self.xml_namespace: str = OFFICE_2010_NS
         self.custom_icons: dict[str, bytes] = {}
         self._icon_hash_cache: dict[str, tuple[bytes, bytes]] = {}
@@ -181,7 +190,7 @@ class RibbonDesignerStudio(tk.Tk):
         self._refresh_all()
         self.set_status("Ready — Open an Office file or use Insert ▸ Load Template.")
 
-        # Compact centered window (restoring last saved width/height clamped to current screen)
+        # Center the default window and restore saved sizes within the screen.
         self.update_idletasks()
         min_left, min_right = self._pane_min_widths()
         min_win_w = min_left + min_right + 10
@@ -190,8 +199,8 @@ class RibbonDesignerStudio(tk.Tk):
             w = max(min_win_w, min(saved_size[0], max(min_win_w, int(sw * 0.95))))
             h = max(420, min(saved_size[1], max(420, int(sh * 0.95))))
         else:
-            w = max(min_win_w, min(900, int(sw * 0.85)))
-            h = min(560, int(sh * 0.85))
+            w = max(min_win_w, min(1080, int(sw * 0.92)))
+            h = max(420, min(700, int(sh * 0.92)))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -605,6 +614,11 @@ class RibbonDesignerStudio(tk.Tk):
         m_ins.add_separator()
         for ctype in ("button", "toggleButton", "checkBox", "dropDown", "comboBox", "editBox", "menu", "splitButton", "separator"):
             m_ins.add_command(label=node_title(ctype), command=lambda t=ctype: self.on_add_control(t))
+        if _allowed_events_for_node is not None:
+            m_ins.add_separator()
+            self._m_ins_event = tk.Menu(m_ins, tearoff=False)
+            m_ins.add_cascade(label="Insert Event", menu=self._m_ins_event)
+            m_ins.configure(postcommand=self._populate_insert_event_menubar)
         m_ins.add_separator()
         m_ins.add_command(
             label="Load Template: Basic & Medium",
@@ -620,11 +634,11 @@ class RibbonDesignerStudio(tk.Tk):
         m_tools = tk.Menu(mb, tearoff=False)
         m_tools.add_command(label="View XML...", accelerator="F6", command=self.on_view_xml)
         m_tools.add_command(label="View / Copy VBA Stubs...", accelerator="F7", command=self.on_view_vba)
-        if _open_vba_workbench is not None:
+        if VbaEventPane is not None:
             m_tools.add_command(
-                label="VBA Callback Workbench (COM)...",
+                label="Scan VBA Macros (COM)",
                 accelerator="Shift+F7",
-                command=self.on_open_vba_workbench,
+                command=self.on_scan_vba_com,
             )
         m_tools.add_command(label="Validate Ribbon", accelerator="F8", command=self.on_validate)
         m_tools.add_separator()
@@ -676,10 +690,6 @@ class RibbonDesignerStudio(tk.Tk):
 
         ttk.Button(tb, text="XML", width=6, command=self.on_view_xml).pack(side="left", padx=(0, 3))
         ttk.Button(tb, text="VBA", width=6, command=self.on_view_vba).pack(side="left", padx=(0, 3))
-        if _open_vba_workbench is not None:
-            ttk.Button(tb, text="COM VBA", width=9, command=self.on_open_vba_workbench).pack(
-                side="left", padx=(0, 3)
-            )
         ttk.Button(tb, text="Validate", width=8, command=self.on_validate).pack(side="left")
 
         self.lbl_doc_badge = ttk.Label(tb, text="Untitled", font=FONT_UI_SMALL, foreground=C_TEXT_MUTED)
@@ -687,26 +697,34 @@ class RibbonDesignerStudio(tk.Tk):
 
         ttk.Separator(self, orient="horizontal").pack(side="top", fill="x")
 
-        # 2. Slim Status Bar (pack bottom-first so separator sits cleanly ABOVE status bar, never below)
-        sb = ttk.Frame(self, padding=(10, 4))
-        sb.pack(side="bottom", fill="x")
-        ttk.Separator(self, orient="horizontal").pack(side="bottom", fill="x")
+        # 2. Operation feedback stays visible directly below the toolbar.
+        sb = ttk.Frame(self, padding=(10, 3))
+        sb.pack(side="top", fill="x")
 
         self.lbl_status = ttk.Label(sb, text="Ready", font=FONT_UI_SMALL, foreground=C_TEXT_SECONDARY)
         self.lbl_status.pack(side="left")
+        sb.bind("<Configure>", lambda e: self.lbl_status.configure(wraplength=max(100, e.width - 24)))
 
-        self.lbl_counts = ttk.Label(sb, text="", font=FONT_UI_SMALL, foreground=C_TEXT_MUTED)
-        self.lbl_counts.pack(side="right")
-
-        # 3. Main 2-column PanedWindow (Tree | Properties) fills remaining workspace
+        # 3. Main 2-column PanedWindow (Tree | Properties or VBA Event Pane)
         self.paned = ttk.PanedWindow(self, orient="horizontal")
         self.paned.pack(side="top", fill="both", expand=True)
 
-        self.tree_pane = TreePane(self.paned, self, on_select=self._on_tree_select)
-        self.prop_pane = PropPane(self.paned, self)
+        self.tree_pane = TreePane(
+            self.paned,
+            self,
+            on_select=self._on_tree_select,
+            on_select_event=self._on_tree_select_event,
+        )
+        self.lbl_counts = self.tree_pane.lbl_counts
+        self._right_host = ttk.Frame(self.paned)
+        self.prop_pane = PropPane(self._right_host, self)
+        self.prop_pane.pack(fill="both", expand=True)
+        self.vba_event_pane = (
+            VbaEventPane(self._right_host, self) if VbaEventPane is not None else None
+        )
 
         self.paned.add(self.tree_pane, weight=45)
-        self.paned.add(self.prop_pane, weight=55)
+        self.paned.add(self._right_host, weight=55)
         self.paned.bind("<Configure>", self._on_paned_configure)
         self.paned.bind("<B1-Motion>", self._clamp_sash, add="+")
         self.paned.bind("<ButtonRelease-1>", self._clamp_sash, add="+")
@@ -714,7 +732,11 @@ class RibbonDesignerStudio(tk.Tk):
     def _pane_min_widths(self) -> tuple[int, int]:
         """Return DPI-aware `(min_tree_w, min_prop_w)` so neither pane clips its controls."""
         min_left = max(380, self.tree_pane.min_required_width())
-        min_right = max(360, int(round(360 * min_left / 380)))
+        event_row_width = (
+            self.vba_event_pane._mode_row.winfo_reqwidth() + 16
+            if self.vba_event_pane is not None else 0
+        )
+        min_right = max(360, int(round(360 * min_left / 380)), event_row_width)
         return min_left, min_right
 
     def _clamp_sash(self, _event=None) -> None:
@@ -784,8 +806,8 @@ class RibbonDesignerStudio(tk.Tk):
             ("<F8>", self.on_validate),
         ):
             self.bind(seq, lambda _e, f=fn: (f(), "break")[1])
-        if _open_vba_workbench is not None:
-            self.bind("<Shift-F7>", lambda _e: (self.on_open_vba_workbench(), "break")[1])
+        if VbaEventPane is not None:
+            self.bind("<Shift-F7>", lambda _e: (self.on_scan_vba_com(), "break")[1])
 
         for seq, fn in (
             ("<Control-z>", self.on_undo),
@@ -867,19 +889,100 @@ class RibbonDesignerStudio(tk.Tk):
         fg = C_DANGER if error else (C_SUCCESS if ok else C_TEXT_SECONDARY)
         self.lbl_status.configure(text=message, foreground=fg)
 
-    def _refresh_all(self, select_node: RibbonNode | None = None) -> None:
+    def _show_right_pane(self, mode: str) -> None:
+        if mode == "event" and self.vba_event_pane is not None:
+            self.prop_pane.pack_forget()
+            if self.vba_event_pane.winfo_manager() != "pack":
+                self.vba_event_pane.pack(fill="both", expand=True)
+        else:
+            if self.vba_event_pane is not None:
+                self.vba_event_pane.pack_forget()
+                self.vba_event_pane.clear_selection()
+            if self.prop_pane.winfo_manager() != "pack":
+                self.prop_pane.pack(fill="both", expand=True)
+
+    def _populate_insert_event_menubar(self) -> None:
+        if not hasattr(self, "_m_ins_event") or _allowed_events_for_node is None:
+            return
+        self._m_ins_event.delete(0, "end")
+        node = self.selected_node
+        if node is None:
+            self._m_ins_event.add_command(label="(No control selected)", state="disabled")
+            return
+        if not self.tree_pane._populate_insert_event_menu(self._m_ins_event, node):
+            self._m_ins_event.add_command(label="(No events available)", state="disabled")
+
+    def allowed_node_events(self, node: RibbonNode | None) -> tuple[str, ...]:
+        if _allowed_events_for_node is None or node is None:
+            return ()
+        return _allowed_events_for_node(node)
+
+    def get_node_event_macro(self, node: RibbonNode, attr_name: str) -> str:
+        if _node_attr_macro is None:
+            return ""
+        return _node_attr_macro(node, attr_name)
+
+    def list_node_events(
+        self, node: RibbonNode, pinned_attrs: list[str] | tuple[str, ...] = ()
+    ) -> list[tuple[str, str]]:
+        if _list_node_events is None:
+            return []
+        return _list_node_events(node, pinned_attrs)
+
+    def format_event_row(self, node: RibbonNode, attr_name: str, macro_name: str) -> str:
+        if _event_tree_display is None:
+            return attr_name
+        snap = self.vba_event_pane.snapshot if self.vba_event_pane is not None else None
+        by_key = self.vba_event_pane.items_by_key if self.vba_event_pane is not None else None
+        return _event_tree_display(node, attr_name, macro_name, snap, by_key)
+
+    def event_row_tag(self, node: RibbonNode, attr_name: str, macro_name: str) -> str:
+        if _event_tree_tag is None:
+            return "event_muted"
+        snap = self.vba_event_pane.snapshot if self.vba_event_pane is not None else None
+        by_key = self.vba_event_pane.items_by_key if self.vba_event_pane is not None else None
+        return _event_tree_tag(node, attr_name, macro_name, snap, by_key)
+
+    def refresh_tree_events(self) -> None:
+        self.tree_pane.refresh_event_rows()
+
+    def select_control_node(self, node: RibbonNode) -> None:
+        self.selected_event = None
+        self.tree_pane.refresh(select_node=node)
+        self._on_tree_select(node)
+
+    def _refresh_all(
+        self,
+        select_node: RibbonNode | None = None,
+        *,
+        select_event: tuple[RibbonNode, str] | None = None,
+    ) -> None:
         if select_node is not None:
             self.selected_node = select_node
         if self.selected_node is None:
             self.selected_node = self.ribbon_model
+        self.selected_event = select_event
 
-        self.tree_pane.refresh(select_node=self.selected_node)
-        self.prop_pane.refresh(self.selected_node)
+        if select_event is not None:
+            self.tree_pane.pin_event(*select_event)
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.recompute_analysis()
+        self.tree_pane.refresh(select_node=self.selected_node, select_event=self.selected_event)
+        if self.selected_event is not None and self.vba_event_pane is not None:
+            self._show_right_pane("event")
+            self.vba_event_pane.show_event(*self.selected_event)
+        else:
+            self._show_right_pane("prop")
+            self.prop_pane.refresh(self.selected_node)
         self._update_chrome()
 
     def _refresh_node_in_place(self, node: RibbonNode, *, refresh_inspector: bool = False) -> None:
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.recompute_analysis()
         self.tree_pane.update_node(node)
-        if refresh_inspector and self.selected_node is node:
+        if self.selected_event is not None and self.vba_event_pane is not None:
+            self.vba_event_pane.show_event(*self.selected_event)
+        elif refresh_inspector and self.selected_node is node:
             self.prop_pane.refresh(node)
         elif self.selected_node is node:
             self.prop_pane.update_header(node)
@@ -902,8 +1005,6 @@ class RibbonDesignerStudio(tk.Tk):
         self._update_action_states()
         if self._viewers:
             self._sync_open_viewers()
-        if _refresh_vba_workbench is not None:
-            _refresh_vba_workbench(self)
 
     @staticmethod
     def _set_btn_enabled(btn: ttk.Button, enabled: bool) -> None:
@@ -974,6 +1075,15 @@ class RibbonDesignerStudio(tk.Tk):
         self._set_btn_enabled(self.btn_undo, bool(self._undo_stack))
         self._set_btn_enabled(self.btn_redo, bool(self._redo_stack))
 
+        if self.selected_event is not None:
+            self.tree_pane.set_action_states(
+                can_expand=bool(self.ribbon_model.children),
+                can_up=False,
+                can_down=False,
+                can_delete=True,
+            )
+            return
+
         node = self.selected_node
         can_up, can_down = self._can_move_node(node)
         can_delete = bool(node is not None and node.node_type != "root" and node.parent is not None)
@@ -990,6 +1100,22 @@ class RibbonDesignerStudio(tk.Tk):
             self._m_file.entryconfigure(label, state=doc_state)
 
     def _sync_edit_menu(self) -> None:
+        if self.selected_event is not None:
+            states = (
+                ("Undo", bool(self._undo_stack)),
+                ("Redo", bool(self._redo_stack)),
+                ("Copy Node", False),
+                ("Paste Node", False),
+                ("Duplicate Node", False),
+                ("Rename", False),
+                ("Move Up", False),
+                ("Move Down", False),
+                ("Delete", True),
+            )
+            for label, enabled in states:
+                self._m_edit.entryconfigure(label, state="normal" if enabled else "disabled")
+            return
+
         node = self.selected_node
         can_up, can_down = self._can_move_node(node)
         can_delete = bool(node is not None and node.node_type != "root" and node.parent is not None)
@@ -1041,12 +1167,27 @@ class RibbonDesignerStudio(tk.Tk):
 
     def _on_tree_select(self, node: RibbonNode | None) -> None:
         target = node or self.ribbon_model
-        if target is self.selected_node and self.prop_pane._node is target:
+        if self.selected_event is None and target is self.selected_node and self.prop_pane._node is target:
+            self._show_right_pane("prop")
             self._update_action_states()
             return
         self.prop_pane.flush()
         self.selected_node = target
+        self.selected_event = None
+        self._show_right_pane("prop")
         self.prop_pane.refresh(self.selected_node)
+        self._update_action_states()
+
+    def _on_tree_select_event(self, node: RibbonNode, attr_name: str) -> None:
+        self.prop_pane.flush()
+        self.selected_node = node
+        self.selected_event = (node, attr_name)
+        if self.vba_event_pane is not None:
+            self._show_right_pane("event")
+            self.vba_event_pane.show_event(node, attr_name)
+        else:
+            self._show_right_pane("prop")
+            self.prop_pane.refresh(node)
         self._update_action_states()
 
     # ------------------------------------------------------------------ undo / redo
@@ -1086,12 +1227,19 @@ class RibbonDesignerStudio(tk.Tk):
         if not self._undo_stack:
             return
         sel_path = self._selection_index_path(self.selected_node)
+        ev_attr = self.selected_event[1] if self.selected_event is not None else None
         self._redo_stack.append(
             (self.ribbon_model.clone(), self.xml_namespace, dict(self.custom_icons))
         )
         self.ribbon_model, self.xml_namespace, self.custom_icons = self._undo_stack.pop()
+        self.tree_pane.clear_pinned_events()
         restored = self._resolve_index_path(sel_path)
-        self._refresh_all(restored)
+        ev_sel = (
+            (restored, ev_attr)
+            if (ev_attr and ev_attr in self.allowed_node_events(restored))
+            else None
+        )
+        self._refresh_all(restored, select_event=ev_sel)
         self.set_status("Undone")
 
     def on_redo(self) -> None:
@@ -1099,12 +1247,19 @@ class RibbonDesignerStudio(tk.Tk):
         if not self._redo_stack:
             return
         sel_path = self._selection_index_path(self.selected_node)
+        ev_attr = self.selected_event[1] if self.selected_event is not None else None
         self._undo_stack.append(
             (self.ribbon_model.clone(), self.xml_namespace, dict(self.custom_icons))
         )
         self.ribbon_model, self.xml_namespace, self.custom_icons = self._redo_stack.pop()
+        self.tree_pane.clear_pinned_events()
         restored = self._resolve_index_path(sel_path)
-        self._refresh_all(restored)
+        ev_sel = (
+            (restored, ev_attr)
+            if (ev_attr and ev_attr in self.allowed_node_events(restored))
+            else None
+        )
+        self._refresh_all(restored, select_event=ev_sel)
         self.set_status("Redone")
 
     # ------------------------------------------------------------------ ID & property mutations
@@ -1227,8 +1382,11 @@ class RibbonDesignerStudio(tk.Tk):
         value: str,
         *,
         refresh_inspector: bool = True,
+        keep_event_selection: bool = False,
     ) -> None:
         """Apply or clear any RibbonX callback (`onLoad`, `onAction`, `onChange`, `get*`) with Undo/Redo."""
+        if keep_event_selection:
+            self.selected_event = (node, attr_name)
         if attr_name == "onLoad" or node.node_type == "root":
             self.apply_onload_callback(value, refresh_inspector=refresh_inspector)
         else:
@@ -1482,6 +1640,10 @@ class RibbonDesignerStudio(tk.Tk):
 
     def on_delete_node(self) -> None:
         self.prop_pane.flush()
+        if self.selected_event is not None:
+            ev_node, attr_name = self.selected_event
+            self.tree_pane.remove_event_row(ev_node, attr_name)
+            return
         node = self.selected_node
         if not node or node.node_type == "root" or node.parent is None:
             return
@@ -1665,6 +1827,7 @@ class RibbonDesignerStudio(tk.Tk):
             messagebox.showerror("Template Error", "\n".join(errors), parent=self)
             return
         self._push_undo()
+        self.tree_pane.clear_pinned_events()
         self.ribbon_model = model
         self.xml_namespace = OFFICE_2010_NS
         first = model.children[0] if model.children else model
@@ -1714,6 +1877,10 @@ class RibbonDesignerStudio(tk.Tk):
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.tree_pane.clear_filter_silent()
+        self.tree_pane.clear_pinned_events()
+        self.selected_event = None
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.reset_for_file()
 
         if pkg.xml_content.strip():
             model, errors = xml_to_model(pkg.xml_content)
@@ -1849,6 +2016,10 @@ class RibbonDesignerStudio(tk.Tk):
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.tree_pane.clear_filter_silent()
+        self.tree_pane.clear_pinned_events()
+        self.selected_event = None
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.reset_for_file()
         self._mark_saved()
         self._refresh_all(self.ribbon_model)
         self.set_status("Removed Custom UI from document", ok=True)
@@ -1865,6 +2036,10 @@ class RibbonDesignerStudio(tk.Tk):
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.tree_pane.clear_filter_silent()
+        self.tree_pane.clear_pinned_events()
+        self.selected_event = None
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.reset_for_file()
         self._mark_saved()
         self._refresh_all(self.ribbon_model)
         self.set_status("Document closed")
@@ -1979,8 +2154,24 @@ class RibbonDesignerStudio(tk.Tk):
         self.clipboard_append(xml_code)
         self.set_status("Copied XML to clipboard", ok=True)
 
+    def copy_event_vba_stub(self, node: RibbonNode, attr_name: str) -> None:
+        macro = self.get_node_event_macro(node, attr_name)
+        if not macro:
+            return
+        if attr_name == "onLoad" or attr_name in DYNAMIC_CALLBACK_ATTRS:
+            label = "customUI" if node.node_type == "root" else (node.label or node.node_id)
+            code = generate_dynamic_callback_stub(attr_name, macro, label)
+        else:
+            code = generate_callback_stub(macro, node.node_type, node.label or node.node_id)
+        self.clipboard_clear()
+        self.clipboard_append(code)
+        self.set_status(f"Copied VBA stub for '{macro}'", ok=True)
+
     def on_copy_selected_vba_stub(self) -> None:
         self.prop_pane.flush()
+        if self.selected_event is not None:
+            self.copy_event_vba_stub(*self.selected_event)
+            return
         node = self.selected_node
         if not node or not node.tree_macro():
             return
@@ -2010,10 +2201,10 @@ class RibbonDesignerStudio(tk.Tk):
         code = generate_vba_code(self.ribbon_model)
         self._show_text_viewer("vba", "VBA Callback Stubs", code)
 
-    def on_open_vba_workbench(self) -> None:
+    def on_scan_vba_com(self) -> None:
         self.prop_pane.flush()
-        if _open_vba_workbench is not None:
-            _open_vba_workbench(self)
+        if self.vba_event_pane is not None:
+            self.vba_event_pane.on_scan_vba()
 
     def on_validate(self) -> None:
         self.prop_pane.flush()

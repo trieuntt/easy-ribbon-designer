@@ -312,6 +312,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
         # Windows WM_MOUSEWHEEL sends event.widget = focused widget (e.g. Treeview);
         # pointer over PropPane must still scroll PropPane via winfo_containing.
+        self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
         btn = self.app.ribbon_model.children[0].children[0].children[0]
@@ -378,7 +379,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertLessEqual(abs(captured[0][1] - app_cy), 20)
         self.app.withdraw()
 
-    def test_toolbar_has_no_template_button_and_bottom_separator_sits_above_status_bar(self) -> None:
+    def test_toolbar_status_is_above_workspace(self) -> None:
         self.app.deiconify()
         self.app.update()
 
@@ -391,15 +392,14 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertNotIn("Template", tb_btn_texts)
         self.assertIn("Validate", tb_btn_texts)
 
-        # Status bar must sit at the very bottom, with the horizontal separator ABOVE it (never below)
         status_bar = self.app.lbl_status.master
-        bottom_seps = [
-            w
-            for w in top_children
-            if isinstance(w, ttk.Separator) and w.winfo_y() > self.app.paned.winfo_y()
-        ]
-        self.assertEqual(len(bottom_seps), 1)
-        self.assertLess(bottom_seps[0].winfo_y(), status_bar.winfo_y())
+        self.assertLess(toolbar.winfo_y(), status_bar.winfo_y())
+        self.assertLess(status_bar.winfo_y(), self.app.paned.winfo_y())
+        self.assertIs(self.app.lbl_counts.master.master, self.app.tree_pane)
+        self.app.set_status("Save failed", error=True)
+        self.assertEqual(self.app.lbl_status.cget("text"), "Save failed")
+        self.app.set_status("Saved", ok=True)
+        self.assertEqual(self.app.lbl_status.cget("text"), "Saved")
         self.app.withdraw()
 
     def test_delete_confirmations_and_combobox_mousewheel_locked(self) -> None:
@@ -478,6 +478,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         vba_dlg.destroy()
 
         # 3. High-precision touchpad scroll (abs(delta) < 120) still scrolls PropPane
+        self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
         self.app.prop_pane._toggle_advanced()

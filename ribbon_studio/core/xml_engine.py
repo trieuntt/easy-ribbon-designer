@@ -352,15 +352,16 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
 
     # Tabs inside preserved compartments (contextualTabs, backstage, ...) stay preserved only;
     # pulling them into the visual tree would duplicate them on the next serialization.
-    excluded: set[int] = set()
-    for el in xml_root.iter():
-        if strip_xml_namespace(el.tag) in _NON_VISUAL_COMPARTMENTS:
-            excluded.update(id(d) for d in el.iter())
-    visual_elements = [el for el in xml_root.iter() if id(el) not in excluded]
+    def visual_elements(elem: ET.Element):
+        if strip_xml_namespace(elem.tag) in _NON_VISUAL_COMPARTMENTS:
+            return
+        yield elem
+        for child in elem:
+            yield from visual_elements(child)
 
     # Locate standard <tabs> element under <ribbon>
     tabs_parent = next(
-        (el for el in visual_elements if strip_xml_namespace(el.tag) == "tabs"), None
+        (el for el in visual_elements(xml_root) if strip_xml_namespace(el.tag) == "tabs"), None
     )
 
     tab_elements: list[ET.Element] = []
@@ -379,7 +380,9 @@ def xml_to_model(xml_content: str) -> tuple[RibbonNode, list[str]]:
         if pending_tab_comments:
             root_node.attributes["_trailing_comments"] = list(pending_tab_comments)
     else:
-        tab_elements = [el for el in visual_elements if strip_xml_namespace(el.tag) == "tab"]
+        tab_elements = [
+            el for el in visual_elements(xml_root) if strip_xml_namespace(el.tag) == "tab"
+        ]
 
     if not tab_elements:
         has_other_customui = bool(

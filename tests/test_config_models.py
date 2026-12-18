@@ -53,6 +53,33 @@ class TestConfigAndConstants(unittest.TestCase):
 
 
 class TestRibbonNodeModel(unittest.TestCase):
+    def test_rejected_cycle_leaves_tree_unchanged(self) -> None:
+        root = RibbonNode("root", "root")
+        tab = RibbonNode("tab", "tab")
+        group = RibbonNode("group", "group")
+        root.add_child(tab)
+        tab.add_child(group)
+        with self.assertRaises(ValueError):
+            group.add_child(root)
+        with self.assertRaises(ValueError):
+            group.add_child(group)
+        self.assertEqual(root.children, [tab])
+        self.assertEqual(tab.children, [group])
+        self.assertIsNone(root.parent)
+        self.assertIs(group.parent, tab)
+
+    def test_clone_isolates_nested_metadata(self) -> None:
+        root = RibbonNode("root", "root")
+        child = RibbonNode("tab", "tab")
+        root.add_child(child)
+        root.preserved_blocks["customui_attribs"]["onLoad"] = "Original"
+        child.attributes["_metadata"] = [{"value": "Original"}]
+        cloned = root.clone()
+        cloned.preserved_blocks["customui_attribs"]["onLoad"] = "Changed"
+        cloned.children[0].attributes["_metadata"][0]["value"] = "Changed"
+        self.assertEqual(root.preserved_blocks["customui_attribs"]["onLoad"], "Original")
+        self.assertEqual(child.attributes["_metadata"][0]["value"], "Original")
+
     def test_safe_xml_id_normalization(self) -> None:
         self.assertEqual(safe_xml_id("Quản Lý Dữ Liệu 01!"), "QuanLyDuLieu01")
         self.assertEqual(safe_xml_id("123Report", prefix="btn_"), "btn_123Report")
