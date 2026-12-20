@@ -198,7 +198,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         # A check must remain read-only. Normal builds install missing tools.
-        if not args.check and not ensure_packages({"nuitka": "Nuitka", "zstandard": "zstandard"}):
+        build_packages = {"nuitka": "Nuitka", "zstandard": "zstandard"}
+        if sys.platform == "win32":
+            build_packages["win32com"] = "pywin32"
+        if not args.check and not ensure_packages(build_packages):
             return 1
 
         if not ICON_ICO.exists():
@@ -234,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             missing.append("tkinter")
 
+        if sys.platform == "win32":
+            try:
+                import pythoncom  # noqa: F401
+                import pywintypes  # noqa: F401
+                import win32com.client  # noqa: F401
+                log("    [+] pywin32   : san sang cho VBA COM")
+            except ImportError as exc:
+                log(f"    [!] Khong the nap pywin32: {exc}")
+                missing.append("pywin32")
+
         if missing:
             log(f"    [!] Thieu thu vien bat buoc: {', '.join(missing)}")
             log("    [!] Hay cai dat bang lenh:")
@@ -257,7 +270,6 @@ def main(argv: list[str] | None = None) -> int:
             "--include-package=ribbon_studio",
             "--enable-plugin=tk-inter",
             "--nofollow-import-to=PIL",
-            "--nofollow-import-to=win32com",
             "--nofollow-import-to=PyQt5",
             "--nofollow-import-to=customtkinter",
             "--nofollow-import-to=numpy",
@@ -270,6 +282,14 @@ def main(argv: list[str] | None = None) -> int:
             f"--output-dir={BUILD_WORK_DIR}",
             "--output-filename=OfficeRibbonStudio.exe",
         ]
+        if sys.platform == "win32":
+            cmd.extend([
+                "--include-module=pythoncom",
+                "--include-module=pywintypes",
+                "--include-package=win32com.client",
+                "--include-module=win32timezone",
+                "--include-module=pywin32_system32",
+            ])
         cmd.append(str(APP_PY))
 
         if args.check:
