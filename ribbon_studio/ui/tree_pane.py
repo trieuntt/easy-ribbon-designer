@@ -111,7 +111,7 @@ class TreePane(ttk.Frame):
         self.tree.tag_configure("tab", font=(*FONT_UI, "bold"), foreground=C_PRIMARY)
         self.tree.tag_configure("group", font=FONT_UI, foreground=C_TREE_GROUP)
         self.tree.tag_configure("control", font=FONT_UI, foreground=C_TEXT_SECONDARY)
-        self.tree.tag_configure("separator", font=FONT_UI, foreground=C_TEXT_MUTED)
+        self.tree.tag_configure("separator", font=FONT_UI, foreground=C_TEXT_SECONDARY)
         self.tree.tag_configure("item", font=FONT_UI, foreground=C_TEXT_SECONDARY)
         self.tree.tag_configure("event_ready", font=FONT_UI, foreground=C_SUCCESS)
         self.tree.tag_configure("event_link", font=FONT_UI, foreground=C_TREE_EVENT)

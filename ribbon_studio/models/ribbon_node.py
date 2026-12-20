@@ -243,7 +243,9 @@ class RibbonNode:
             return f"Tab: {self.label or self.attributes['idMso']} [built-in]"
         if self.node_type in ("separator", "menuSeparator"):
             title = self.attributes.get("title")
-            return f"── {title} ──" if title else "── Separator ──"
+            prefix = node_title(self.node_type)
+            line = "───────────────────"
+            return f"{prefix}: {title} {line}" if title else f"{prefix}: {line}"
         if self.node_type == "dialogBoxLauncher":
             return "Launcher"
         prefix = node_title(self.node_type)

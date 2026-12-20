@@ -35,6 +35,7 @@ from ..config import (
     get_window_layout,
     load_user_settings,
     resource_path,
+    save_user_settings,
     save_window_size,
 )
 from ..constants import (
@@ -61,6 +62,7 @@ from ..core import (
     xml_to_model,
 )
 from ..models import ID_PREFIXES, RE_NODE_ID, RibbonNode, derive_node_id, node_title
+from ..tk_runtime import prepare_tk_runtime
 from .native_dialog import ask_choice_win32, ask_text_win32
 from .prop_pane import PropPane
 from .tree_pane import TreePane
@@ -156,6 +158,7 @@ class RibbonDesignerStudio(tk.Tk):
     """Lightweight Tree-First Office Ribbon Designer main window."""
 
     def __init__(self, initial_file: str | None = None) -> None:
+        prepare_tk_runtime()
         super().__init__()
         self.withdraw()
         self.title(f"{__app_name__} v{__version__}")
@@ -172,6 +175,8 @@ class RibbonDesignerStudio(tk.Tk):
         self._icon_hash_cache: dict[str, tuple[bytes, bytes]] = {}
         self._backed_up_paths: set[str] = set()
         self._viewers: dict[str, tuple[tk.Toplevel, tk.Text]] = {}
+        self.auto_scan_vba = tk.BooleanVar(value=load_user_settings().get("auto_scan_vba", False) is True)
+        self._auto_scan_generation = 0
         saved_size, self._pending_sash_ratio = get_window_layout()
 
         # Undo / Redo / Clipboard
@@ -640,6 +645,11 @@ class RibbonDesignerStudio(tk.Tk):
                 accelerator="Shift+F7",
                 command=self.on_scan_vba_com,
             )
+            m_tools.add_checkbutton(
+                label="Auto Scan VBA on Open",
+                variable=self.auto_scan_vba,
+                command=self._save_auto_scan_preference,
+            )
         m_tools.add_command(label="Validate Ribbon", accelerator="F8", command=self.on_validate)
         m_tools.add_separator()
         m_tools.add_command(label="Manage Custom PNG Icons...", command=self.on_manage_icons)
@@ -733,7 +743,8 @@ class RibbonDesignerStudio(tk.Tk):
         """Return DPI-aware `(min_tree_w, min_prop_w)` so neither pane clips its controls."""
         min_left = max(380, self.tree_pane.min_required_width())
         event_row_width = (
-            self.vba_event_pane._mode_row.winfo_reqwidth() + 16
+            max(self.vba_event_pane.btn_scan.master.winfo_reqwidth(),
+                self.vba_event_pane._callback_controls.winfo_reqwidth()) + 16
             if self.vba_event_pane is not None else 0
         )
         min_right = max(360, int(round(360 * min_left / 380)), event_row_width)
@@ -928,6 +939,19 @@ class RibbonDesignerStudio(tk.Tk):
         if _list_node_events is None:
             return []
         return _list_node_events(node, pinned_attrs)
+
+    def available_node_events(self, node: RibbonNode) -> tuple[str, ...]:
+        if _allowed_events_for_node is None or self.vba_event_pane is None:
+            return ()
+        return _allowed_events_for_node(node)
+
+    def visible_node_events(self, node: RibbonNode) -> list[tuple[str, str]]:
+        pinned = self.tree_pane._pinned_events.get(id(node), ())
+        return self.list_node_events(node, pinned)
+
+    def open_event_editor(self, node: RibbonNode, attr_name: str) -> None:
+        if attr_name in self.available_node_events(node):
+            self.tree_pane.insert_event_for_node(node, attr_name)
 
     def format_event_row(self, node: RibbonNode, attr_name: str, macro_name: str) -> str:
         if _event_tree_display is None:
@@ -1903,7 +1927,32 @@ class RibbonDesignerStudio(tk.Tk):
         self._mark_saved()
         first = self.ribbon_model.children[0] if self.ribbon_model.children else self.ribbon_model
         self._refresh_all(first)
+        self._schedule_auto_vba_scan()
         return True
+
+    def _save_auto_scan_preference(self) -> None:
+        settings = load_user_settings()
+        settings["auto_scan_vba"] = self.auto_scan_vba.get()
+        save_user_settings(settings)
+
+    def _schedule_auto_vba_scan(self) -> None:
+        self._auto_scan_generation += 1
+        generation = self._auto_scan_generation
+        path = self.file_path
+        pane = self.vba_event_pane
+        if not self.auto_scan_vba.get() or pane is None or not pane._has_macro_file():
+            return
+
+        def scan_when_idle() -> None:
+            if (generation != self._auto_scan_generation or not self.auto_scan_vba.get()
+                    or self.file_path != path or not pane.winfo_exists()):
+                return
+            if pane._busy:
+                self.after(150, scan_when_idle)
+                return
+            pane.on_scan_vba(automatic=True)
+
+        self.after_idle(scan_when_idle)
 
     def on_save(self) -> bool:
         self.prop_pane.flush()

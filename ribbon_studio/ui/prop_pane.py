@@ -31,8 +31,7 @@ from ..constants import (
     OFFICE_2007_NS,
     OFFICE_2010_NS,
 )
-from ..core import DYNAMIC_CALLBACK_ATTRS
-from ..models import MACRO_CONTROL_TYPES, RibbonNode, derive_node_id, macro_attr_key, safe_xml_id
+from ..models import RibbonNode, derive_node_id, safe_xml_id
 
 _SIZE_TYPES = ("button", "toggleButton", "menu", "splitButton", "gallery", "dynamicMenu")
 _ICON_TYPES = ("button", "toggleButton", "menu", "gallery", "dynamicMenu")
@@ -350,18 +349,7 @@ class PropPane(ttk.Frame):
         )
         r += 1
 
-        on_load = (
-            node.attributes.get("onLoad")
-            or node.preserved_blocks.get("customui_attribs", {}).get("onLoad")
-            or ""
-        )
-        self._add_entry_row(
-            r,
-            "onLoad Macro",
-            on_load,
-            lambda v: self.studio.apply_onload_callback(v),
-        )
-        r += 1
+        r = self._render_event_links(r, node)
 
         # startFromScratch
         sfs_var = tk.BooleanVar(
@@ -536,26 +524,6 @@ class PropPane(ttk.Frame):
                 ).pack(side="left", padx=(0, 12))
             r += 1
 
-        # 5. Primary Macro Callback
-        if ntype in MACRO_CONTROL_TYPES:
-            m_attr = macro_attr_key(ntype)
-            cur_macro = node.attributes.get(m_attr, "")
-            self._add_entry_row(
-                r,
-                f"Macro ({m_attr})",
-                cur_macro,
-                lambda v, n=node, a=m_attr: self.studio.apply_node_attr(n, a, v),
-            )
-            r += 1
-        elif ntype == "dynamicMenu":
-            self._add_entry_row(
-                r,
-                "Content (getContent)",
-                node.attributes.get("getContent", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "getContent", v),
-            )
-            r += 1
-
         # 6. Icon (imageMso + Custom PNG)
         if ntype in _ICON_TYPES and not is_split_menu:
             cur_mso = node.attributes.get("imageMso", "")
@@ -642,9 +610,49 @@ class PropPane(ttk.Frame):
         if ntype in _ITEM_CONTAINER_TYPES:
             r = self._render_items_editor(r, node)
 
+        r = self._render_event_links(r, node)
+
         # 9. Collapsible Advanced Section
         if ntype not in _NO_ADVANCED_TYPES and not is_split_menu:
             r = self._render_advanced_section(r, node)
+
+    def _render_event_links(self, row: int, node: RibbonNode) -> int:
+        available = self.studio.available_node_events(node)
+        if not available:
+            return row
+        visible = self.studio.visible_node_events(node)
+        ttk.Separator(self.form, orient="horizontal").grid(
+            row=row, column=0, columnspan=2, sticky="ew", pady=(8, 4)
+        )
+        row += 1
+        ttk.Label(self.form, text="Events", font=FONT_UI_TITLE, foreground=C_TEXT).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(0, 3)
+        )
+        row += 1
+        for attr, callback in visible:
+            line = ttk.Frame(self.form)
+            line.grid(row=row, column=0, columnspan=2, sticky="ew", pady=2)
+            line.columnconfigure(1, weight=1)
+            open_event = lambda a=attr, n=node: self.studio.open_event_editor(n, a)
+            ttk.Button(line, text=f"{attr} ›", width=15, command=open_event).grid(
+                row=0, column=0, sticky="w", padx=(0, 8)
+            )
+            value = ttk.Label(line, text=callback or "Unassigned",
+                              foreground=C_TEXT_SECONDARY if callback else C_TEXT_MUTED,
+                              cursor="hand2", wraplength=240, justify="left")
+            value.grid(row=0, column=1, sticky="w")
+            value.bind("<Button-1>", lambda _e, fn=open_event: fn())
+            row += 1
+        remaining = [attr for attr in available if attr not in {a for a, _ in visible}]
+        menu_button = ttk.Menubutton(self.form, text="+ Add Event")
+        menu = tk.Menu(menu_button, tearoff=False)
+        for attr in remaining:
+            menu.add_command(label=attr, command=lambda a=attr, n=node: self.studio.open_event_editor(n, a))
+        menu_button.configure(menu=menu)
+        if not remaining:
+            menu_button.state(["disabled"])
+        menu_button.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        return row + 1
 
     def _render_items_editor(self, row: int, node: RibbonNode) -> int:
         ttk.Separator(self.form, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=(6, 4))
@@ -797,30 +805,6 @@ class PropPane(ttk.Frame):
                 _BOOL_OPT,
                 lambda v, n=node: self.studio.apply_node_attr(n, "showImage", v),
                 readonly=True,
-            )
-            row += 1
-
-        # Schema-valid dynamic callbacks (getEnabled, getVisible, getLabel, ...)
-        for cb_attr in DYNAMIC_CALLBACK_ATTRS:
-            if cb_attr == "getContent":
-                continue
-            if cb_attr == "getEnabled" and ntype in ("tab", "group"):
-                continue
-            if cb_attr == "getLabel" and ntype == "splitButton":
-                continue
-            if cb_attr == "getSupertip" and ntype in ("tab", "group", "splitButton"):
-                continue
-            if cb_attr == "getPressed" and ntype not in ("checkBox", "toggleButton"):
-                continue
-            if cb_attr == "getText" and ntype not in ("editBox", "comboBox"):
-                continue
-            if cb_attr == "getImage" and ntype not in _ICON_TYPES:
-                continue
-            self._add_entry_row(
-                row,
-                cb_attr,
-                node.attributes.get(cb_attr, ""),
-                lambda v, n=node, a=cb_attr: self.studio.apply_node_attr(n, a, v),
             )
             row += 1
 

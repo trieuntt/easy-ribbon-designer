@@ -122,7 +122,7 @@ class TestRibbonNodeModel(unittest.TestCase):
         self.assertEqual(builtin_tab.display_text(), "Tab: Home [built-in]")
 
         sep = RibbonNode("separator", "s1")
-        self.assertIn("Separator", sep.display_text())
+        self.assertEqual(sep.display_text(), "Separator: ───────────────────")
 
         root = RibbonNode("root", "customUI")
         root.preserved_blocks["qat"] = "<qat/>"

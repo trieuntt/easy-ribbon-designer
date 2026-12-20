@@ -1,6 +1,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -469,17 +471,15 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
             btn = self.app.ribbon_model.children[0].children[0].children[0]
             self.app.tree_pane.insert_event_for_node(btn, "onAction")
             pane = self.app.vba_event_pane
-            self.assertEqual(pane.mode_var.get(), "manual")
-            self.assertTrue(pane.btn_scan.instate(["disabled"]))
-            self.assertTrue(pane.btn_open_office.instate(["disabled"]))
-            self.assertEqual(pane.lbl_note.winfo_manager(), "")
+            self.assertFalse(pane.btn_scan.instate(["disabled"]))
+            self.assertIn("Current Callback:", pane.lbl_callback.cget("text"))
             pane.macro_var.set("FreeCallback")
             self.assertEqual(pane.lbl_note.winfo_manager(), "pack")
             with mock.patch.object(pane, "_run_com_task") as com:
                 pane.on_apply_event_macro()
                 com.assert_not_called()
             self.assertEqual(btn.attributes.get("onAction"), "FreeCallback")
-            self.assertEqual(pane.lbl_note.winfo_manager(), "")
+            self.assertIn("Not verified", pane.lbl_note.cget("text"))
 
             src = "Public Sub ClearTable()\nEnd Sub\n"
             snap = VbaProjectSnapshot(file_path=path, host_app="excel", modules=[
@@ -489,15 +489,12 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
                     procedures=parse_vba_procedures(src, "modOther", 1)),
             ])
             pane._apply_scanned_snapshot(snap)
-            self.assertIn("modClear.ClearTable", pane.cmb_existing["values"])
-            self.assertIn("modOther.ClearTable", pane.cmb_existing["values"])
-            pane.mode_var.set("existing")
-            pane._change_mode()
+            self.assertIn("modClear.ClearTable", pane.cmb_macro["values"])
+            self.assertIn("modOther.ClearTable", pane.cmb_macro["values"])
             self.assertFalse(pane.btn_scan.instate(["disabled"]))
-            self.assertFalse(pane.btn_open_office.instate(["disabled"]))
-            self.assertIn("modules", pane.lbl_callback.cget("text"))
-            pane.existing_var.set("modClear.ClearTable")
-            pane._render_existing_preview()
+            self.assertIn("Current Callback:", pane.lbl_callback.cget("text"))
+            pane.macro_var.set("modClear.ClearTable")
+            self.assertEqual(pane.btn_apply.cget("text"), "Apply & Update")
             self.assertIn("IRibbonControl", pane.txt_preview.get("1.0", "end-1c"))
             result = mock.Mock(snapshot=snap, module_name="modClear",
                                procedure_name="ClearTable", saved_to_disk=True)
@@ -511,15 +508,14 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
             self.assertEqual(btn.attributes.get("onAction"), "modClear.ClearTable")
             self.assertTrue(os.path.isfile(path + ".bak"))
 
-    def test_existing_mode_requires_a_selection(self) -> None:
+    def test_empty_callback_cannot_be_applied(self) -> None:
         btn = self.app.ribbon_model.children[0].children[0].children[0] if self.app.ribbon_model.children else None
         if btn is None:
             self.app.on_apply_template("basic_medium")
             btn = self.app.ribbon_model.children[0].children[0].children[0]
         self.app.tree_pane.insert_event_for_node(btn, "getEnabled")
         pane = self.app.vba_event_pane
-        pane.mode_var.set("existing")
-        pane._change_mode()
+        pane.macro_var.set("")
         before = dict(btn.attributes)
         pane.on_apply_event_macro()
         self.assertEqual(btn.attributes, before)
@@ -534,20 +530,128 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
         self.app.update()
         self.app.paned.sashpos(0, min_left)
         pane = self.app.vba_event_pane
-        pane.mode_var.set("existing")
-        pane._change_mode()
         self.app.update()
-        self.assertIs(pane.btn_scan.master, pane._mode_row)
-        self.assertIs(pane.btn_open_office.master, pane._mode_row)
-        for child in pane._mode_row.winfo_children():
+        header = pane.btn_scan.master
+        for child in header.winfo_children():
             self.assertLessEqual(child.winfo_x() + child.winfo_width(),
-                                 pane._mode_row.winfo_width())
-        self.assertEqual(pane.btn_apply.cget("text"), "Apply & Update")
+                                 header.winfo_width())
+        self.assertEqual(pane.btn_apply.cget("text"), "Apply")
         self.assertGreaterEqual(pane.btn_apply.winfo_width(), pane.btn_apply.winfo_reqwidth())
-        self.assertGreaterEqual(pane.btn_remove_event.winfo_width(),
-                                pane.btn_remove_event.winfo_reqwidth())
+        self.assertGreaterEqual(pane.btn_unassigned.winfo_width(),
+                                pane.btn_unassigned.winfo_reqwidth())
         self.assertLessEqual(pane.btn_apply.winfo_x() + pane.btn_apply.winfo_width(),
-                             pane.btn_remove_event.winfo_x())
+                             pane.btn_unassigned.winfo_x())
+
+    def test_unassign_keeps_event_and_can_be_undone(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app.tree_pane.insert_event_for_node(btn, "onAction")
+        pane = self.app.vba_event_pane
+        pane.macro_var.set("RunExample")
+        pane.on_apply_event_macro()
+        pane.on_unassign_macro()
+        self.assertNotIn("onAction", btn.attributes)
+        self.assertEqual(self.app.selected_event, (btn, "onAction"))
+        self.assertIn((id(btn), "onAction"), self.app.tree_pane._event_to_iid)
+        self.app.on_undo()
+        node, attr = self.app.selected_event
+        self.assertEqual(node.attributes.get(attr), "RunExample")
+
+    def test_callback_selection_and_draft_status_after_scan(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "test.xlsm")
+        _make_dummy_xlsm(path)
+        self.assertTrue(self.app.load_office_file(path))
+        self.app.on_apply_template("basic_medium")
+        btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app.tree_pane.insert_event_for_node(btn, "onAction")
+        pane = self.app.vba_event_pane
+        pane.macro_var.set("RunExample")
+        pane.on_apply_event_macro()
+        src = "Public Sub RunExample()\nEnd Sub\n"
+        snap = VbaProjectSnapshot(file_path=path, host_app="excel", modules=[
+            VbaModuleInfo(name="modMain", module_type=1, source_code=src,
+                          procedures=parse_vba_procedures(src, "modMain", 1)),
+        ])
+        pane._apply_scanned_snapshot(snap)
+        self.assertEqual(pane.macro_var.get(), "modMain.RunExample")
+        self.assertEqual(btn.attributes["onAction"], "RunExample")
+        self.assertEqual(pane._draft_item().status, "sig_mismatch")
+        pane.macro_var.set("OtherName")
+        self.assertEqual(pane._draft_item().status, "missing")
+        self.assertIn("Missing Sub", pane.lbl_note.cget("text"))
+
+    def test_auto_scan_is_scheduled_only_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "test.xlsm")
+            _make_dummy_xlsm(path)
+            self.app.auto_scan_vba.set(False)
+            with mock.patch.object(self.app, "after_idle") as idle:
+                self.assertTrue(self.app.load_office_file(path))
+                idle.assert_not_called()
+            self.app.auto_scan_vba.set(True)
+            pane = self.app.vba_event_pane
+            with mock.patch.object(self.app, "after_idle") as idle, mock.patch.object(
+                pane, "on_scan_vba"
+            ) as scan:
+                self.assertTrue(self.app.load_office_file(path))
+                scan.assert_not_called()
+                idle.call_args.args[0]()
+                scan.assert_called_once_with(automatic=True)
+
+    def test_auto_scan_preference_is_saved(self) -> None:
+        self.app.auto_scan_vba.set(True)
+        with mock.patch("ribbon_studio.ui.main_window.load_user_settings", return_value={"other": 1}), \
+             mock.patch("ribbon_studio.ui.main_window.save_user_settings") as save:
+            self.app._save_auto_scan_preference()
+        save.assert_called_once_with({"other": 1, "auto_scan_vba": True})
+
+    def test_com_task_runs_without_blocking_ui(self) -> None:
+        pane = self.app.vba_event_pane
+        release = threading.Event()
+        results = []
+        self.addCleanup(release.set)
+        pane._run_com_task("Scanning", lambda: (release.wait(3), "done")[1], results.append,
+                           quiet=True)
+        self.app.update()
+        self.assertTrue(pane._busy)
+        self.assertEqual(results, [])
+        release.set()
+        deadline = time.monotonic() + 3
+        while not results and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(results, ["done"])
+        self.assertFalse(pane._busy)
+
+    def test_signature_update_completes_after_navigation(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "test.xlsm")
+        _make_dummy_xlsm(path)
+        self.assertTrue(self.app.load_office_file(path))
+        self.app.on_apply_template("basic_medium")
+        first, second = self.app.ribbon_model.children[0].children[0].children[:2]
+        self.app.tree_pane.insert_event_for_node(first, "onAction")
+        pane = self.app.vba_event_pane
+        src = "Public Sub Example()\nEnd Sub\n"
+        snap = VbaProjectSnapshot(file_path=path, host_app="excel", modules=[
+            VbaModuleInfo(name="modMain", module_type=1, source_code=src,
+                          procedures=parse_vba_procedures(src, "modMain", 1)),
+        ])
+        pane._apply_scanned_snapshot(snap)
+        pane.macro_var.set("modMain.Example")
+        with mock.patch.object(pane, "_prepare_direct_write", return_value=path), mock.patch.object(
+            pane, "_run_com_task"
+        ) as task:
+            pane.on_apply_event_macro()
+        complete = task.call_args.args[2]
+        self.app._on_tree_select(second)
+        complete(mock.Mock(snapshot=snap, module_name="modMain", procedure_name="Example",
+                           saved_to_disk=True))
+        self.assertEqual(first.attributes.get("onAction"), "modMain.Example")
+        self.assertIs(self.app.selected_node, second)
 
     def test_main_window_survives_when_optional_vba_event_pane_disabled(self) -> None:
         with mock.patch("ribbon_studio.ui.main_window.VbaEventPane", None), mock.patch(

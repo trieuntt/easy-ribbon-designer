@@ -170,7 +170,10 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
         self.app.prop_pane.refresh(dyn_menu)
         lbls_dyn = {w.cget("text") for w in self._descendants(self.app.prop_pane.form) if isinstance(w, ttk.Label)}
-        self.assertIn("Content (getContent)", lbls_dyn)
+        self.assertIn("Events", lbls_dyn)
+        buttons_dyn = [w.cget("text") for w in self._descendants(self.app.prop_pane.form)
+                       if isinstance(w, ttk.Button)]
+        self.assertIn("getContent ›", buttons_dyn)
 
     def test_in_place_edit_preserves_widgets_and_tree_selection_on_flush(self) -> None:
         self.app.on_apply_template("basic_medium")
@@ -193,6 +196,22 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         ent_b2 = entries_b2[0]
         self.app.apply_node_label(btn2, "Export Updated")
         self.assertTrue(ent_b2.winfo_exists())
+
+    def test_property_events_open_editor_and_reflect_unassignment(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        btn = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app._on_tree_select(btn)
+        event_button = next(
+            w for w in self._descendants(self.app.prop_pane.form)
+            if isinstance(w, ttk.Button) and w.cget("text") == "onAction ›"
+        )
+        event_button.invoke()
+        self.assertEqual(self.app.selected_event, (btn, "onAction"))
+        self.app.vba_event_pane.on_unassign_macro()
+        self.app._on_tree_select(btn)
+        labels = [w.cget("text") for w in self._descendants(self.app.prop_pane.form)
+                  if isinstance(w, ttk.Label)]
+        self.assertIn("Unassigned", labels)
 
     def test_open_recent_dirty_guard_and_start_from_scratch_and_icon_hash(self) -> None:
         # startFromScratch alone must mark an otherwise empty document dirty
@@ -279,9 +298,14 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         root_btns = [w.cget("text") for w in self._descendants(self.app.prop_pane.form) if isinstance(w, ttk.Button)]
         self.assertNotIn("Stub", root_btns)
 
-        entries = [w for w in self._descendants(self.app.prop_pane.form) if type(w) is ttk.Entry]
-        onload_var = str(entries[0].cget("textvariable"))
-        self.app.setvar(onload_var, "OnLiveTypedLoad")
+        add_event = next(w for w in self._descendants(self.app.prop_pane.form)
+                         if isinstance(w, ttk.Menubutton) and w.cget("text") == "+ Add Event")
+        menu = self.app.nametowidget(str(add_event.cget("menu")))
+        menu.invoke("onLoad")
+        self.assertEqual(self.app.selected_event[1], "onLoad")
+        pane = self.app.vba_event_pane
+        pane.macro_var.set("OnLiveTypedLoad")
+        pane.on_apply_event_macro()
         self.app.on_copy_selected_vba_stub()
         self.assertIn("Sub OnLiveTypedLoad(ribbon As IRibbonUI)", self.app.clipboard_get())
 
