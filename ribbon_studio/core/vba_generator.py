@@ -245,7 +245,7 @@ def generate_vba_code(root_node: RibbonNode) -> str:
     if not callbacks and not dyn_callbacks:
         vba_lines.append("' [Notice]: No control has a Macro Callback assigned yet.")
         vba_lines.append(
-            "' Select any control in the tree and fill in its Macro field in the Property Inspector."
+            "' Insert an Event under a control in the tree and assign its VBA callback in the Event pane."
         )
         return "\n".join(vba_lines)
 

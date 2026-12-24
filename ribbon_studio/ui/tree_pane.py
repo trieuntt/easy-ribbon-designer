@@ -547,17 +547,25 @@ class TreePane(ttk.Frame):
         if not events:
             return False
         pinned = set(self._pinned_events.get(id(node), ()))
+        ev_menu._event_check_vars = []
         for attr in events:
             macro = self.studio.get_node_event_macro(node, attr)
-            if macro:
-                label = f"✓ {attr}  ({macro})"
-            elif attr in pinned:
-                label = f"• {attr}"
-            else:
-                label = attr
-            ev_menu.add_command(
+            assigned = bool(macro)
+            label = f"{attr}  ({macro})" if assigned else (
+                f"{attr}  (unassigned)" if attr in pinned else attr
+            )
+            checked = tk.BooleanVar(master=ev_menu, value=assigned)
+            ev_menu._event_check_vars.append(checked)
+
+            def open_event(n=node, a=attr, state=checked, is_assigned=assigned) -> None:
+                # A checkmark reports assignment; clicking still opens the editor.
+                state.set(is_assigned)
+                self.insert_event_for_node(n, a)
+
+            ev_menu.add_checkbutton(
                 label=label,
-                command=lambda n=node, a=attr: self.insert_event_for_node(n, a),
+                variable=checked,
+                command=open_event,
             )
         return True
 
@@ -680,6 +688,7 @@ class TreePane(ttk.Frame):
             menu.add_command(
                 label="Remove Event (Del)",
                 command=lambda n=ev_node, a=attr_name: self.remove_event_row(n, a),
+                **self.studio.menu_icon_kwargs("delete"),
             )
             menu.tk_popup(event.x_root, event.y_root)
             return
@@ -754,7 +763,8 @@ class TreePane(ttk.Frame):
                 menu.add_separator()
 
             if ntype not in ("separator", "menuSeparator", "dialogBoxLauncher") and "idMso" not in node.attributes:
-                menu.add_command(label="Rename (F2)", command=self.studio.on_rename_node)
+                menu.add_command(label="Rename (F2)", command=self.studio.on_rename_node,
+                                 **self.studio.menu_icon_kwargs("rename"))
             if node.tree_macro():
                 menu.add_command(label="Copy VBA Stub", command=self.studio.on_copy_selected_vba_stub)
             menu.add_command(label="Duplicate (Ctrl+D)", command=self.studio.on_duplicate_node)
@@ -768,6 +778,7 @@ class TreePane(ttk.Frame):
             menu.add_command(label="Move Up (Alt+Up)", command=self.studio.on_move_up)
             menu.add_command(label="Move Down (Alt+Down)", command=self.studio.on_move_down)
             menu.add_separator()
-            menu.add_command(label="Delete (Del)", command=self.studio.on_delete_node)
+            menu.add_command(label="Delete (Del)", command=self.studio.on_delete_node,
+                             **self.studio.menu_icon_kwargs("delete"))
 
         menu.tk_popup(event.x_root, event.y_root)

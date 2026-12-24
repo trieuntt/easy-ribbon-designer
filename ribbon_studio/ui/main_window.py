@@ -64,6 +64,7 @@ from ..core import (
 from ..models import ID_PREFIXES, RE_NODE_ID, RibbonNode, derive_node_id, node_title
 from ..tk_runtime import prepare_tk_runtime
 from .native_dialog import ask_choice_win32, ask_text_win32
+from .native_menu_icons import load_native_menu_icons
 from .prop_pane import PropPane
 from .tree_pane import TreePane
 
@@ -186,6 +187,7 @@ class RibbonDesignerStudio(tk.Tk):
         self._saved_signature = self._design_signature()
 
         self._init_style()
+        self._native_menu_icons = load_native_menu_icons(self)
         self._build_menubar()
         self._build_ui()
         self._bind_shortcuts()
@@ -588,7 +590,8 @@ class RibbonDesignerStudio(tk.Tk):
         m_file.add_command(label="Export XML File...", command=self.on_export_xml)
         m_file.add_command(label="Copy XML to Clipboard", command=self.on_copy_xml)
         m_file.add_separator()
-        m_file.add_command(label="Remove Custom UI from File...", command=self.on_remove_custom_ui)
+        m_file.add_command(label="Remove Custom UI from File...", command=self.on_remove_custom_ui,
+                           **self.menu_icon_kwargs("delete"))
         m_file.add_command(label="Close Document", accelerator="Ctrl+W", command=self.on_close_document)
         m_file.add_separator()
         m_file.add_command(label="Exit", command=self.on_close_request)
@@ -603,12 +606,14 @@ class RibbonDesignerStudio(tk.Tk):
         m_edit.add_command(label="Copy Node", accelerator="Ctrl+C", command=self.on_copy_node)
         m_edit.add_command(label="Paste Node", accelerator="Ctrl+V", command=self.on_paste_node)
         m_edit.add_command(label="Duplicate Node", accelerator="Ctrl+D", command=self.on_duplicate_node)
-        m_edit.add_command(label="Rename", accelerator="F2", command=self.on_rename_node)
+        m_edit.add_command(label="Rename", accelerator="F2", command=self.on_rename_node,
+                           **self.menu_icon_kwargs("rename"))
         m_edit.add_separator()
         m_edit.add_command(label="Move Up", accelerator="Alt+Up", command=self.on_move_up)
         m_edit.add_command(label="Move Down", accelerator="Alt+Down", command=self.on_move_down)
         m_edit.add_separator()
-        m_edit.add_command(label="Delete", accelerator="Del", command=self.on_delete_node)
+        m_edit.add_command(label="Delete", accelerator="Del", command=self.on_delete_node,
+                           **self.menu_icon_kwargs("delete"))
         mb.add_cascade(label="Edit", menu=m_edit)
 
         # Insert
@@ -652,10 +657,15 @@ class RibbonDesignerStudio(tk.Tk):
             )
         m_tools.add_command(label="Validate Ribbon", accelerator="F8", command=self.on_validate)
         m_tools.add_separator()
-        m_tools.add_command(label="Manage Custom PNG Icons...", command=self.on_manage_icons)
+        m_tools.add_command(label="Manage Custom PNG Icons...", command=self.on_manage_icons,
+                            **self.menu_icon_kwargs("images"))
         mb.add_cascade(label="Tools", menu=m_tools)
 
         self.configure(menu=mb)
+
+    def menu_icon_kwargs(self, name: str) -> dict:
+        icon = self._native_menu_icons.get(name)
+        return {"image": icon, "compound": "left"} if icon is not None else {}
 
     def _open_recent_file(self, path: str) -> None:
         if not self._confirm_discard_changes():
@@ -1416,19 +1426,25 @@ class RibbonDesignerStudio(tk.Tk):
         else:
             self.apply_node_attr(node, attr_name, value, refresh_inspector=refresh_inspector)
 
-    def apply_node_position(self, node: RibbonNode, key: str, value: str) -> None:
-        other = "insertBeforeMso" if key == "insertAfterMso" else "insertAfterMso"
-        old = node.attributes.get(key, "")
-        had_other = other in node.attributes
-        if value == old and (not value or not had_other):
+    def apply_node_position(self, node: RibbonNode, key: str | None, value: str) -> None:
+        """Set one relative position or restore the default, as a single undo step."""
+        if key not in (None, "insertAfterMso", "insertBeforeMso"):
+            raise ValueError(f"Unsupported position key: {key}")
+        value = value.strip() if key is not None else ""
+        old_after = node.attributes.get("insertAfterMso", "")
+        old_before = node.attributes.get("insertBeforeMso", "")
+        new_after = value if key == "insertAfterMso" else ""
+        new_before = value if key == "insertBeforeMso" else ""
+        if (old_after, old_before) == (new_after, new_before):
             return
         self._push_undo()
-        if value:
-            node.attributes[key] = value
-            node.attributes.pop(other, None)
-        else:
-            node.attributes.pop(key, None)
-        self._refresh_node_in_place(node, refresh_inspector=bool(value and had_other))
+        node.attributes.pop("insertAfterMso", None)
+        node.attributes.pop("insertBeforeMso", None)
+        if new_after:
+            node.attributes["insertAfterMso"] = new_after
+        if new_before:
+            node.attributes["insertBeforeMso"] = new_before
+        self._refresh_node_in_place(node)
 
     def apply_node_icon_mso(self, node: RibbonNode, icon_mso: str) -> None:
         old = node.attributes.get("imageMso", "")

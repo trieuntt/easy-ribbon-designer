@@ -8,7 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 from ribbon_studio.constants import OFFICE_2007_NS, OFFICE_2010_NS
-from ribbon_studio.core import read_office_package
+from ribbon_studio.core import model_to_xml, read_office_package, xml_to_model
 from ribbon_studio.models import RibbonNode
 from ribbon_studio.ui import RibbonDesignerStudio
 
@@ -152,7 +152,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertTrue(entries)
         self.assertEqual(entries[0].get(), "TabHome")
 
-        # 3. Schema-invalid fields are hidden on splitButton & menu child; boxStyle / getContent shown
+        # 3. Schema-invalid fields are hidden on splitButton & menu child; boxStyle shown
         self.app.prop_pane.refresh(split_btn)
         lbls_split = {w.cget("text") for w in self._descendants(self.app.prop_pane.form) if isinstance(w, ttk.Label)}
         self.assertNotIn("Label", lbls_split)
@@ -170,10 +170,10 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
         self.app.prop_pane.refresh(dyn_menu)
         lbls_dyn = {w.cget("text") for w in self._descendants(self.app.prop_pane.form) if isinstance(w, ttk.Label)}
-        self.assertIn("Events", lbls_dyn)
-        buttons_dyn = [w.cget("text") for w in self._descendants(self.app.prop_pane.form)
-                       if isinstance(w, ttk.Button)]
-        self.assertIn("getContent ›", buttons_dyn)
+        self.assertNotIn("Events", lbls_dyn)
+        self.assertIn("ScreenTip", lbls_dyn)
+        self.assertIn("KeyTip", lbls_dyn)
+        self.assertIn("getContent", self.app.allowed_node_events(dyn_menu))
 
     def test_in_place_edit_preserves_widgets_and_tree_selection_on_flush(self) -> None:
         self.app.on_apply_template("basic_medium")
@@ -197,21 +197,190 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.apply_node_label(btn2, "Export Updated")
         self.assertTrue(ent_b2.winfo_exists())
 
-    def test_property_events_open_editor_and_reflect_unassignment(self) -> None:
+    def test_events_use_tree_editor_without_property_duplicate(self) -> None:
         self.app.on_apply_template("basic_medium")
         btn = self.app.ribbon_model.children[0].children[0].children[0]
         self.app._on_tree_select(btn)
-        event_button = next(
-            w for w in self._descendants(self.app.prop_pane.form)
-            if isinstance(w, ttk.Button) and w.cget("text") == "onAction ›"
-        )
-        event_button.invoke()
+        labels = [w.cget("text") for w in self._descendants(self.app.prop_pane.form)
+                  if isinstance(w, ttk.Label)]
+        self.assertNotIn("Events", labels)
+        self.assertFalse(any(isinstance(w, ttk.Menubutton) for w in self._descendants(self.app.prop_pane.form)))
+
+        self.app.tree_pane.insert_event_for_node(btn, "onAction")
         self.assertEqual(self.app.selected_event, (btn, "onAction"))
         self.app.vba_event_pane.on_unassign_macro()
         self.app._on_tree_select(btn)
-        labels = [w.cget("text") for w in self._descendants(self.app.prop_pane.form)
-                  if isinstance(w, ttk.Label)]
-        self.assertIn("Unassigned", labels)
+        event_iid = self.app.tree_pane._event_to_iid[(id(btn), "onAction")]
+        self.assertIn("unassigned", self.app.tree_pane.tree.item(event_iid, "text"))
+
+    def test_insert_event_menu_uses_native_check_column(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        button = self.app.ribbon_model.children[0].children[0].children[0]
+        menu = tk.Menu(self.app.tree_pane, tearoff=False)
+        self.assertTrue(self.app.tree_pane._populate_insert_event_menu(menu, button))
+
+        action_index = next(i for i in range(menu.index("end") + 1)
+                            if menu.entrycget(i, "label").startswith("onAction"))
+        self.assertEqual(menu.type(action_index), "checkbutton")
+        self.assertEqual(menu.entrycget(action_index, "label"), "onAction  (OnRefreshData)")
+        action_var = menu.entrycget(action_index, "variable")
+        self.assertTrue(self.app.getvar(action_var))
+        menu.invoke(action_index)
+        self.assertTrue(self.app.getvar(action_var))
+        self.assertEqual(self.app.selected_event, (button, "onAction"))
+
+        self.app.tree_pane.insert_event_for_node(button, "getEnabled")
+        menu = tk.Menu(self.app.tree_pane, tearoff=False)
+        self.app.tree_pane._populate_insert_event_menu(menu, button)
+        enabled_index = next(i for i in range(menu.index("end") + 1)
+                             if menu.entrycget(i, "label").startswith("getEnabled"))
+        self.assertEqual(menu.type(enabled_index), "checkbutton")
+        self.assertEqual(menu.entrycget(enabled_index, "label"), "getEnabled  (unassigned)")
+        self.assertFalse(self.app.getvar(menu.entrycget(enabled_index, "variable")))
+
+    def test_only_matching_windows_stock_icons_appear_in_menus(self) -> None:
+        icons = self.app._native_menu_icons
+        if not icons:
+            self.skipTest("Windows Shell stock icons unavailable")
+        self.assertEqual(self.app._m_edit.entrycget("Rename", "image"), str(icons["rename"]))
+        self.assertEqual(self.app._m_edit.entrycget("Delete", "image"), str(icons["delete"]))
+        self.assertEqual(self.app._m_edit.entrycget("Undo", "image"), "")
+        self.assertEqual(self.app._m_file.entrycget("Remove Custom UI from File...", "image"),
+                         str(icons["delete"]))
+        menubar = self.app.nametowidget(self.app.cget("menu"))
+        tools_menu = self.app.nametowidget(menubar.entrycget("Tools", "menu"))
+        self.assertEqual(tools_menu.entrycget("Manage Custom PNG Icons...", "image"),
+                         str(icons["images"]))
+
+        self.app.on_apply_template("basic_medium")
+        button = self.app.ribbon_model.children[0].children[0].children[0]
+        iid = self.app.tree_pane._node_to_iid[id(button)]
+        event = type("Event", (), {"x_root": 100, "y_root": 100, "y": 0})()
+        with patch.object(self.app.tree_pane.tree, "identify_row", return_value=iid), \
+             patch.object(tk.Menu, "tk_popup"):
+            self.app.tree_pane._show_context_menu(event)
+        context_menu = self.app.tree_pane._ctx_menu
+        self.assertEqual(context_menu.entrycget("Rename (F2)", "image"), str(icons["rename"]))
+        self.assertEqual(context_menu.entrycget("Delete (Del)", "image"), str(icons["delete"]))
+        self.assertEqual(context_menu.entrycget("Copy (Ctrl+C)", "image"), "")
+
+    def test_properties_show_relevant_fields_without_advanced(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        tab = self.app.ribbon_model.children[0]
+        group = tab.children[0]
+        button = group.children[0]
+
+        def field_labels(node: RibbonNode) -> list[str]:
+            self.app._on_tree_select(node)
+            return [w.cget("text") for w in self.app.prop_pane.form.winfo_children()
+                    if isinstance(w, ttk.Label)]
+
+        for node in (tab, group):
+            labels = field_labels(node)
+            self.assertIn("Position", labels)
+            self.assertIn("KeyTip", labels)
+            self.assertNotIn("ScreenTip", labels)
+            self.assertNotIn("Advanced", labels)
+
+        labels = field_labels(button)
+        for label in ("Show Label", "Show Image", "ScreenTip", "Tooltip", "KeyTip"):
+            self.assertIn(label, labels)
+        self.assertNotIn("Position", labels)
+        self.assertNotIn("Advanced", labels)
+
+        dropdown = next(ch for grp in tab.children for ch in grp.children if ch.node_type == "dropDown")
+        labels = field_labels(dropdown)
+        self.assertIn("Size String", labels)
+        self.assertNotIn("Show Image", labels)
+
+    def test_position_choice_updates_xml_and_undo_redo(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        tab = self.app.ribbon_model.children[0]
+        self.app._on_tree_select(tab)
+        position_label = next(w for w in self.app.prop_pane.form.winfo_children()
+                              if isinstance(w, ttk.Label) and w.cget("text") == "Position")
+        row = position_label.grid_info()["row"]
+        position_frame = self.app.prop_pane.form.grid_slaves(row=row, column=1)[0]
+        mode, target = [w for w in position_frame.winfo_children() if isinstance(w, ttk.Combobox)]
+        self.assertEqual(mode.get(), "Default")
+        self.assertEqual(str(target.cget("state")), "disabled")
+
+        mode.set("After")
+        mode.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(str(target.cget("state")), "normal")
+        target.set("TabHome")
+        target.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(tab.attributes.get("insertAfterMso"), "TabHome")
+        self.assertNotIn("insertBeforeMso", tab.attributes)
+
+        mode.set("Before")
+        mode.event_generate("<<ComboboxSelected>>")
+        self.assertNotIn("insertAfterMso", tab.attributes)
+        self.assertEqual(tab.attributes.get("insertBeforeMso"), "TabHome")
+        self.assertIn('insertBeforeMso="TabHome"', model_to_xml(self.app.ribbon_model))
+
+        self.app.on_undo()
+        tab = self.app.ribbon_model.children[0]
+        self.assertEqual(tab.attributes.get("insertAfterMso"), "TabHome")
+        self.app.on_redo()
+        tab = self.app.ribbon_model.children[0]
+        self.assertEqual(tab.attributes.get("insertBeforeMso"), "TabHome")
+
+        self.app._on_tree_select(tab)
+        position_label = next(w for w in self.app.prop_pane.form.winfo_children()
+                              if isinstance(w, ttk.Label) and w.cget("text") == "Position")
+        position_frame = self.app.prop_pane.form.grid_slaves(row=position_label.grid_info()["row"], column=1)[0]
+        mode, target = [w for w in position_frame.winfo_children() if isinstance(w, ttk.Combobox)]
+        self.assertEqual(mode.get(), "Before")
+        self.assertEqual(target.get(), "TabHome")
+        mode.set("Default")
+        mode.event_generate("<<ComboboxSelected>>")
+        self.assertNotIn("insertAfterMso", tab.attributes)
+        self.assertNotIn("insertBeforeMso", tab.attributes)
+
+    def test_merged_properties_commit_and_roundtrip_xml(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        tab = self.app.ribbon_model.children[0]
+        group = tab.children[0]
+        button = group.children[0]
+        dropdown = next(ch for grp in tab.children for ch in grp.children if ch.node_type == "dropDown")
+
+        def edit(node: RibbonNode, label: str, value: str) -> None:
+            self.app._on_tree_select(node)
+            field_label = next(w for w in self.app.prop_pane.form.winfo_children()
+                               if isinstance(w, ttk.Label) and w.cget("text") == label)
+            widget = self.app.prop_pane.form.grid_slaves(row=field_label.grid_info()["row"], column=1)[0]
+            if isinstance(widget, ttk.Combobox):
+                widget.set(value)
+                widget.event_generate("<<ComboboxSelected>>")
+            else:
+                widget.delete(0, "end")
+                widget.insert(0, value)
+                self.app.prop_pane.flush()
+
+        edit(tab, "KeyTip", "T")
+        edit(group, "KeyTip", "G")
+        edit(button, "ScreenTip", "Run this command")
+        edit(button, "KeyTip", "R")
+        edit(button, "Show Label", "false")
+        edit(button, "Show Image", "true")
+        edit(dropdown, "Size String", "WWWWWW")
+
+        xml = model_to_xml(self.app.ribbon_model)
+        restored, errors = xml_to_model(xml)
+        self.assertEqual(errors, [])
+        restored_tab = restored.children[0]
+        restored_group = restored_tab.children[0]
+        restored_button = restored_group.children[0]
+        restored_dropdown = next(ch for grp in restored_tab.children for ch in grp.children
+                                 if ch.node_type == "dropDown")
+        self.assertEqual(restored_tab.attributes.get("keytip"), "T")
+        self.assertEqual(restored_group.attributes.get("keytip"), "G")
+        self.assertEqual(restored_button.attributes.get("screentip"), "Run this command")
+        self.assertEqual(restored_button.attributes.get("keytip"), "R")
+        self.assertEqual(restored_button.attributes.get("showLabel"), "false")
+        self.assertEqual(restored_button.attributes.get("showImage"), "true")
+        self.assertEqual(restored_dropdown.attributes.get("sizeString"), "WWWWWW")
 
     def test_open_recent_dirty_guard_and_start_from_scratch_and_icon_hash(self) -> None:
         # startFromScratch alone must mark an otherwise empty document dirty
@@ -298,10 +467,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         root_btns = [w.cget("text") for w in self._descendants(self.app.prop_pane.form) if isinstance(w, ttk.Button)]
         self.assertNotIn("Stub", root_btns)
 
-        add_event = next(w for w in self._descendants(self.app.prop_pane.form)
-                         if isinstance(w, ttk.Menubutton) and w.cget("text") == "+ Add Event")
-        menu = self.app.nametowidget(str(add_event.cget("menu")))
-        menu.invoke("onLoad")
+        self.app.tree_pane.insert_event_for_node(self.app.ribbon_model, "onLoad")
         self.assertEqual(self.app.selected_event[1], "onLoad")
         pane = self.app.vba_event_pane
         pane.macro_var.set("OnLiveTypedLoad")
@@ -339,9 +505,11 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
-        btn = self.app.ribbon_model.children[0].children[0].children[0]
-        self.app._on_tree_select(btn)
-        self.app.prop_pane._toggle_advanced()
+        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True):
+            self.app.on_apply_template("advanced_all")
+        gallery = next(ch for group in self.app.ribbon_model.children[0].children
+                       for ch in group.children if ch.node_type == "gallery")
+        self.app._on_tree_select(gallery)
         self.app.update()
         child_lbl = self.app.prop_pane.form.winfo_children()[0]
         x = child_lbl.winfo_rootx() + 5
@@ -505,7 +673,11 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
-        self.app.prop_pane._toggle_advanced()
+        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True):
+            self.app.on_apply_template("advanced_all")
+        gallery = next(ch for group in self.app.ribbon_model.children[0].children
+                       for ch in group.children if ch.node_type == "gallery")
+        self.app._on_tree_select(gallery)
         self.app.update()
         child_lbl = self.app.prop_pane.form.winfo_children()[0]
         ev = type(

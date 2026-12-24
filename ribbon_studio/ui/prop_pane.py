@@ -2,7 +2,7 @@
 Compact Data-Driven Property Inspector (`PropPane`).
 
 Renders only the fields relevant to the selected `RibbonNode` using native `ttk` widgets,
-with an inline DropDown/ComboBox items editor and a collapsible Advanced section.
+with an inline DropDown/ComboBox items editor.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ _NO_TOOLTIP_TYPES = (
     "box",
     "buttonGroup",
 )
-_NO_ADVANCED_TYPES = ("separator", "menuSeparator", "dialogBoxLauncher", "item", "box", "buttonGroup")
+_NO_KEYTIP_TYPES = ("separator", "menuSeparator", "dialogBoxLauncher", "item", "box", "buttonGroup")
 _NAV_KEYS = frozenset(
     {
         "Up",
@@ -89,7 +89,6 @@ class PropPane(ttk.Frame):
         super().__init__(master, padding=(4, 6, 6, 6))
         self.studio = studio
         self._node: RibbonNode | None = None
-        self._advanced_open = False
         self._pending_commits: list[Callable[[], None]] = []
         self._vars: list[tk.Variable] = []
         self._png_preview_photo: tk.PhotoImage | None = None
@@ -109,7 +108,7 @@ class PropPane(ttk.Frame):
 
         ttk.Separator(self, orient="horizontal").pack(side="top", fill="x", pady=(0, 4))
 
-        # Scrollable body (only scrolls when Advanced / Items expand beyond window height)
+        # Scrollable body for controls with many properties or inline items
         self._body_wrap = ttk.Frame(self)
         self._body_wrap.pack(side="top", fill="both", expand=True)
 
@@ -349,8 +348,6 @@ class PropPane(ttk.Frame):
         )
         r += 1
 
-        r = self._render_event_links(r, node)
-
         # startFromScratch
         sfs_var = tk.BooleanVar(
             value=node.preserved_blocks.get("ribbon_attribs", {}).get("startFromScratch") == "true"
@@ -414,7 +411,8 @@ class PropPane(ttk.Frame):
                 self.form,
                 text=(
                     "Group Dialog Box Launcher container.\n"
-                    "Select its child <button> to edit ScreenTip, Tooltip, and Macro callback."
+                    "Select its child <button> to edit ScreenTip and Tooltip. "
+                    "Use its Event row for the macro callback."
                 ),
                 foreground=C_TEXT_MUTED,
                 wraplength=360,
@@ -467,45 +465,18 @@ class PropPane(ttk.Frame):
             )
             r += 1
 
-        # 3. Position (for Tab / Group)
-        if ntype == "tab":
-            tab_ids = [""] + self._builtin_tab_ids()
+        # Position relative to a built-in tab or group
+        if ntype in ("tab", "group"):
+            r = self._render_position(r, node)
+
+        if ntype in _DISPLAY_FLAG_TYPES:
             self._add_combo_row(
-                r,
-                "After Tab",
-                node.attributes.get("insertAfterMso", ""),
-                tab_ids,
-                lambda v, n=node: self.studio.apply_node_position(n, "insertAfterMso", v),
-            )
-            r += 1
-            self._add_combo_row(
-                r,
-                "Before Tab",
-                node.attributes.get("insertBeforeMso", ""),
-                tab_ids,
-                lambda v, n=node: self.studio.apply_node_position(n, "insertBeforeMso", v),
-            )
-            r += 1
-        elif ntype == "group":
-            grp_ids = [""] + self._builtin_group_ids(node)
-            self._add_combo_row(
-                r,
-                "After Group",
-                node.attributes.get("insertAfterMso", ""),
-                grp_ids,
-                lambda v, n=node: self.studio.apply_node_position(n, "insertAfterMso", v),
-            )
-            r += 1
-            self._add_combo_row(
-                r,
-                "Before Group",
-                node.attributes.get("insertBeforeMso", ""),
-                grp_ids,
-                lambda v, n=node: self.studio.apply_node_position(n, "insertBeforeMso", v),
+                r, "Show Label", node.attributes.get("showLabel", ""), _BOOL_OPT,
+                lambda v, n=node: self.studio.apply_node_attr(n, "showLabel", v), readonly=True,
             )
             r += 1
 
-        # 4. Size (Large / Normal — only valid directly inside <group> in customUI14.xsd)
+        # Size (Large / Normal — only valid directly inside <group> in customUI14.xsd)
         if ntype in _SIZE_TYPES and parent_type == "group":
             ttk.Label(self.form, text="Size", foreground=C_TEXT_SECONDARY).grid(
                 row=r, column=0, sticky="w", padx=(0, 10), pady=4
@@ -524,7 +495,14 @@ class PropPane(ttk.Frame):
                 ).pack(side="left", padx=(0, 12))
             r += 1
 
-        # 6. Icon (imageMso + Custom PNG)
+        if ntype in _SIZESTRING_TYPES:
+            self._add_entry_row(
+                r, "Size String", node.attributes.get("sizeString", ""),
+                lambda v, n=node: self.studio.apply_node_attr(n, "sizeString", v),
+            )
+            r += 1
+
+        # Icon (imageMso + Custom PNG)
         if ntype in _ICON_TYPES and not is_split_menu:
             cur_mso = node.attributes.get("imageMso", "")
             cb_mso, mso_var = self._add_combo_row(
@@ -596,7 +574,21 @@ class PropPane(ttk.Frame):
                 ).pack(side="left")
             r += 1
 
-        # 7. Tooltip (supertip)
+        if ntype in _DISPLAY_FLAG_TYPES:
+            self._add_combo_row(
+                r, "Show Image", node.attributes.get("showImage", ""), _BOOL_OPT,
+                lambda v, n=node: self.studio.apply_node_attr(n, "showImage", v), readonly=True,
+            )
+            r += 1
+
+        # Help text and keyboard access
+        if ntype not in _NO_KEYTIP_TYPES and ntype not in ("tab", "group", "splitButton") and not is_split_menu:
+            self._add_entry_row(
+                r, "ScreenTip", node.attributes.get("screentip", ""),
+                lambda v, n=node: self.studio.apply_node_attr(n, "screentip", v),
+            )
+            r += 1
+
         if ntype not in _NO_TOOLTIP_TYPES and not is_split_menu:
             self._add_entry_row(
                 r,
@@ -606,52 +598,62 @@ class PropPane(ttk.Frame):
             )
             r += 1
 
-        # 8. Inline Items editor for DropDown / ComboBox / Gallery
+        if ntype not in _NO_KEYTIP_TYPES and not is_split_menu:
+            self._add_entry_row(
+                r, "KeyTip", node.attributes.get("keytip", ""),
+                lambda v, n=node: self.studio.apply_node_attr(n, "keytip", v),
+            )
+            r += 1
+
+        # Inline Items editor for DropDown / ComboBox / Gallery
         if ntype in _ITEM_CONTAINER_TYPES:
             r = self._render_items_editor(r, node)
 
-        r = self._render_event_links(r, node)
+    def _render_position(self, row: int, node: RibbonNode) -> int:
+        after = node.attributes.get("insertAfterMso", "")
+        before = node.attributes.get("insertBeforeMso", "")
+        mode = "After" if after else ("Before" if before else "Default")
+        target = after or before
+        choices = self._builtin_tab_ids() if node.node_type == "tab" else self._builtin_group_ids(node)
 
-        # 9. Collapsible Advanced Section
-        if ntype not in _NO_ADVANCED_TYPES and not is_split_menu:
-            r = self._render_advanced_section(r, node)
+        ttk.Label(self.form, text="Position", foreground=C_TEXT_SECONDARY).grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=4
+        )
+        wrap = ttk.Frame(self.form)
+        wrap.grid(row=row, column=1, sticky="ew", pady=3)
+        mode_var = tk.StringVar(value=mode)
+        target_var = tk.StringVar(value=target)
+        self._vars.extend((mode_var, target_var))
+        mode_combo = ttk.Combobox(wrap, textvariable=mode_var, values=("Default", "After", "Before"),
+                                  state="readonly", width=9)
+        mode_combo.pack(side="left", padx=(0, 4))
+        target_combo = ttk.Combobox(wrap, textvariable=target_var, values=choices,
+                                    state="disabled" if mode == "Default" else "normal")
+        target_combo.pack(side="left", fill="x", expand=True)
 
-    def _render_event_links(self, row: int, node: RibbonNode) -> int:
-        available = self.studio.available_node_events(node)
-        if not available:
-            return row
-        visible = self.studio.visible_node_events(node)
-        ttk.Separator(self.form, orient="horizontal").grid(
-            row=row, column=0, columnspan=2, sticky="ew", pady=(8, 4)
-        )
-        row += 1
-        ttk.Label(self.form, text="Events", font=FONT_UI_TITLE, foreground=C_TEXT).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 3)
-        )
-        row += 1
-        for attr, callback in visible:
-            line = ttk.Frame(self.form)
-            line.grid(row=row, column=0, columnspan=2, sticky="ew", pady=2)
-            line.columnconfigure(1, weight=1)
-            open_event = lambda a=attr, n=node: self.studio.open_event_editor(n, a)
-            ttk.Button(line, text=f"{attr} ›", width=15, command=open_event).grid(
-                row=0, column=0, sticky="w", padx=(0, 8)
+        def commit(_event=None) -> None:
+            if self._loading:
+                return
+            chosen = mode_var.get()
+            value = target_var.get().strip() if chosen != "Default" else ""
+            key = "insertAfterMso" if chosen == "After" else (
+                "insertBeforeMso" if chosen == "Before" else None
             )
-            value = ttk.Label(line, text=callback or "Unassigned",
-                              foreground=C_TEXT_SECONDARY if callback else C_TEXT_MUTED,
-                              cursor="hand2", wraplength=240, justify="left")
-            value.grid(row=0, column=1, sticky="w")
-            value.bind("<Button-1>", lambda _e, fn=open_event: fn())
-            row += 1
-        remaining = [attr for attr in available if attr not in {a for a, _ in visible}]
-        menu_button = ttk.Menubutton(self.form, text="+ Add Event")
-        menu = tk.Menu(menu_button, tearoff=False)
-        for attr in remaining:
-            menu.add_command(label=attr, command=lambda a=attr, n=node: self.studio.open_event_editor(n, a))
-        menu_button.configure(menu=menu)
-        if not remaining:
-            menu_button.state(["disabled"])
-        menu_button.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 2))
+            self.studio.apply_node_position(node, key, value)
+
+        def change_mode(_event=None) -> None:
+            if mode_var.get() == "Default":
+                target_var.set("")
+                target_combo.configure(state="disabled")
+            else:
+                target_combo.configure(state="normal")
+            commit()
+
+        mode_combo.bind("<<ComboboxSelected>>", change_mode)
+        target_combo.bind("<<ComboboxSelected>>", commit)
+        target_combo.bind("<FocusOut>", commit)
+        target_combo.bind("<Return>", commit)
+        self._pending_commits.append(commit)
         return row + 1
 
     def _render_items_editor(self, row: int, node: RibbonNode) -> int:
@@ -746,76 +748,7 @@ class PropPane(ttk.Frame):
         sync_item_btns()
         return row + 1
 
-    def _render_advanced_section(self, row: int, node: RibbonNode) -> int:
-        ttk.Separator(self.form, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=(8, 4))
-        row += 1
-
-        arrow = "▾" if self._advanced_open else "▸"
-        btn_toggle = ttk.Button(
-            self.form,
-            text=f"{arrow} Advanced",
-            command=self._toggle_advanced,
-        )
-        btn_toggle.grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        row += 1
-
-        if not self._advanced_open:
-            return row
-
-        ntype = node.node_type
-        if ntype not in ("tab", "group", "splitButton"):
-            self._add_entry_row(
-                row,
-                "ScreenTip",
-                node.attributes.get("screentip", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "screentip", v),
-            )
-            row += 1
-        self._add_entry_row(
-            row,
-            "KeyTip",
-            node.attributes.get("keytip", ""),
-            lambda v, n=node: self.studio.apply_node_attr(n, "keytip", v),
-        )
-        row += 1
-
-        if ntype in _SIZESTRING_TYPES:
-            self._add_entry_row(
-                row,
-                "sizeString",
-                node.attributes.get("sizeString", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "sizeString", v),
-            )
-            row += 1
-
-        if ntype in _DISPLAY_FLAG_TYPES:
-            self._add_combo_row(
-                row,
-                "showLabel",
-                node.attributes.get("showLabel", ""),
-                _BOOL_OPT,
-                lambda v, n=node: self.studio.apply_node_attr(n, "showLabel", v),
-                readonly=True,
-            )
-            row += 1
-            self._add_combo_row(
-                row,
-                "showImage",
-                node.attributes.get("showImage", ""),
-                _BOOL_OPT,
-                lambda v, n=node: self.studio.apply_node_attr(n, "showImage", v),
-                readonly=True,
-            )
-            row += 1
-
-        return row
-
     # ------------------------------------------------------------------ actions
-    def _toggle_advanced(self) -> None:
-        self.flush()
-        self._advanced_open = not self._advanced_open
-        self.refresh(self._node)
-
     def _auto_derive_id(self, node: RibbonNode) -> None:
         self.flush()
         used = self.studio.collect_all_ids(exclude=node)
