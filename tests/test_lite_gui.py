@@ -807,6 +807,54 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             self.assertTrue(self.app.tk.call(name, "transparency", "get", 12, 1))
         dialog.destroy()
 
+    def test_browse_png_validates_before_updating_control(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        button = self.app.ribbon_model.children[0].children[0].children[0]
+        self.app._on_tree_select(button)
+        pane = self.app.prop_pane
+        with tempfile.TemporaryDirectory() as folder, \
+             patch("ribbon_studio.ui.prop_pane.filedialog.askopenfilename") as browse, \
+             patch("ribbon_studio.ui.prop_pane.messagebox.showerror") as error, \
+             patch("ribbon_studio.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
+            path = os.path.join(folder, "sample.png")
+            browse.return_value = path
+            with open(path, "wb") as stream:
+                stream.write(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            before = dict(button.attributes)
+            pane._browse_png(button)
+            error.assert_called_once()
+            confirm.assert_not_called()
+            for size, width, height in (("normal", 32, 32), ("large", 32, 16)):
+                button.attributes["size"] = size
+                image = tk.PhotoImage(master=self.app, width=width, height=height)
+                image.write(path, format="png")
+                pane._browse_png(button)
+                self.assertIn(f"{width} × {height}", confirm.call_args.args[1])
+                self.assertEqual("not square" in confirm.call_args.args[1], width != height)
+                self.assertFalse(self.app.custom_icons)
+                self.assertEqual(button.attributes, {**before, "size": size})
+            confirm.return_value = True
+            pane._browse_png(button)
+            self.assertEqual(self.app.custom_icons[button.attributes["image"]], image.data(format="png"))
+
+    def test_embedded_png_checked_against_target_control(self) -> None:
+        self.app.on_apply_template("basic_medium")
+        button = self.app.ribbon_model.children[0].children[0].children[0]
+        button.attributes["size"] = "large"
+        self.app._on_tree_select(button)
+        before = dict(button.attributes)
+        with patch.object(self.app, "ask_choice", return_value=0), \
+             patch("ribbon_studio.ui.prop_pane.messagebox.showerror") as error, \
+             patch("ribbon_studio.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
+            self.app.custom_icons["icon"] = b"invalid"
+            self.app.prop_pane._pick_existing_png(button)
+            error.assert_called_once()
+            confirm.assert_not_called()
+            self.app.custom_icons["icon"] = tk.PhotoImage(master=self.app, width=16, height=16).data(format="png")
+            self.app.prop_pane._pick_existing_png(button)
+            self.assertIn("32 × 32", confirm.call_args.args[1])
+            self.assertEqual(button.attributes, before)
+
     def test_pick_existing_custom_png_from_embedded_icons(self) -> None:
         self.app.on_apply_template("basic_medium")
         grp = self.app.ribbon_model.children[0].children[0]
@@ -821,7 +869,8 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
         # 2. Embed a PNG on btn1, then select btn2 and pick that embedded PNG via Pick...
         self.app._on_tree_select(btn1)
-        png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG"
+        size = 32 if btn2.attributes.get("size") == "large" else 16
+        png_bytes = tk.PhotoImage(master=self.app, width=size, height=size).data(format="png")
         self.app.attach_custom_png(btn1, "ico_shared", png_bytes)
         self.app._on_tree_select(btn2)
         pick_btn = next(

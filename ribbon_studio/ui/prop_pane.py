@@ -774,12 +774,7 @@ class PropPane(ttk.Frame):
             messagebox.showerror("Read PNG Failed", str(exc), parent=self.winfo_toplevel())
             return
 
-        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-            messagebox.showwarning(
-                "Invalid PNG",
-                "Selected file is not a valid PNG image.",
-                parent=self.winfo_toplevel(),
-            )
+        if not self._confirm_png(node, data):
             return
 
         stem = os.path.splitext(os.path.basename(path))[0]
@@ -811,7 +806,33 @@ class PropPane(ttk.Frame):
         icon_id = keys[idx]
         if node.attributes.get("image") == icon_id and "imageMso" not in node.attributes:
             return
-        self.studio.attach_custom_png(node, icon_id, self.studio.custom_icons[icon_id])
+        data = self.studio.custom_icons[icon_id]
+        if self._confirm_png(node, data):
+            self.studio.attach_custom_png(node, icon_id, data)
+
+    def _confirm_png(self, node: RibbonNode, data: bytes) -> bool:
+        try:
+            image = tk.PhotoImage(master=self, data=data, format="png")
+        except tk.TclError:
+            messagebox.showerror(
+                "Invalid PNG", "Cannot read this PNG image. Choose a valid PNG file.",
+                parent=self.winfo_toplevel(),
+            )
+            return False
+
+        width, height = image.width(), image.height()
+        size = node.attributes.get("size", "normal")
+        recommended = 32 if size == "large" else 16
+        if width == height == recommended:
+            return True
+        shape = " and is not square" if width != height else ""
+        return messagebox.askyesno(
+            "Custom PNG Icon",
+            f"This image is {width} × {height} px{shape}.\n"
+            f"The recommended size for a {size} control is {recommended} × {recommended} px.\n\n"
+            "Use this image anyway?",
+            parent=self.winfo_toplevel(), icon="warning",
+        )
 
     def png_thumbnail(self, data: bytes) -> tk.PhotoImage | None:
         """Return a centered 24px thumbnail for Properties and Custom Icons."""
