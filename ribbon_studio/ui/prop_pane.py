@@ -241,13 +241,7 @@ class PropPane(ttk.Frame):
             self.lbl_type.configure(text=self.studio.xml_part_label)
             return
 
-        crumbs: list[str] = []
-        cur: RibbonNode | None = node
-        while cur is not None and cur.node_type != "root":
-            crumbs.append(cur.label or cur.attributes.get("idMso") or cur.node_id)
-            cur = cur.parent
-        crumbs.reverse()
-        self.lbl_title.configure(text=" › ".join(crumbs) or node.display_text())
+        self.lbl_title.configure(text=node.display_path())
         self.lbl_type.configure(text=f"<{node.node_type}>")
 
     def _add_entry_row(

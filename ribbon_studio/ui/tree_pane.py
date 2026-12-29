@@ -24,6 +24,7 @@ from ..config import (
     FONT_UI,
 )
 from ..models import RibbonNode
+from .native_popup import Popup
 
 _MORE_CONTROLS = (
     ("ToggleButton", "toggleButton"),
@@ -63,7 +64,7 @@ class TreePane(ttk.Frame):
         self._ignore_select_iid: str | None = None
         self._suppress_filter = False
         self._pre_filter_open_state: dict[tuple, bool] | None = None
-        self._ctx_menu: tk.Menu | None = None
+        self._ctx_menu: Popup | None = None
         self._drag_iid: str | None = None
         self._drag_start_y = 0
 
@@ -125,7 +126,7 @@ class TreePane(ttk.Frame):
         sb_y.pack(side="right", fill="y")
 
         self.tree.bind("<<TreeviewSelect>>", self._handle_select)
-        self.tree.bind("<Button-3>", self._show_context_menu)
+        self.tree.bind("<ButtonRelease-3>", self._show_context_menu)
         self.tree.bind("<Double-Button-1>", self._handle_double_click)
         self.tree.bind("<ButtonPress-1>", self._on_drag_start, add="+")
         self.tree.bind("<B1-Motion>", self._on_drag_motion, add="+")
@@ -153,22 +154,22 @@ class TreePane(ttk.Frame):
         self.btn_delete = ttk.Button(right_btns, text="Del", width=4, command=self.studio.on_delete_node)
         self.btn_delete.pack(side="left")
 
-        self._more_menu = tk.Menu(self, tearoff=False)
+        self._more_menu = Popup(self)
         for label, ctype in _MORE_CONTROLS:
             self._more_menu.add_command(
-                label=label,
+                label=label, icon=ctype,
                 command=lambda t=ctype: self.studio.on_add_control(t),
             )
         self._more_menu.add_separator()
         self._more_menu.add_command(
-            label="Built-in Tab (idMso)...",
+            icon="builtin", label="Built-in Tab (idMso)...",
             command=self.studio.on_add_builtin_tab,
         )
         self._more_menu.add_command(
-            label="Item (for DropDown)",
+            icon="item", label="Item (for DropDown)",
             command=lambda: self.studio.on_add_control("item"),
         )
-        self._more_menu_event_sep_added = False
+        self._more_events = None
 
     def min_required_width(self) -> int:
         """Minimum width so every quick-action button on the bottom bar stays fully visible."""
@@ -579,40 +580,27 @@ class TreePane(ttk.Frame):
                 return "break"
         return None
 
-    def _more_menu_popup_pos(self) -> tuple[int, int]:
-        """Compute `(x, y)` so `_more_menu` opens cleanly above `btn_more` without overlapping it."""
-        self._more_menu.update_idletasks()
-        # Win32 native popup menus add ~4px vertical border outside Tk's reqheight; add 2px visual gap.
-        menu_h = self._more_menu.winfo_reqheight() + 6
-        x = self.btn_more.winfo_rootx()
-        btn_y = self.btn_more.winfo_rooty()
-        min_y = self.studio._virtual_screen_bounds()[1]
-        y = btn_y - menu_h
-        if y < min_y:
-            y = btn_y + self.btn_more.winfo_height()
-        return x, y
-
     def _open_more_menu(self) -> None:
         item_state = "normal" if self.studio._can_add_item(self.studio.selected_node) else "disabled"
         self._more_menu.entryconfigure("Item (for DropDown)", state=item_state)
 
-        # Remove previous dynamic Insert Event entry if present before rebuilding
-        last_idx = self._more_menu.index("end")
-        if last_idx is not None and self._more_menu_event_sep_added:
-            # Remove trailing separator + Insert Event cascade
-            self._more_menu.delete(last_idx - 1, last_idx)
-            self._more_menu_event_sep_added = False
+        if self._more_events is not None:
+            last = self._more_menu.index("end")
+            self._more_menu.delete(last - 1, last)
+            self._more_events.destroy()
+            self._more_events = None
 
         sel_node = self.studio.selected_node
         if sel_node is not None and hasattr(self.studio, "allowed_node_events"):
-            ev_menu = tk.Menu(self._more_menu, tearoff=False)
+            ev_menu = Popup(self._more_menu)
             if self._populate_insert_event_menu(ev_menu, sel_node):
                 self._more_menu.add_separator()
-                self._more_menu.add_cascade(label="Insert Event", menu=ev_menu)
-                self._more_menu_event_sep_added = True
+                self._more_menu.add_cascade(icon="event", label="Insert Event", menu=ev_menu)
+                self._more_events = ev_menu
+            else:
+                ev_menu.destroy()
 
-        x, y = self._more_menu_popup_pos()
-        self._more_menu.tk_popup(x, y)
+        self._more_menu.show(above=self.btn_more)
 
     # ------------------------------------------------------------------ drag & drop reorder
     def _on_drag_start(self, event) -> None:
@@ -673,24 +661,24 @@ class TreePane(ttk.Frame):
                     self._ctx_menu.destroy()
                 except tk.TclError:
                     pass
-            menu = tk.Menu(self, tearoff=False)
+            menu = Popup(self)
             self._ctx_menu = menu
             menu.add_command(
-                label="Control Properties",
+                icon="editBox", label="Control Properties",
                 command=lambda n=ev_node: self.studio.select_control_node(n),
             )
             if hasattr(self.studio, "get_node_event_macro") and self.studio.get_node_event_macro(ev_node, attr_name):
                 menu.add_command(
-                    label="Copy VBA Stub",
+                    icon="copy", label="Copy VBA Stub",
                     command=lambda n=ev_node, a=attr_name: self.studio.copy_event_vba_stub(n, a),
                 )
             menu.add_separator()
             menu.add_command(
                 label="Remove Event (Del)",
                 command=lambda n=ev_node, a=attr_name: self.remove_event_row(n, a),
-                **self.studio.menu_icon_kwargs("delete"),
+                icon="delete",
             )
-            menu.tk_popup(event.x_root, event.y_root)
+            menu.show(event.x_root, event.y_root)
             return
 
         node = self._iid_to_node.get(iid) if iid else None
@@ -714,71 +702,71 @@ class TreePane(ttk.Frame):
                 self._ctx_menu.destroy()
             except tk.TclError:
                 pass
-        menu = tk.Menu(self, tearoff=False)
+        menu = Popup(self)
         self._ctx_menu = menu
         ntype = node.node_type
 
         if ntype == "root":
-            menu.add_command(label="+ Add Tab", command=self.studio.on_add_tab)
-            menu.add_command(label="+ Add Built-in Tab...", command=self.studio.on_add_builtin_tab)
+            menu.add_command(icon="tab", label="+ Add Tab", command=self.studio.on_add_tab)
+            menu.add_command(icon="builtin", label="+ Add Built-in Tab...", command=self.studio.on_add_builtin_tab)
             menu.add_separator()
-            ev_menu = tk.Menu(menu, tearoff=False)
+            ev_menu = Popup(menu)
             if self._populate_insert_event_menu(ev_menu, node):
-                menu.add_cascade(label="Insert Event", menu=ev_menu)
+                menu.add_cascade(icon="event", label="Insert Event", menu=ev_menu)
                 menu.add_separator()
-            tpl_menu = tk.Menu(menu, tearoff=False)
+            tpl_menu = Popup(menu)
             tpl_menu.add_command(
-                label="Basic & Medium",
+                icon="tab", label="Basic & Medium",
                 command=lambda: self.studio.on_apply_template("basic_medium"),
             )
             tpl_menu.add_command(
-                label="Advanced (All Controls)",
+                icon="group", label="Advanced (All Controls)",
                 command=lambda: self.studio.on_apply_template("advanced_all"),
             )
-            menu.add_cascade(label="Load Starter Template", menu=tpl_menu)
+            menu.add_cascade(icon="tab", label="Load Starter Template", menu=tpl_menu)
         else:
             if ntype == "tab":
-                menu.add_command(label="+ Add Group", command=self.studio.on_add_group)
+                menu.add_command(icon="group", label="+ Add Group", command=self.studio.on_add_group)
                 menu.add_separator()
             elif ntype in ("group", "menu", "splitButton", "box", "buttonGroup"):
-                menu.add_command(label="+ Add Button", command=self.studio.on_add_button)
-                sub = tk.Menu(menu, tearoff=False)
+                menu.add_command(icon="button", label="+ Add Button", command=self.studio.on_add_button)
+                sub = Popup(menu)
                 for label, ctype in _MORE_CONTROLS:
                     sub.add_command(
-                        label=label,
+                        label=label, icon=ctype,
                         command=lambda t=ctype: self.studio.on_add_control(t),
                     )
-                menu.add_cascade(label="+ Add Control", menu=sub)
+                menu.add_cascade(icon="group", label="+ Add Control", menu=sub)
                 menu.add_separator()
             elif ntype in ("dropDown", "comboBox", "gallery"):
                 menu.add_command(
-                    label="+ Add Item",
+                    icon="item", label="+ Add Item",
                     command=lambda: self.studio.on_add_control("item"),
                 )
                 menu.add_separator()
 
-            ev_menu = tk.Menu(menu, tearoff=False)
+            ev_menu = Popup(menu)
             if self._populate_insert_event_menu(ev_menu, node):
-                menu.add_cascade(label="Insert Event", menu=ev_menu)
+                menu.add_cascade(icon="event", label="Insert Event", menu=ev_menu)
                 menu.add_separator()
 
             if ntype not in ("separator", "menuSeparator", "dialogBoxLauncher") and "idMso" not in node.attributes:
                 menu.add_command(label="Rename (F2)", command=self.studio.on_rename_node,
-                                 **self.studio.menu_icon_kwargs("rename"))
+                                 icon="rename")
             if node.tree_macro():
-                menu.add_command(label="Copy VBA Stub", command=self.studio.on_copy_selected_vba_stub)
-            menu.add_command(label="Duplicate (Ctrl+D)", command=self.studio.on_duplicate_node)
-            menu.add_command(label="Copy (Ctrl+C)", command=self.studio.on_copy_node)
+                menu.add_command(icon="copy", label="Copy VBA Stub", command=self.studio.on_copy_selected_vba_stub)
+            menu.add_command(icon="duplicate", label="Duplicate (Ctrl+D)", command=self.studio.on_duplicate_node)
+            menu.add_command(icon="copy", label="Copy (Ctrl+C)", command=self.studio.on_copy_node)
             menu.add_command(
-                label="Paste (Ctrl+V)",
+                icon="paste", label="Paste (Ctrl+V)",
                 command=self.studio.on_paste_node,
                 state="normal" if self.studio.has_clipboard() else "disabled",
             )
             menu.add_separator()
-            menu.add_command(label="Move Up (Alt+Up)", command=self.studio.on_move_up)
-            menu.add_command(label="Move Down (Alt+Down)", command=self.studio.on_move_down)
+            menu.add_command(icon="up", label="Move Up (Alt+Up)", command=self.studio.on_move_up)
+            menu.add_command(icon="down", label="Move Down (Alt+Down)", command=self.studio.on_move_down)
             menu.add_separator()
             menu.add_command(label="Delete (Del)", command=self.studio.on_delete_node,
-                             **self.studio.menu_icon_kwargs("delete"))
+                             icon="delete")
 
-        menu.tk_popup(event.x_root, event.y_root)
+        menu.show(event.x_root, event.y_root)

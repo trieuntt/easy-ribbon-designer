@@ -47,6 +47,9 @@ _CBS_DROPDOWNLIST = 0x0003
 _CBS_HASSTRINGS = 0x0200
 
 _BS_PUSHBUTTON = 0x0000
+_BS_AUTOCHECKBOX = 0x0003
+_BM_GETCHECK = 0x00F0
+_BM_SETCHECK = 0x00F1
 _BS_DEFPUSHBUTTON = 0x0001
 _BM_SETSTYLE = 0x00F4
 
@@ -662,6 +665,28 @@ def ask_text_win32(
         init_control=init_edit,
         read_value=read_edit,
         _on_init=_on_init,
+    )
+
+
+def ask_checkbox_win32(parent_tk_widget, title: str, prompt: str, label: str, *,
+                       checked: bool, _on_init=None) -> tuple[bool, bool | None]:
+    """Return the checkbox value on OK, or None when dismissed."""
+    item = dict(
+        ex_style=0,
+        style=_WS_CHILD | _WS_VISIBLE | _WS_TABSTOP | _WS_GROUP | _BS_AUTOCHECKBOX,
+        x=12, y=24, cx=_DLG_W - 24, cy=14,
+        ctrl_id=_IDC_INPUT, class_atom=0x0080, text=label,
+    )
+
+    def init_checkbox(user32, _gdi, _proc, _set_proc, _dialog, control):
+        user32.SendMessageW(control, _BM_SETCHECK, int(checked), 0)
+
+    def read_checkbox(user32, _dialog, control):
+        return user32.SendMessageW(control, _BM_GETCHECK, 0, 0) == 1
+
+    return _run_win32_dialog(
+        parent_tk_widget, title, prompt, item, ok_text="OK",
+        init_control=init_checkbox, read_value=read_checkbox, _on_init=_on_init,
     )
 
 

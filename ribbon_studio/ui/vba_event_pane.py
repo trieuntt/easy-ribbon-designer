@@ -196,9 +196,10 @@ class VbaEventPane(ttk.Frame):
         self.lbl_title = ttk.Label(
             hdr, text="VBA Event", font=FONT_UI_TITLE, foreground=C_TEXT
         )
+        self.lbl_type = ttk.Label(hdr, text="<event>", font=FONT_UI, foreground=C_PRIMARY)
+        self.lbl_type.pack(side="right", anchor="n", padx=(6, 0))
         self.lbl_title.pack(side="left", fill="x", expand=True)
-        self.btn_scan = ttk.Button(hdr, text="Scan VBA", width=-1, command=self.on_scan_vba)
-        self.btn_scan.pack(side="right")
+        self.lbl_title.bind("<Configure>", lambda e: self.lbl_title.configure(wraplength=max(1, e.width - 4)))
 
         ttk.Separator(self, orient="horizontal").pack(side="top", fill="x", pady=(0, 6))
 
@@ -213,18 +214,23 @@ class VbaEventPane(ttk.Frame):
                                       font=FONT_UI_SMALL, foreground=C_TEXT_SECONDARY)
         self.lbl_callback.pack(side="top", anchor="w", pady=(0, 3))
         ttk.Separator(link_row, orient="horizontal").pack(side="top", fill="x", pady=(3, 6))
-        ttk.Label(link_row, text="Select Callback", foreground=C_TEXT).pack(
-            side="top", anchor="w", pady=(0, 3)
-        )
         callback_controls = ttk.Frame(link_row)
         self._callback_controls = callback_controls
         callback_controls.pack(side="top", fill="x")
-        self.cmb_macro = ttk.Combobox(callback_controls, textvariable=self.macro_var, values=())
+        callback_column = ttk.Frame(callback_controls)
+        callback_column.pack(side="left", fill="x", expand=True)
+        caption = ttk.Frame(callback_column)
+        caption.pack(fill="x", pady=(0, 3))
+        ttk.Label(caption, text="Select Callback", foreground=C_TEXT).pack(side="left")
+        self.btn_scan = ttk.Button(caption, text="Scan VBA", style="Scan.TButton",
+                                   width=-1, cursor="hand2", command=self.on_scan_vba)
+        self.btn_scan.pack(side="right")
+        self.cmb_macro = ttk.Combobox(callback_column, textvariable=self.macro_var, values=())
         self.cmb_macro.bind("<Return>", lambda _e: self.on_apply_event_macro())
         self.cmb_macro.bind("<FocusOut>", self._on_callback_focus_out)
-        self.cmb_macro.pack(side="left", fill="x", expand=True)
+        self.cmb_macro.pack(fill="x")
         action_row = ttk.Frame(callback_controls)
-        action_row.pack(side="right", padx=(4, 0))
+        action_row.pack(side="right", anchor="s", padx=(4, 0))
         self.btn_apply = ttk.Button(action_row, text="Apply", width=-1, command=self.on_apply_event_macro)
         self.btn_apply.pack(side="left", padx=(0, 4))
         self.btn_unassigned = ttk.Button(
@@ -423,7 +429,7 @@ class VbaEventPane(ttk.Frame):
         b = item.binding
         node = self._node
 
-        self.lbl_title.configure(text=f"Event: {b.attr_name}")
+        self.lbl_title.configure(text=f"{node.display_path()} › {b.attr_name}")
         if node.node_type == "root":
             self.lbl_context.configure(text="Control: Ribbon (customUI)")
         else:

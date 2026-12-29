@@ -235,6 +235,15 @@ class RibbonNode:
         pb = getattr(self, "preserved_blocks", {})
         return [tag for key, tag in _PRESERVED_BLOCK_LABELS if pb.get(key)]
 
+    def display_path(self) -> str:
+        """Breadcrumb shared by the property and event headers."""
+        crumbs = []
+        node = self
+        while node is not None and node.node_type != "root":
+            crumbs.append(node.label or node.attributes.get("idMso") or node.node_id)
+            node = node.parent
+        return " › ".join(reversed(crumbs)) or self.display_text()
+
     def display_text(self) -> str:
         """Compact label rendered in the primary column of the structure Treeview."""
         if self.node_type == "root":

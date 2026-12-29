@@ -238,31 +238,68 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertEqual(menu.entrycget(enabled_index, "label"), "getEnabled  (unassigned)")
         self.assertFalse(self.app.getvar(menu.entrycget(enabled_index, "variable")))
 
-    def test_only_matching_windows_stock_icons_appear_in_menus(self) -> None:
-        icons = self.app._native_menu_icons
-        if not icons:
-            self.skipTest("Windows Shell stock icons unavailable")
-        self.assertEqual(self.app._m_edit.entrycget("Rename", "image"), str(icons["rename"]))
-        self.assertEqual(self.app._m_edit.entrycget("Delete", "image"), str(icons["delete"]))
-        self.assertEqual(self.app._m_edit.entrycget("Undo", "image"), "")
-        self.assertEqual(self.app._m_file.entrycget("Remove Custom UI from File...", "image"),
-                         str(icons["delete"]))
+    @unittest.skipUnless(os.name == "nt", "Win32 menu handles")
+    def test_native_dropdown_preserves_command_and_disabled_state(self) -> None:
+        import ctypes
+        from ctypes import wintypes as w
+        from ribbon_studio.ui.native_menu_icons import MenuInfo
+        from ribbon_studio.ui.native_popup import MenuItemInfo
+
+        icons = self.app._menu_icons
+        user = ctypes.WinDLL("user32")
+        user.GetAncestor.argtypes = [w.HWND, w.UINT]
+        user.GetAncestor.restype = w.HWND
+        owner = user.GetAncestor(self.app.winfo_id(), 2)
+        bar = icons.get_menu(owner)
+        handle = icons.submenu(bar, 0)
+        get_item = user.GetMenuItemInfoW
+        get_item.argtypes = [w.HMENU, w.UINT, w.BOOL, ctypes.POINTER(MenuItemInfo)]
+
+        def save_info():
+            info = MenuItemInfo(cbSize=ctypes.sizeof(MenuItemInfo), fMask=0x183)
+            self.assertTrue(get_item(handle, 3, True, ctypes.byref(info)))
+            return info
+
+        before = save_info()
+        # Deliver menu notifications through Tk's event loop so postcommands run.
+        post = user.PostMessageW
+        post.argtypes = [w.HWND, w.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+        self.assertTrue(post(owner, 0x116, bar, 0))  # WM_INITMENU
+        self.assertTrue(post(owner, 0x117, handle, 0))  # WM_INITMENUPOPUP
+        self.app.update()
+        after = save_info()
+        style = MenuInfo(cbSize=ctypes.sizeof(MenuInfo), fMask=0x10)
+        self.assertTrue(icons.get_info(handle, ctypes.byref(style)))
+        self.assertTrue(style.dwStyle & 0x04000000)  # MNS_CHECKORBMP
+        self.assertTrue(after.hbmpItem)
+        self.assertFalse(after.fType & 0x100)  # MFT_OWNERDRAW
+        self.assertTrue(after.fState & 3)
+        self.assertEqual(after.wID, before.wID)
+
+    def test_dropdown_and_context_menu_icons(self) -> None:
+        from ribbon_studio.ui.native_popup import _LAYERS
+
         menubar = self.app.nametowidget(self.app.cget("menu"))
-        tools_menu = self.app.nametowidget(menubar.entrycget("Tools", "menu"))
-        self.assertEqual(tools_menu.entrycget("Manage Custom PNG Icons...", "image"),
-                         str(icons["images"]))
+        for name in ("File", "Edit", "Insert", "Tools"):
+            self.assertEqual(menubar.entrycget(name, "image"), "")
+            menu = menubar.nametowidget(menubar.entrycget(name, "menu"))
+            if name == "Tools":
+                self.assertNotIn("checkbutton", [menu.type(i) for i in range(menu.index("end") + 1)])
+            for index in range(menu.index("end") + 1):
+                if menu.type(index) in ("command", "cascade"):
+                    self.assertIn(menu.icons[index], _LAYERS)
 
         self.app.on_apply_template("basic_medium")
         button = self.app.ribbon_model.children[0].children[0].children[0]
         iid = self.app.tree_pane._node_to_iid[id(button)]
         event = type("Event", (), {"x_root": 100, "y_root": 100, "y": 0})()
         with patch.object(self.app.tree_pane.tree, "identify_row", return_value=iid), \
-             patch.object(tk.Menu, "tk_popup"):
+             patch("ribbon_studio.ui.tree_pane.Popup.show"):
             self.app.tree_pane._show_context_menu(event)
         context_menu = self.app.tree_pane._ctx_menu
-        self.assertEqual(context_menu.entrycget("Rename (F2)", "image"), str(icons["rename"]))
-        self.assertEqual(context_menu.entrycget("Delete (Del)", "image"), str(icons["delete"]))
-        self.assertEqual(context_menu.entrycget("Copy (Ctrl+C)", "image"), "")
+        for label, icon in (("Rename (F2)", "rename"), ("Delete (Del)", "delete"),
+                            ("Copy (Ctrl+C)", "copy")):
+            self.assertEqual(context_menu.icons[context_menu.index(label)], icon)
 
     def test_properties_show_relevant_fields_without_advanced(self) -> None:
         self.app.on_apply_template("basic_medium")
@@ -716,11 +753,9 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertEqual(more_btn.winfo_reqheight(), 23)
         self.assertEqual(self.app.tree_pane.ent_filter.winfo_reqheight(), 21)
 
-        # More menu must be positioned strictly above btn_more so it never covers the button
-        mx, my = self.app.tree_pane._more_menu_popup_pos()
-        menu_req_h = self.app.tree_pane._more_menu.winfo_reqheight()
-        self.assertEqual(mx, more_btn.winfo_rootx())
-        self.assertLess(my + menu_req_h, more_btn.winfo_rooty())
+        with patch.object(self.app.tree_pane._more_menu, "show") as show:
+            self.app.tree_pane._open_more_menu()
+            show.assert_called_once_with(above=more_btn)
 
         # Unified focus styling across main app: TButton blue outline on FocusIn,
         # readonly TCombobox without solid blue highlight slab, tk.Listbox uses #0078D7,
@@ -1105,6 +1140,9 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             _IDOK,
             _WM_COMMAND,
             _WM_GETICON,
+            _BM_GETCHECK,
+            _BM_SETCHECK,
+            ask_checkbox_win32,
             ask_choice_win32,
             ask_text_win32,
         )
@@ -1124,6 +1162,19 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
             win32_obs: dict[str, int] = {}
+
+            def uncheck_and_accept(hwnd, control):
+                win32_obs["initial_check"] = u32.SendMessageW(control, _BM_GETCHECK, 0, 0)
+                u32.SendMessageW(control, _BM_SETCHECK, 0, 0)
+                u32.PostMessageW(hwnd, _WM_COMMAND, _IDOK, 0)
+
+            handled, enabled = ask_checkbox_win32(
+                self.app, "VBA Settings", "When opening a macro-enabled file:",
+                "Auto Scan VBA on Open", checked=True, _on_init=uncheck_and_accept,
+            )
+            self.assertTrue(handled)
+            self.assertEqual(win32_obs["initial_check"], 1)
+            self.assertIs(enabled, False)
 
             def on_init_ok(hwnd: int, h_edit: int) -> None:
                 h_ok = u32.GetDlgItem(hwnd, _IDOK)

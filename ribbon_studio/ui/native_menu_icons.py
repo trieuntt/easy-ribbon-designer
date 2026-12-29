@@ -1,148 +1,124 @@
-"""Small Windows Shell stock icons for menu actions with an exact visual match."""
-
-from __future__ import annotations
+"""Attach custom bitmaps to Tk's existing Windows menu bar dropdowns."""
 
 import ctypes
-from ctypes import wintypes
-import struct
+from ctypes import wintypes as w
 import sys
-import tkinter as tk
-import zlib
+
+from .native_popup import MenuItemInfo, menu_bitmap
 
 
-_STOCK_IDS = {"images": 72, "rename": 83, "delete": 84}
-_SHGSI_ICON = 0x100
-_SHGSI_SMALLICON = 0x1
-_DI_NORMAL = 0x3
-
-
-class _StockIconInfo(ctypes.Structure):
+class MenuInfo(ctypes.Structure):
     _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("hIcon", wintypes.HICON),
-        ("iSysImageIndex", ctypes.c_int),
-        ("iIcon", ctypes.c_int),
-        ("szPath", wintypes.WCHAR * 260),
+        ("cbSize", w.DWORD), ("fMask", w.DWORD), ("dwStyle", w.DWORD),
+        ("cyMax", w.UINT), ("hbrBack", w.HBRUSH), ("dwContextHelpID", w.DWORD),
+        ("dwMenuData", ctypes.c_size_t),
     ]
 
 
-class _BitmapInfoHeader(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", ctypes.c_long),
-        ("biHeight", ctypes.c_long),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", ctypes.c_long),
-        ("biYPelsPerMeter", ctypes.c_long),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
+def install_menu_icons(root, bar):
+    if sys.platform == "win32":
+        return MenuBarIcons(root, bar)
 
 
-class _BitmapInfo(ctypes.Structure):
-    _fields_ = [("bmiHeader", _BitmapInfoHeader), ("bmiColors", wintypes.DWORD)]
+class MenuBarIcons:
+    def __init__(self, root, bar):
+        self.bar = bar
+        self.bitmaps = {}
+        user = ctypes.WinDLL("user32")
+        controls = ctypes.WinDLL("comctl32")
+        pointer = ctypes.c_size_t
+        result = ctypes.c_ssize_t
+        message_args = (w.HWND, w.UINT, pointer, result)
+        subclass = ctypes.WINFUNCTYPE(result, *message_args, pointer, pointer)
 
+        def bind(lib, name, restype, *args):
+            fn = getattr(lib, name)
+            fn.argtypes = args
+            fn.restype = restype
+            return fn
 
-def _png_chunk(kind: bytes, data: bytes) -> bytes:
-    body = kind + data
-    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+        self.forward = bind(controls, "DefSubclassProc", result, *message_args)
+        self.get_menu = bind(user, "GetMenu", w.HMENU, w.HWND)
+        self.submenu = bind(user, "GetSubMenu", w.HMENU, w.HMENU, w.INT)
+        self.count = bind(user, "GetMenuItemCount", w.INT, w.HMENU)
+        self.get_info = bind(user, "GetMenuInfo", w.BOOL, w.HMENU, ctypes.POINTER(MenuInfo))
+        self.set_info = bind(user, "SetMenuInfo", w.BOOL, w.HMENU, ctypes.POINTER(MenuInfo))
+        self.set_item = bind(user, "SetMenuItemInfoW", w.BOOL, w.HMENU, w.UINT,
+                             w.BOOL, ctypes.POINTER(MenuItemInfo))
+        self.delete = bind(ctypes.WinDLL("gdi32"), "DeleteObject", w.BOOL, w.HBITMAP)
+        ancestor = bind(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        owner = ancestor(root.winfo_id(), 2)  # GA_ROOT
+        self.dpi = None
+        if hasattr(user, "GetDpiForWindow"):
+            self.dpi = bind(user, "GetDpiForWindow", w.UINT, w.HWND)
+        self.callback = subclass(self._message)
+        install = bind(controls, "SetWindowSubclass", w.BOOL, w.HWND, subclass, pointer, pointer)
+        if not install(owner, self.callback, id(self), 0):
+            raise OSError("Cannot attach the Windows menu icon handler")
 
-
-def _icon_png(icon_handle: int, width: int, height: int, user32, gdi32) -> bytes | None:
-    bitmap_info = _BitmapInfo()
-    bitmap_info.bmiHeader.biSize = ctypes.sizeof(_BitmapInfoHeader)
-    bitmap_info.bmiHeader.biWidth = width
-    bitmap_info.bmiHeader.biHeight = -height  # top-down pixels
-    bitmap_info.bmiHeader.biPlanes = 1
-    bitmap_info.bmiHeader.biBitCount = 32
-
-    pixels = ctypes.c_void_p()
-    bitmap = gdi32.CreateDIBSection(None, ctypes.byref(bitmap_info), 0, ctypes.byref(pixels), None, 0)
-    if not bitmap or not pixels.value:
-        return None
-    dc = gdi32.CreateCompatibleDC(None)
-    if not dc:
-        gdi32.DeleteObject(bitmap)
-        return None
-    old_bitmap = gdi32.SelectObject(dc, bitmap)
-    try:
-        if not user32.DrawIconEx(dc, 0, 0, icon_handle, width, height, 0, None, _DI_NORMAL):
-            return None
-        bgra = ctypes.string_at(pixels, width * height * 4)
-    finally:
-        gdi32.SelectObject(dc, old_bitmap)
-        gdi32.DeleteDC(dc)
-        gdi32.DeleteObject(bitmap)
-
-    if not any(bgra[3::4]):
-        return None
-    rows = bytearray()
-    for y in range(height):
-        rows.append(0)  # PNG filter: none
-        for x in range(width):
-            pos = (y * width + x) * 4
-            blue, green, red, alpha = bgra[pos:pos + 4]
-            if 0 < alpha < 255:
-                # DrawIconEx returns premultiplied color for translucent edges.
-                red = min(255, red * 255 // alpha)
-                green = min(255, green * 255 // alpha)
-                blue = min(255, blue * 255 // alpha)
-            rows.extend((red, green, blue, alpha))
-    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", header)
-            + _png_chunk(b"IDAT", zlib.compress(bytes(rows))) + _png_chunk(b"IEND", b""))
-
-
-def load_native_menu_icons(master: tk.Misc) -> dict[str, tk.PhotoImage]:
-    """Use Windows stock icon pixels; leave menus text-only if unavailable."""
-    if sys.platform != "win32":
-        return {}
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-    shell32.SHGetStockIconInfo.argtypes = (
-        ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_StockIconInfo)
-    )
-    shell32.SHGetStockIconInfo.restype = ctypes.c_long
-    user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
-    user32.GetSystemMetrics.restype = ctypes.c_int
-    user32.DestroyIcon.argtypes = (wintypes.HICON,)
-    user32.DrawIconEx.argtypes = (
-        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HICON,
-        ctypes.c_int, ctypes.c_int, ctypes.c_uint, wintypes.HBRUSH, ctypes.c_uint,
-    )
-    user32.DrawIconEx.restype = wintypes.BOOL
-    gdi32.CreateDIBSection.argtypes = (
-        wintypes.HDC, ctypes.POINTER(_BitmapInfo), ctypes.c_uint,
-        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, ctypes.c_uint,
-    )
-    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
-    gdi32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
-    gdi32.CreateCompatibleDC.restype = wintypes.HDC
-    gdi32.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
-    gdi32.SelectObject.restype = wintypes.HGDIOBJ
-    gdi32.DeleteDC.argtypes = (wintypes.HDC,)
-    gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
-
-    width = max(16, user32.GetSystemMetrics(49))  # SM_CXSMICON
-    height = max(16, user32.GetSystemMetrics(50))  # SM_CYSMICON
-    images: dict[str, tk.PhotoImage] = {}
-    for name, stock_id in _STOCK_IDS.items():
-        info = _StockIconInfo()
-        info.cbSize = ctypes.sizeof(info)
-        try:
-            if shell32.SHGetStockIconInfo(stock_id, _SHGSI_ICON | _SHGSI_SMALLICON,
-                                           ctypes.byref(info)) != 0 or not info.hIcon:
-                continue
+    def _message(self, hwnd, message, wp, lp, subclass_id, data):
+        # Tk runs postcommands and rebuilds its entries before we attach bitmaps.
+        result = self.forward(hwnd, message, wp, lp)
+        if message == 0x117 and not (lp >> 16):  # WM_INITMENUPOPUP, except system menu
             try:
-                png = _icon_png(info.hIcon, width, height, user32, gdi32)
-            finally:
-                user32.DestroyIcon(info.hIcon)
-            if png:
-                images[name] = tk.PhotoImage(master=master, data=png, format="png")
-        except (OSError, tk.TclError):
-            continue
-    return images
+                menu = self._find(self.get_menu(hwnd), self.bar, wp)
+                if menu is not None:
+                    dpi = self.dpi(hwnd) if self.dpi else 96
+                    self._decorate(wp, menu, round(16 * (dpi or 96) / 96))
+            except Exception:
+                self.bar._report_exception()
+        elif message == 0x82:  # WM_NCDESTROY
+            for bitmap in self.bitmaps.values():
+                self.delete(bitmap)
+            self.bitmaps.clear()
+        return result
+
+    def _find(self, handle, menu, target):
+        for index in range(self.count(handle)):
+            child = self.submenu(handle, index)
+            if not child:
+                continue
+            model = menu.nametowidget(menu.entrycget(index, "menu"))
+            if child == target:
+                return model
+            found = self._find(child, model, target)
+            if found is not None:
+                return found
+        return None
+
+    def _decorate(self, handle, menu, size):
+        last = menu.index("end")
+        if last is None or self.count(handle) != last + 1:
+            return
+        # Share the checkmark gutter with bitmaps on command-only menus.
+        # Event submenus use the gutter for their assignment checkmarks.
+        if not any(menu.icons.values()):
+            return
+        style = MenuInfo(cbSize=ctypes.sizeof(MenuInfo), fMask=0x10)  # MIM_STYLE
+        if self.get_info(handle, ctypes.byref(style)):
+            style.dwStyle |= 0x04000000  # MNS_CHECKORBMP
+            self.set_info(handle, ctypes.byref(style))
+        for index in range(last + 1):
+            if menu.type(index) == "separator":
+                info = MenuItemInfo(cbSize=ctypes.sizeof(MenuItemInfo),
+                                    fMask=0x100, fType=0x800)  # MFT_SEPARATOR
+                self.set_item(handle, index, True, ctypes.byref(info))
+                continue
+            icon = menu.icons.get(index)
+            if not icon:
+                continue
+            key = (icon, size)
+            if key not in self.bitmaps:
+                self.bitmaps[key] = menu_bitmap(icon, size)
+            bitmap = self.bitmaps[key]
+            if not bitmap:
+                continue
+            label = menu.entrycget(index, "label").replace("&", "&&")
+            shortcut = menu.entrycget(index, "accelerator")
+            if shortcut:
+                label += "\t" + shortcut
+            # Replace only owner-drawing, preserving Tk's IDs, state and submenus.
+            info = MenuItemInfo(cbSize=ctypes.sizeof(MenuItemInfo),
+                                fMask=0x1C0,  # MIIM_FTYPE | MIIM_STRING | MIIM_BITMAP
+                                fType=0, dwTypeData=label, hbmpItem=bitmap)
+            self.set_item(handle, index, True, ctypes.byref(info))

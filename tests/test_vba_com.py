@@ -531,6 +531,12 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
         self.app.paned.sashpos(0, min_left)
         pane = self.app.vba_event_pane
         self.app.update()
+        self.assertEqual(pane.lbl_title.cget("text"), f"{btn.display_path()} › onAction")
+        self.assertEqual(pane.lbl_type.cget("text"), "<event>")
+        self.assertLessEqual(pane.btn_scan.winfo_rooty() + pane.btn_scan.winfo_height(),
+                             pane.cmb_macro.winfo_rooty())
+        self.assertEqual(pane.btn_scan.winfo_rootx() + pane.btn_scan.winfo_width(),
+                         pane.cmb_macro.winfo_rootx() + pane.cmb_macro.winfo_width())
         header = pane.btn_scan.master
         for child in header.winfo_children():
             self.assertLessEqual(child.winfo_x() + child.winfo_width(),

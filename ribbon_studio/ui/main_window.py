@@ -11,7 +11,7 @@ import ctypes
 import hashlib
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from ..config import (
     C_BORDER,
@@ -63,8 +63,9 @@ from ..core import (
 )
 from ..models import ID_PREFIXES, RE_NODE_ID, RibbonNode, derive_node_id, node_title
 from ..tk_runtime import prepare_tk_runtime
-from .native_dialog import ask_choice_win32, ask_text_win32
-from .native_menu_icons import load_native_menu_icons
+from .native_dialog import ask_checkbox_win32, ask_choice_win32, ask_text_win32
+from .native_popup import Popup
+from .native_menu_icons import install_menu_icons
 from .prop_pane import PropPane
 from .tree_pane import TreePane
 
@@ -155,6 +156,19 @@ _OFFICE_FILETYPES = [
 ]
 
 
+class VbaSettingsDialog(simpledialog.Dialog):
+    def body(self, master):
+        self.enabled = tk.BooleanVar(self, value=self.parent.auto_scan_vba.get())
+        option = ttk.Checkbutton(master, text="Auto Scan VBA on Open", variable=self.enabled)
+        option.pack(anchor="w", padx=12, pady=(12, 4))
+        ttk.Label(master, text="Scan for VBA macros when opening a macro-enabled file.").pack(
+            anchor="w", padx=12, pady=(0, 8))
+        return option
+
+    def apply(self):
+        self.result = self.enabled.get()
+
+
 class RibbonDesignerStudio(tk.Tk):
     """Lightweight Tree-First Office Ribbon Designer main window."""
 
@@ -187,7 +201,6 @@ class RibbonDesignerStudio(tk.Tk):
         self._saved_signature = self._design_signature()
 
         self._init_style()
-        self._native_menu_icons = load_native_menu_icons(self)
         self._build_menubar()
         self._build_ui()
         self._bind_shortcuts()
@@ -214,6 +227,7 @@ class RibbonDesignerStudio(tk.Tk):
         self.minsize(min_win_w, 420)
         self._set_app_icon()
         self.deiconify()
+        self._menu_icons = install_menu_icons(self, self.nametowidget(self.cget("menu")))
 
         if initial_file and os.path.isfile(initial_file):
             self.after_idle(lambda p=initial_file: self.load_office_file(p))
@@ -538,6 +552,13 @@ class RibbonDesignerStudio(tk.Tk):
             btn_pad, entry_pad, combo_pad = (6, 1), (4, 1), (4, 1)
         style.configure("TLabel", font=FONT_UI, foreground=C_TEXT)
         style.configure("TButton", font=FONT_UI, padding=btn_pad)
+        style.layout("Scan.TButton", [("Button.focus", {"children": [("Button.label", {})]})])
+        style.configure("Scan.TButton", font=FONT_UI, padding=0, foreground=C_PRIMARY)
+        style.map(
+            "Scan.TButton",
+            foreground=[("disabled", C_TEXT_MUTED), ("active", C_PRIMARY)],
+            font=[("!disabled", "active", (*FONT_UI, "underline"))],
+        )
         style.configure("TEntry", padding=entry_pad)
         style.configure("TCombobox", padding=combo_pad)
         style.configure("TCheckbutton", font=FONT_UI, foreground=C_TEXT)
@@ -576,96 +597,85 @@ class RibbonDesignerStudio(tk.Tk):
         mb = tk.Menu(self)
 
         # File
-        m_file = tk.Menu(mb, tearoff=False, postcommand=self._sync_file_menu)
+        m_file = Popup(mb, postcommand=self._sync_file_menu)
         self._m_file = m_file
-        m_file.add_command(label="Open Office File...", accelerator="Ctrl+O", command=self.on_open_file)
-        self._recent_menu = tk.Menu(m_file, tearoff=False, postcommand=self._populate_recent_menu)
-        m_file.add_cascade(label="Open Recent", menu=self._recent_menu)
+        m_file.add_command(icon="open", label="Open Office File...", accelerator="Ctrl+O", command=self.on_open_file)
+        self._recent_menu = Popup(m_file, postcommand=self._populate_recent_menu)
+        m_file.add_cascade(icon="recent", label="Open Recent", menu=self._recent_menu)
         m_file.add_separator()
-        m_file.add_command(label="Save", accelerator="Ctrl+S", command=self.on_save)
-        m_file.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.on_save_as)
-        m_file.add_command(label="Open in Office", command=self.on_open_in_office)
+        m_file.add_command(icon="save", label="Save", accelerator="Ctrl+S", command=self.on_save)
+        m_file.add_command(icon="saveAs", label="Save As...", accelerator="Ctrl+Shift+S", command=self.on_save_as)
+        m_file.add_command(icon="office", label="Open in Office", command=self.on_open_in_office)
         m_file.add_separator()
-        m_file.add_command(label="Import XML File...", command=self.on_import_xml)
-        m_file.add_command(label="Export XML File...", command=self.on_export_xml)
-        m_file.add_command(label="Copy XML to Clipboard", command=self.on_copy_xml)
+        m_file.add_command(icon="down", label="Import XML File...", command=self.on_import_xml)
+        m_file.add_command(icon="up", label="Export XML File...", command=self.on_export_xml)
+        m_file.add_command(icon="copy", label="Copy XML to Clipboard", command=self.on_copy_xml)
         m_file.add_separator()
-        m_file.add_command(label="Remove Custom UI from File...", command=self.on_remove_custom_ui,
-                           **self.menu_icon_kwargs("delete"))
-        m_file.add_command(label="Close Document", accelerator="Ctrl+W", command=self.on_close_document)
+        m_file.add_command(icon="delete", label="Remove Custom UI from File...", command=self.on_remove_custom_ui)
+        m_file.add_command(icon="delete", label="Close Document", accelerator="Ctrl+W", command=self.on_close_document)
         m_file.add_separator()
-        m_file.add_command(label="Exit", command=self.on_close_request)
+        m_file.add_command(icon="exit", label="Exit", command=self.on_close_request)
         mb.add_cascade(label="File", menu=m_file)
 
         # Edit
-        m_edit = tk.Menu(mb, tearoff=False, postcommand=self._sync_edit_menu)
+        m_edit = Popup(mb, postcommand=self._sync_edit_menu)
         self._m_edit = m_edit
-        m_edit.add_command(label="Undo", accelerator="Ctrl+Z", command=self.on_undo)
-        m_edit.add_command(label="Redo", accelerator="Ctrl+Y", command=self.on_redo)
+        m_edit.add_command(icon="undo", label="Undo", accelerator="Ctrl+Z", command=self.on_undo)
+        m_edit.add_command(icon="redo", label="Redo", accelerator="Ctrl+Y", command=self.on_redo)
         m_edit.add_separator()
-        m_edit.add_command(label="Copy Node", accelerator="Ctrl+C", command=self.on_copy_node)
-        m_edit.add_command(label="Paste Node", accelerator="Ctrl+V", command=self.on_paste_node)
-        m_edit.add_command(label="Duplicate Node", accelerator="Ctrl+D", command=self.on_duplicate_node)
-        m_edit.add_command(label="Rename", accelerator="F2", command=self.on_rename_node,
-                           **self.menu_icon_kwargs("rename"))
+        m_edit.add_command(icon="copy", label="Copy Node", accelerator="Ctrl+C", command=self.on_copy_node)
+        m_edit.add_command(icon="paste", label="Paste Node", accelerator="Ctrl+V", command=self.on_paste_node)
+        m_edit.add_command(icon="duplicate", label="Duplicate Node", accelerator="Ctrl+D", command=self.on_duplicate_node)
+        m_edit.add_command(icon="rename", label="Rename", accelerator="F2", command=self.on_rename_node)
         m_edit.add_separator()
-        m_edit.add_command(label="Move Up", accelerator="Alt+Up", command=self.on_move_up)
-        m_edit.add_command(label="Move Down", accelerator="Alt+Down", command=self.on_move_down)
+        m_edit.add_command(icon="up", label="Move Up", accelerator="Alt+Up", command=self.on_move_up)
+        m_edit.add_command(icon="down", label="Move Down", accelerator="Alt+Down", command=self.on_move_down)
         m_edit.add_separator()
-        m_edit.add_command(label="Delete", accelerator="Del", command=self.on_delete_node,
-                           **self.menu_icon_kwargs("delete"))
+        m_edit.add_command(icon="delete", label="Delete", accelerator="Del", command=self.on_delete_node)
         mb.add_cascade(label="Edit", menu=m_edit)
 
         # Insert
-        m_ins = tk.Menu(mb, tearoff=False)
-        m_ins.add_command(label="New Custom Tab", command=self.on_add_tab)
-        m_ins.add_command(label="Add Built-in Tab (idMso)...", command=self.on_add_builtin_tab)
-        m_ins.add_command(label="New Group", command=self.on_add_group)
+        m_ins = Popup(mb)
+        m_ins.add_command(icon="tab", label="New Custom Tab", command=self.on_add_tab)
+        m_ins.add_command(icon="builtin", label="Add Built-in Tab (idMso)...", command=self.on_add_builtin_tab)
+        m_ins.add_command(icon="group", label="New Group", command=self.on_add_group)
         m_ins.add_separator()
         for ctype in ("button", "toggleButton", "checkBox", "dropDown", "comboBox", "editBox", "menu", "splitButton", "separator"):
-            m_ins.add_command(label=node_title(ctype), command=lambda t=ctype: self.on_add_control(t))
+            m_ins.add_command(icon=ctype, label=node_title(ctype), command=lambda t=ctype: self.on_add_control(t))
         if _allowed_events_for_node is not None:
             m_ins.add_separator()
-            self._m_ins_event = tk.Menu(m_ins, tearoff=False)
-            m_ins.add_cascade(label="Insert Event", menu=self._m_ins_event)
+            self._m_ins_event = Popup(m_ins)
+            m_ins.add_cascade(icon="event", label="Insert Event", menu=self._m_ins_event)
             m_ins.configure(postcommand=self._populate_insert_event_menubar)
         m_ins.add_separator()
         m_ins.add_command(
-            label="Load Template: Basic & Medium",
+            icon="tab", label="Load Template: Basic & Medium",
             command=lambda: self.on_apply_template("basic_medium"),
         )
         m_ins.add_command(
-            label="Load Template: Advanced (All Controls)",
+            icon="group", label="Load Template: Advanced (All Controls)",
             command=lambda: self.on_apply_template("advanced_all"),
         )
         mb.add_cascade(label="Insert", menu=m_ins)
 
         # Tools
-        m_tools = tk.Menu(mb, tearoff=False)
-        m_tools.add_command(label="View XML...", accelerator="F6", command=self.on_view_xml)
-        m_tools.add_command(label="View / Copy VBA Stubs...", accelerator="F7", command=self.on_view_vba)
+        m_tools = Popup(mb)
+        m_tools.add_command(icon="xml", label="View XML...", accelerator="F6", command=self.on_view_xml)
+        m_tools.add_command(icon="event", label="View / Copy VBA Stubs...", accelerator="F7", command=self.on_view_vba)
         if VbaEventPane is not None:
             m_tools.add_command(
-                label="Scan VBA Macros (COM)",
+                icon="scan", label="Scan VBA Macros (COM)",
                 accelerator="Shift+F7",
                 command=self.on_scan_vba_com,
             )
-            m_tools.add_checkbutton(
-                label="Auto Scan VBA on Open",
-                variable=self.auto_scan_vba,
-                command=self._save_auto_scan_preference,
-            )
-        m_tools.add_command(label="Validate Ribbon", accelerator="F8", command=self.on_validate)
+        m_tools.add_command(icon="checkBox", label="Validate Ribbon", accelerator="F8", command=self.on_validate)
         m_tools.add_separator()
-        m_tools.add_command(label="Manage Custom PNG Icons...", command=self.on_manage_icons,
-                            **self.menu_icon_kwargs("images"))
+        m_tools.add_command(icon="images", label="Manage Custom PNG Icons...", command=self.on_manage_icons)
+        if VbaEventPane is not None:
+            m_tools.add_command(icon="settings", label="VBA Settings...", command=self._show_vba_settings)
         mb.add_cascade(label="Tools", menu=m_tools)
 
         self.configure(menu=mb)
-
-    def menu_icon_kwargs(self, name: str) -> dict:
-        icon = self._native_menu_icons.get(name)
-        return {"image": icon, "compound": "left"} if icon is not None else {}
 
     def _open_recent_file(self, path: str) -> None:
         if not self._confirm_discard_changes():
@@ -686,11 +696,11 @@ class RibbonDesignerStudio(tk.Tk):
             bn = os.path.basename(path)
             label = f"{bn}  ({os.path.dirname(path)})" if name_counts[bn.lower()] > 1 else bn
             self._recent_menu.add_command(
-                label=label,
+                icon="office", label=label,
                 command=lambda p=path: self._open_recent_file(p),
             )
         self._recent_menu.add_separator()
-        self._recent_menu.add_command(label="Clear Recent Files", command=clear_recent_files)
+        self._recent_menu.add_command(icon="delete", label="Clear Recent Files", command=clear_recent_files)
 
     def _build_ui(self) -> None:
         # 1. Slim Toolbar
@@ -1945,6 +1955,17 @@ class RibbonDesignerStudio(tk.Tk):
         self._refresh_all(first)
         self._schedule_auto_vba_scan()
         return True
+
+    def _show_vba_settings(self) -> None:
+        handled, enabled = ask_checkbox_win32(
+            self, "VBA Settings", "When opening a macro-enabled file:",
+            "Auto Scan VBA on Open", checked=self.auto_scan_vba.get(),
+        )
+        if not handled:
+            enabled = VbaSettingsDialog(self, "VBA Settings").result
+        if enabled is not None and enabled != self.auto_scan_vba.get():
+            self.auto_scan_vba.set(enabled)
+            self._save_auto_scan_preference()
 
     def _save_auto_scan_preference(self) -> None:
         settings = load_user_settings()
