@@ -666,11 +666,11 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.custom_icons["unused_ico"] = b"\x89PNG\r\n\x1a\nFAKE"
         self.app.on_manage_icons()
         icon_dlg = next(w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel))
-        lb = next(w for w in self._descendants(icon_dlg) if isinstance(w, tk.Listbox))
+        tree = next(w for w in self._descendants(icon_dlg) if isinstance(w, ttk.Treeview))
         del_btn = next(
             w for w in self._descendants(icon_dlg) if isinstance(w, ttk.Button) and w.cget("text") == "Delete Selected"
         )
-        lb.selection_set(0)
+        self.assertEqual(tree.item(tree.selection()[0], "text"), "unused_ico")
         with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=False) as mock_no:
             del_btn.invoke()
             mock_no.assert_called_once()
@@ -789,6 +789,23 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         bar_btn_texts = [w.cget("text") for w in self._descendants(bar) if isinstance(w, ttk.Button)]
         self.assertEqual(bar_btn_texts, ["+ Tab", "+ Group", "+ Button", "+ More ▴", "↑", "↓", "Del"])
         self.app.withdraw()
+
+    def test_custom_icon_thumbnails_survive_cache_eviction(self) -> None:
+        for i in range(35):
+            image = tk.PhotoImage(master=self.app, width=48, height=32)
+            image.put(f"#{i:02x}80ff", to=(0, 0, 48, 32))
+            self.app.custom_icons[f"Icon{i:02d}"] = image.data(format="png")
+        self.app.on_manage_icons()
+        dialog = next(w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel))
+        tree = next(w for w in self._descendants(dialog) if isinstance(w, ttk.Treeview))
+        self.assertEqual(len(tree.get_children()), 35)
+        for i, row in enumerate(tree.get_children()):
+            self.assertEqual(tree.item(row, "text"), f"Icon{i:02d}")
+            name = tree.item(row, "image")[0]
+            self.assertEqual(self.app.tk.call("image", "width", name), 24)
+            self.assertEqual(self.app.tk.call(name, "get", 12, 12), (i, 128, 255))
+            self.assertTrue(self.app.tk.call(name, "transparency", "get", 12, 1))
+        dialog.destroy()
 
     def test_pick_existing_custom_png_from_embedded_icons(self) -> None:
         self.app.on_apply_template("basic_medium")

@@ -813,23 +813,29 @@ class PropPane(ttk.Frame):
             return
         self.studio.attach_custom_png(node, icon_id, self.studio.custom_icons[icon_id])
 
-    def _try_show_png_thumb(self, parent: ttk.Frame, data: bytes) -> None:
-        """Render a tiny cached native Tk PNG thumbnail without requiring Pillow."""
+    def png_thumbnail(self, data: bytes) -> tk.PhotoImage | None:
+        """Return a centered 24px thumbnail for Properties and Custom Icons."""
+        if data in self._png_thumb_cache:
+            return self._png_thumb_cache[data]
         try:
-            img = self._png_thumb_cache.get(data)
-            if img is None:
-                img = tk.PhotoImage(data=data, master=self)
-                max_dim = max(img.width(), img.height(), 1)
-                if max_dim > 24:
-                    factor = max(1, (max_dim + 23) // 24)
-                    img = img.subsample(factor, factor)
-                if len(self._png_thumb_cache) >= 32:
-                    self._png_thumb_cache.clear()
-                self._png_thumb_cache[data] = img
-            self._png_preview_photo = img
-            ttk.Label(parent, image=img).pack(side="left", padx=(0, 6))
-        except Exception:
-            pass
+            image = tk.PhotoImage(data=data, master=self, format="png")
+            factor = (max(image.width(), image.height()) + 23) // 24
+            if factor > 1:
+                image = image.subsample(factor, factor)
+            thumb = tk.PhotoImage(master=self, width=24, height=24)
+            x, y = (24 - image.width()) // 2, (24 - image.height()) // 2
+            self.tk.call(str(thumb), "copy", str(image), "-to", x, y)
+        except tk.TclError:
+            return None
+        if len(self._png_thumb_cache) >= 32:
+            self._png_thumb_cache.clear()
+        self._png_thumb_cache[data] = thumb
+        return thumb
+
+    def _try_show_png_thumb(self, parent: ttk.Frame, data: bytes) -> None:
+        self._png_preview_photo = self.png_thumbnail(data)
+        if self._png_preview_photo is not None:
+            ttk.Label(parent, image=self._png_preview_photo).pack(side="left", padx=(0, 6))
 
     def _builtin_tab_ids(self) -> list[str]:
         if self.studio.detected_host in (None, "excel"):

@@ -2316,21 +2316,21 @@ class RibbonDesignerStudio(tk.Tk):
         btns = ttk.Frame(frm)
         btns.pack(side="bottom", fill="x")
 
-        lb = tk.Listbox(
-            frm,
-            exportselection=False,
-            font=FONT_UI,
-            bg="#FFFFFF",
-            fg=C_TEXT,
-            selectbackground=C_SELECT_BG,
-            selectforeground=C_TEXT,
-            relief="flat",
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=C_BORDER,
-            highlightcolor=C_FOCUS,
-        )
-        lb.pack(side="top", fill="both", expand=True, pady=(0, 8))
+        listing = ttk.Frame(frm)
+        listing.pack(fill="both", expand=True, pady=(0, 8))
+        style = ttk.Style(self)
+        style.configure("Icons.Treeview", rowheight=max(32, int(style.lookup("Treeview", "rowheight"))))
+        tree = ttk.Treeview(listing, style="Icons.Treeview", columns=("size", "used"),
+                            show="tree headings", selectmode="browse")
+        tree.heading("#0", text="Icon", anchor="w")
+        tree.column("#0", width=240, minwidth=100)
+        for column, title in (("size", "Size"), ("used", "Used")):
+            tree.heading(column, text=title)
+            tree.column(column, anchor="center", width=74, stretch=False)
+        scrollbar = ttk.Scrollbar(listing, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
 
         def compute_usage_counts() -> dict[str, int]:
             counts: dict[str, int] = {}
@@ -2354,26 +2354,30 @@ class RibbonDesignerStudio(tk.Tk):
                         counts[icon_id] = counts.get(icon_id, 0) + extra
             return counts
 
-        keys: list[str] = []
-        usage_map: dict[str, int] = {}
+        usage_map = compute_usage_counts()
+        # Keep each PhotoImage alive even when the Properties cache evicts it.
+        thumbnails = {}
+        for icon_id, data in sorted(self.custom_icons.items()):
+            kb = max(1, len(data) // 1024)
+            thumb = self.prop_pane.png_thumbnail(data)
+            row = tree.insert("", "end", text=icon_id, image=thumb or "",
+                              values=(f"{kb} KB", f"{usage_map.get(icon_id, 0)}x"))
+            thumbnails[row] = thumb
 
-        def reload_list() -> None:
-            lb.delete(0, "end")
-            usage_map.clear()
-            usage_map.update(compute_usage_counts())
-            keys[:] = sorted(self.custom_icons.keys())
-            for k in keys:
-                kb = max(1, len(self.custom_icons[k]) // 1024)
-                lb.insert("end", f"{k}  ({kb} KB — used {usage_map.get(k, 0)}x)")
-            if keys:
-                lb.selection_set(0)
-                lb.activate(0)
+        def select_row(index):
+            rows = tree.get_children()
+            if rows:
+                row = rows[min(index, len(rows) - 1)]
+                tree.selection_set(row)
+                tree.focus(row)
+                tree.see(row)
 
         def delete_icon() -> None:
-            sel = lb.curselection()
-            if not sel:
+            selection = tree.selection()
+            if not selection:
                 return
-            icon_id = keys[sel[0]]
+            row = selection[0]
+            icon_id = tree.item(row, "text")
             uses = usage_map.get(icon_id, 0)
             prompt = (
                 f"'{icon_id}' is referenced by {uses} control(s). Delete anyway?"
@@ -2384,16 +2388,19 @@ class RibbonDesignerStudio(tk.Tk):
                 return
             self._push_undo()
             self.custom_icons.pop(icon_id, None)
-            reload_list()
+            index = tree.index(row)
+            tree.delete(row)
+            thumbnails.pop(row)
+            select_row(index)
             self._refresh_all()
 
-        lb.bind("<Delete>", lambda _e: delete_icon())
+        tree.bind("<Delete>", lambda _e: delete_icon())
         ttk.Button(btns, text="Delete Selected", command=delete_icon).pack(side="left")
         ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
-        reload_list()
-        dlg.minsize(300, 200)
-        self._center_dialog(dlg, width=380, height=280, modal=True)
-        lb.focus_set()
+        select_row(0)
+        dlg.minsize(340, 200)
+        self._center_dialog(dlg, width=460, height=320, modal=True)
+        tree.focus_set()
 
     def _show_text_viewer(
         self,
