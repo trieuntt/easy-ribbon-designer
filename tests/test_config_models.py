@@ -3,9 +3,9 @@ import re
 import unittest
 
 from tests import ROUNDTRIP_XML, create_default_ribbon_model
-from ribbon_studio import config, constants
-from ribbon_studio.core import model_to_xml, validate_ribbon_model, validate_ribbon_xml, xml_to_model
-from ribbon_studio.models import RibbonNode, safe_xml_id
+from easy_ribbon_designer import config, constants
+from easy_ribbon_designer.core import model_to_xml, validate_ribbon_model, validate_ribbon_xml, xml_to_model
+from easy_ribbon_designer.models import RibbonNode, safe_xml_id
 
 
 class TestConfigAndConstants(unittest.TestCase):

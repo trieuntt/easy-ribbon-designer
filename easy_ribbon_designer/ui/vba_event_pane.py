@@ -1,7 +1,7 @@
 """
 Embedded Native Tkinter/ttk VBA Event Pane (`VbaEventPane`).
 
-Replaces the Property Inspector on the right side of `RibbonDesignerStudio` whenever
+Replaces the Property Inspector on the right side of `EasyRibbonDesigner` whenever
 a virtual Event row (`onAction`, `onChange`, `onLoad`, `get*`) is selected under a
 control in `TreePane`:
 - Scan VBA modules & procedures directly from the opened Office file via COM
@@ -162,9 +162,9 @@ def event_tree_tag(
 class VbaEventPane(ttk.Frame):
     """Right-hand native ttk VBA Event Editor shown when an Event row is selected in TreePane."""
 
-    def __init__(self, master: tk.Misc, studio) -> None:
+    def __init__(self, master: tk.Misc, designer) -> None:
         super().__init__(master, padding=(4, 6, 6, 6))
-        self.studio = studio
+        self.designer = designer
 
         self._snapshot: VbaProjectSnapshot | None = None
         self._snapshot_file: str = ""
@@ -305,9 +305,9 @@ class VbaEventPane(ttk.Frame):
 
     def _has_macro_file(self) -> bool:
         return bool(
-            self.studio.file_path
-            and os.path.isfile(self.studio.file_path)
-            and self.studio.is_macro_enabled is not False
+            self.designer.file_path
+            and os.path.isfile(self.designer.file_path)
+            and self.designer.is_macro_enabled is not False
         )
 
     def _current_item(self) -> CallbackStatusItem | None:
@@ -321,7 +321,7 @@ class VbaEventPane(ttk.Frame):
         """Clear cached COM snapshot when document changes or closes."""
         self.clear_selection()
         cur_path = (
-            os.path.normcase(os.path.abspath(self.studio.file_path)) if self.studio.file_path else ""
+            os.path.normcase(os.path.abspath(self.designer.file_path)) if self.designer.file_path else ""
         )
         if cur_path != self._snapshot_file:
             self._snapshot = None
@@ -331,13 +331,13 @@ class VbaEventPane(ttk.Frame):
     def recompute_analysis(self) -> None:
         """Re-evaluate all XML callbacks against the current COM snapshot."""
         cur_path = (
-            os.path.normcase(os.path.abspath(self.studio.file_path)) if self.studio.file_path else ""
+            os.path.normcase(os.path.abspath(self.designer.file_path)) if self.designer.file_path else ""
         )
         if cur_path != self._snapshot_file:
             self._snapshot = None
             self._snapshot_file = cur_path
 
-        bindings = extract_all_callback_bindings(self.studio.ribbon_model, include_unassigned=True)
+        bindings = extract_all_callback_bindings(self.designer.ribbon_model, include_unassigned=True)
         self._all_items = analyze_all_callbacks(bindings, self._snapshot)
         self._item_by_key = {
             (it.binding.node.node_id, it.binding.attr_name): it for it in self._all_items
@@ -598,10 +598,10 @@ class VbaEventPane(ttk.Frame):
                 parent=self.winfo_toplevel(),
             )
             return
-        self.studio.apply_callback_binding(
+        self.designer.apply_callback_binding(
             self._node, self._attr_name, raw, keep_event_selection=True
         )
-        self.studio.set_status(
+        self.designer.set_status(
             f"Applied {self._attr_name} = '{raw}'" if raw else f"Cleared {self._attr_name}",
             ok=True,
         )
@@ -612,14 +612,14 @@ class VbaEventPane(ttk.Frame):
         if proc is None or plan is None or not plan.can_update or self._busy:
             return
         node, attr = self._node, self._attr_name
-        root = self.studio.ribbon_model
+        root = self.designer.ribbon_model
         original = node_attr_macro(node, attr)
         macro = item.binding.macro_name
 
         def bind():
-            self.studio.apply_callback_binding(node, attr, macro,
+            self.designer.apply_callback_binding(node, attr, macro,
                 keep_event_selection=self._node is node and self._attr_name == attr)
-            self.studio.set_status(f"Applied {attr} = {macro}", ok=True)
+            self.designer.set_status(f"Applied {attr} = {macro}", ok=True)
 
         if plan.already_compatible:
             bind()
@@ -639,7 +639,7 @@ class VbaEventPane(ttk.Frame):
             ancestor = node
             while ancestor.parent is not None:
                 ancestor = ancestor.parent
-            if (self.studio.file_path == path and self.studio.ribbon_model is root
+            if (self.designer.file_path == path and self.designer.ribbon_model is root
                     and ancestor is root and node_attr_macro(node, attr) == original):
                 bind()
 
@@ -653,11 +653,11 @@ class VbaEventPane(ttk.Frame):
     def on_unassign_macro(self) -> None:
         if self._node is None or not self._attr_name:
             return
-        self.studio.tree_pane.pin_event(self._node, self._attr_name)
-        self.studio.apply_callback_binding(
+        self.designer.tree_pane.pin_event(self._node, self._attr_name)
+        self.designer.apply_callback_binding(
             self._node, self._attr_name, "", keep_event_selection=True
         )
-        self.studio.set_status(f"Unassigned {self._attr_name}")
+        self.designer.set_status(f"Unassigned {self._attr_name}")
 
     def on_copy_code(self) -> None:
         item = self._draft_item()
@@ -681,7 +681,7 @@ class VbaEventPane(ttk.Frame):
         top = self.winfo_toplevel()
         top.clipboard_clear()
         top.clipboard_append(code)
-        self.studio.set_status("Copied VBA code to clipboard", ok=True)
+        self.designer.set_status("Copied VBA code to clipboard", ok=True)
 
     # ------------------------------------------------------------------ COM operations
     def _set_busy(self, busy: bool, message: str | None = None) -> None:
@@ -690,13 +690,13 @@ class VbaEventPane(ttk.Frame):
         if self._node is not None and self._attr_name:
             self._render_event_detail(reset_field=False)
         if message:
-            self.studio.set_status(message)
+            self.designer.set_status(message)
 
     def _run_com_task(self, busy_msg: str, worker_fn, on_success, *, quiet: bool = False) -> None:
         if self._busy:
             return
         self._set_busy(True, busy_msg)
-        task_path = self.studio.file_path
+        task_path = self.designer.file_path
         result_queue = queue.SimpleQueue()
 
         def worker() -> None:
@@ -726,10 +726,10 @@ class VbaEventPane(ttk.Frame):
             return
         self._set_busy(False)
         self._refresh_com_header()
-        if self.studio.file_path != task_path:
+        if self.designer.file_path != task_path:
             return
         if quiet:
-            self.studio.set_status(f"Automatic VBA scan failed: {exc}", error=True)
+            self.designer.set_status(f"Automatic VBA scan failed: {exc}", error=True)
             return
         messagebox.showerror("COM VBA Error", str(exc), parent=self.winfo_toplevel())
 
@@ -737,7 +737,7 @@ class VbaEventPane(ttk.Frame):
         if not self.winfo_exists():
             return
         self._busy = False
-        if self.studio.file_path != task_path:
+        if self.designer.file_path != task_path:
             self._refresh_com_header()
             return
         on_success(result)
@@ -750,7 +750,7 @@ class VbaEventPane(ttk.Frame):
                 parent=self.winfo_toplevel(),
             )
             return
-        path = self.studio.file_path
+        path = self.designer.file_path
         self._run_com_task(
             f"Scanning VBA modules in {os.path.basename(path)}...",
             lambda: read_vba_project_com(path),
@@ -771,8 +771,8 @@ class VbaEventPane(ttk.Frame):
                 self._suppress_macro_trace = False
             self._select_matching_callback()
             self._render_event_detail(reset_field=False)
-        self.studio.refresh_tree_events()
-        self.studio.set_status(
+        self.designer.refresh_tree_events()
+        self.designer.set_status(
             f"Scanned VBA: {len(snapshot.modules)} module(s), {len(snapshot.all_procedures)} procedure(s)",
             ok=True,
         )
@@ -780,9 +780,9 @@ class VbaEventPane(ttk.Frame):
     def _prepare_direct_write(self) -> str | None:
         if not self._has_macro_file():
             return None
-        path = self.studio.file_path
+        path = self.designer.file_path
         try:
-            self.studio._ensure_backup_before_write(path)
+            self.designer._ensure_backup_before_write(path)
         except Exception as exc:
             messagebox.showerror("Cannot Write File", str(exc), parent=self.winfo_toplevel())
             return None
@@ -792,10 +792,10 @@ class VbaEventPane(ttk.Frame):
         self._snapshot = res.snapshot
         self._snapshot_file = os.path.normcase(os.path.abspath(res.snapshot.file_path))
         self.recompute_analysis()
-        self.studio.refresh_tree_events()
+        self.designer.refresh_tree_events()
         msg = (
             f"Updated signature for '{res.module_name}.{res.procedure_name}' directly in file"
             if res.saved_to_disk
             else f"'{res.module_name}.{res.procedure_name}' was already compatible"
         )
-        self.studio.set_status(msg, ok=True)
+        self.designer.set_status(msg, ok=True)

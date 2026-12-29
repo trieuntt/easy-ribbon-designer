@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from ribbon_studio.core.vba_com import (
+from easy_ribbon_designer.core.vba_com import (
     UnsupportedOfficeFormatError,
     VbaComError,
     VbaModuleInfo,
@@ -27,9 +27,9 @@ from ribbon_studio.core.vba_com import (
     sync_vba_callbacks_com,
     update_vba_procedure_signature_com,
 )
-from ribbon_studio.models import RibbonNode
-from ribbon_studio.ui import RibbonDesignerStudio
-from ribbon_studio.ui.vba_event_pane import VbaEventPane, event_tree_tag
+from easy_ribbon_designer.models import RibbonNode
+from easy_ribbon_designer.ui import EasyRibbonDesigner
+from easy_ribbon_designer.ui.vba_event_pane import VbaEventPane, event_tree_tag
 
 
 def _make_dummy_xlsm(path: str) -> None:
@@ -433,7 +433,7 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
         self.assertEqual(event_tree_tag(node, "onAction", "RunExample"), "event_link")
 
     def setUp(self) -> None:
-        self.app = RibbonDesignerStudio()
+        self.app = EasyRibbonDesigner()
         self.app.withdraw()
         self.app.update_idletasks()
 
@@ -498,7 +498,7 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
             self.assertIn("IRibbonControl", pane.txt_preview.get("1.0", "end-1c"))
             result = mock.Mock(snapshot=snap, module_name="modClear",
                                procedure_name="ClearTable", saved_to_disk=True)
-            with mock.patch("ribbon_studio.ui.vba_event_pane.update_vba_procedure_signature_com",
+            with mock.patch("easy_ribbon_designer.ui.vba_event_pane.update_vba_procedure_signature_com",
                             return_value=result) as update, mock.patch.object(
                 pane, "_run_com_task", side_effect=lambda _msg, fn, cb: cb(fn())
             ):
@@ -608,8 +608,8 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
 
     def test_auto_scan_preference_is_saved(self) -> None:
         self.app.auto_scan_vba.set(True)
-        with mock.patch("ribbon_studio.ui.main_window.load_user_settings", return_value={"other": 1}), \
-             mock.patch("ribbon_studio.ui.main_window.save_user_settings") as save:
+        with mock.patch("easy_ribbon_designer.ui.main_window.load_user_settings", return_value={"other": 1}), \
+             mock.patch("easy_ribbon_designer.ui.main_window.save_user_settings") as save:
             self.app._save_auto_scan_preference()
         save.assert_called_once_with({"other": 1, "auto_scan_vba": True})
 
@@ -660,16 +660,16 @@ class TestSingleUiVbaEventPane(unittest.TestCase):
         self.assertIs(self.app.selected_node, second)
 
     def test_main_window_survives_when_optional_vba_event_pane_disabled(self) -> None:
-        with mock.patch("ribbon_studio.ui.main_window.VbaEventPane", None), mock.patch(
-            "ribbon_studio.ui.main_window._allowed_events_for_node", None
-        ), mock.patch("ribbon_studio.ui.main_window._list_node_events", None):
-            studio = RibbonDesignerStudio()
-            studio.withdraw()
+        with mock.patch("easy_ribbon_designer.ui.main_window.VbaEventPane", None), mock.patch(
+            "easy_ribbon_designer.ui.main_window._allowed_events_for_node", None
+        ), mock.patch("easy_ribbon_designer.ui.main_window._list_node_events", None):
+            designer = EasyRibbonDesigner()
+            designer.withdraw()
             try:
-                self.assertIsNone(studio.vba_event_pane)
-                studio.on_scan_vba_com()
+                self.assertIsNone(designer.vba_event_pane)
+                designer.on_scan_vba_com()
             finally:
-                studio.destroy()
+                designer.destroy()
 
 
 if __name__ == "__main__":

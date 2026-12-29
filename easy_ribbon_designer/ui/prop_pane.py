@@ -85,9 +85,9 @@ _COMMON_ICONS_LOWER = tuple((ic, ic.lower()) for ic in COMMON_ICONS)
 class PropPane(ttk.Frame):
     """Right-hand native ttk inspector bound to the currently selected tree node."""
 
-    def __init__(self, master: tk.Misc, studio) -> None:
+    def __init__(self, master: tk.Misc, designer) -> None:
         super().__init__(master, padding=(4, 6, 6, 6))
-        self.studio = studio
+        self.designer = designer
         self._node: RibbonNode | None = None
         self._pending_commits: list[Callable[[], None]] = []
         self._vars: list[tk.Variable] = []
@@ -207,9 +207,9 @@ class PropPane(ttk.Frame):
                 pass
 
     def refresh(self, node: RibbonNode | None = None) -> None:
-        target = node if node is not None else self.studio.selected_node
+        target = node if node is not None else self.designer.selected_node
         if target is None:
-            target = self.studio.ribbon_model
+            target = self.designer.ribbon_model
 
         self._loading = True
         self._node = target
@@ -238,7 +238,7 @@ class PropPane(ttk.Frame):
     def update_header(self, node: RibbonNode) -> None:
         if node.node_type == "root":
             self.lbl_title.configure(text="Ribbon Document")
-            self.lbl_type.configure(text=self.studio.xml_part_label)
+            self.lbl_type.configure(text=self.designer.xml_part_label)
             return
 
         self.lbl_title.configure(text=node.display_path())
@@ -328,7 +328,7 @@ class PropPane(ttk.Frame):
     def _render_root(self, node: RibbonNode) -> None:
         r = 0
         # Schema selector
-        cur_ns = self.studio.xml_namespace
+        cur_ns = self.designer.xml_namespace
         cur_label = next((lbl for lbl, ns in _SCHEMA_CHOICES if ns == cur_ns), _SCHEMA_CHOICES[0][0])
         ns_by_label = {lbl: ns for lbl, ns in _SCHEMA_CHOICES}
 
@@ -337,7 +337,7 @@ class PropPane(ttk.Frame):
             "XML Schema",
             cur_label,
             [lbl for lbl, _ in _SCHEMA_CHOICES],
-            lambda lbl: self.studio.set_xml_namespace(ns_by_label[lbl]),
+            lambda lbl: self.designer.set_xml_namespace(ns_by_label[lbl]),
             readonly=True,
         )
         r += 1
@@ -354,7 +354,7 @@ class PropPane(ttk.Frame):
             self.form,
             text="startFromScratch (hide default Office tabs)",
             variable=sfs_var,
-            command=lambda: self.studio.apply_start_from_scratch(sfs_var.get()),
+            command=lambda: self.designer.apply_start_from_scratch(sfs_var.get()),
         ).grid(row=r, column=1, sticky="w", pady=4)
         r += 1
 
@@ -362,21 +362,21 @@ class PropPane(ttk.Frame):
         r += 1
 
         # Document metadata summary
-        file_text = self.studio.file_path or "(No Office file opened yet — use File ▸ Open)"
-        self._add_info_row(r, "Document", os.path.basename(file_text) if self.studio.file_path else file_text)
+        file_text = self.designer.file_path or "(No Office file opened yet — use File ▸ Open)"
+        self._add_info_row(r, "Document", os.path.basename(file_text) if self.designer.file_path else file_text)
         r += 1
-        if self.studio.file_path:
-            self._add_info_row(r, "Folder", os.path.dirname(self.studio.file_path))
+        if self.designer.file_path:
+            self._add_info_row(r, "Folder", os.path.dirname(self.designer.file_path))
             r += 1
-            host = (self.studio.detected_host or "office").capitalize()
-            if self.studio.is_macro_enabled is True:
+            host = (self.designer.detected_host or "office").capitalize()
+            if self.designer.is_macro_enabled is True:
                 host = f"{host} (Macro-enabled)"
-            elif self.studio.is_macro_enabled is False:
+            elif self.designer.is_macro_enabled is False:
                 host = f"{host} (Macro-free — VBA macros will not run)"
             self._add_info_row(r, "Host App", host)
             r += 1
 
-        self._add_info_row(r, "Custom PNGs", f"{len(self.studio.custom_icons)} embedded")
+        self._add_info_row(r, "Custom PNGs", f"{len(self.designer.custom_icons)} embedded")
         r += 1
 
         preserved = node.active_preserved_tags()
@@ -420,7 +420,7 @@ class PropPane(ttk.Frame):
                 r,
                 "Label",
                 node.label,
-                lambda v, n=node: self.studio.apply_node_label(n, v),
+                lambda v, n=node: self.designer.apply_node_label(n, v),
             )
             r += 1
         elif ntype == "menuSeparator":
@@ -428,7 +428,7 @@ class PropPane(ttk.Frame):
                 r,
                 "Title",
                 node.attributes.get("title", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "title", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "title", v),
             )
             r += 1
 
@@ -442,7 +442,7 @@ class PropPane(ttk.Frame):
                 r,
                 "Control ID",
                 node.node_id,
-                lambda v, n=node: self.studio.apply_node_id(n, v),
+                lambda v, n=node: self.designer.apply_node_id(n, v),
                 extra_btn=("Auto", lambda n=node: self._auto_derive_id(n)),
             )
             r += 1
@@ -454,7 +454,7 @@ class PropPane(ttk.Frame):
                 "Box Style",
                 node.attributes.get("boxStyle", "horizontal"),
                 _BOX_STYLES,
-                lambda v, n=node: self.studio.apply_node_attr(n, "boxStyle", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "boxStyle", v),
                 readonly=True,
             )
             r += 1
@@ -466,7 +466,7 @@ class PropPane(ttk.Frame):
         if ntype in _DISPLAY_FLAG_TYPES:
             self._add_combo_row(
                 r, "Show Label", node.attributes.get("showLabel", ""), _BOOL_OPT,
-                lambda v, n=node: self.studio.apply_node_attr(n, "showLabel", v), readonly=True,
+                lambda v, n=node: self.designer.apply_node_attr(n, "showLabel", v), readonly=True,
             )
             r += 1
 
@@ -485,14 +485,14 @@ class PropPane(ttk.Frame):
                     text=lbl,
                     value=val,
                     variable=size_var,
-                    command=lambda v=val, n=node: self.studio.apply_node_attr(n, "size", v),
+                    command=lambda v=val, n=node: self.designer.apply_node_attr(n, "size", v),
                 ).pack(side="left", padx=(0, 12))
             r += 1
 
         if ntype in _SIZESTRING_TYPES:
             self._add_entry_row(
                 r, "Size String", node.attributes.get("sizeString", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "sizeString", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "sizeString", v),
             )
             r += 1
 
@@ -504,7 +504,7 @@ class PropPane(ttk.Frame):
                 "Icon (imageMso)",
                 cur_mso,
                 _COMMON_ICONS_VALUES,
-                lambda v, n=node: self.studio.apply_node_icon_mso(n, v),
+                lambda v, n=node: self.designer.apply_node_icon_mso(n, v),
             )
             # Lightweight live filter when typing in imageMso combobox
             last_typed = {"q": cur_mso.strip().lower()}
@@ -537,8 +537,8 @@ class PropPane(ttk.Frame):
             png_box.grid(row=r, column=1, sticky="ew", pady=3)
 
             cur_img = node.attributes.get("image", "")
-            if cur_img and cur_img in self.studio.custom_icons:
-                raw = self.studio.custom_icons[cur_img]
+            if cur_img and cur_img in self.designer.custom_icons:
+                raw = self.designer.custom_icons[cur_img]
                 self._try_show_png_thumb(png_box, raw)
                 info = f"{cur_img} ({len(raw) // 1024 or 1} KB)"
                 ttk.Label(png_box, text=info).pack(side="left", padx=(0, 6))
@@ -556,7 +556,7 @@ class PropPane(ttk.Frame):
                 png_box,
                 text="Pick...",
                 width=7,
-                state="normal" if self.studio.custom_icons else "disabled",
+                state="normal" if self.designer.custom_icons else "disabled",
                 command=lambda n=node: self._pick_existing_png(n),
             ).pack(side="left", padx=(0, 3) if cur_img else (0, 0))
             if cur_img:
@@ -564,14 +564,14 @@ class PropPane(ttk.Frame):
                     png_box,
                     text="Clear",
                     width=6,
-                    command=lambda n=node: self.studio.clear_node_icon(n),
+                    command=lambda n=node: self.designer.clear_node_icon(n),
                 ).pack(side="left")
             r += 1
 
         if ntype in _DISPLAY_FLAG_TYPES:
             self._add_combo_row(
                 r, "Show Image", node.attributes.get("showImage", ""), _BOOL_OPT,
-                lambda v, n=node: self.studio.apply_node_attr(n, "showImage", v), readonly=True,
+                lambda v, n=node: self.designer.apply_node_attr(n, "showImage", v), readonly=True,
             )
             r += 1
 
@@ -579,7 +579,7 @@ class PropPane(ttk.Frame):
         if ntype not in _NO_KEYTIP_TYPES and ntype not in ("tab", "group", "splitButton") and not is_split_menu:
             self._add_entry_row(
                 r, "ScreenTip", node.attributes.get("screentip", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "screentip", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "screentip", v),
             )
             r += 1
 
@@ -588,14 +588,14 @@ class PropPane(ttk.Frame):
                 r,
                 "Tooltip",
                 node.attributes.get("supertip", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "supertip", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "supertip", v),
             )
             r += 1
 
         if ntype not in _NO_KEYTIP_TYPES and not is_split_menu:
             self._add_entry_row(
                 r, "KeyTip", node.attributes.get("keytip", ""),
-                lambda v, n=node: self.studio.apply_node_attr(n, "keytip", v),
+                lambda v, n=node: self.designer.apply_node_attr(n, "keytip", v),
             )
             r += 1
 
@@ -633,7 +633,7 @@ class PropPane(ttk.Frame):
             key = "insertAfterMso" if chosen == "After" else (
                 "insertBeforeMso" if chosen == "Before" else None
             )
-            self.studio.apply_node_position(node, key, value)
+            self.designer.apply_node_position(node, key, value)
 
         def change_mode(_event=None) -> None:
             if mode_var.get() == "Default":
@@ -700,26 +700,26 @@ class PropPane(ttk.Frame):
 
         def add_item() -> None:
             self.flush()
-            lbl = self.studio.ask_text("Add Item", "Item label:")
+            lbl = self.designer.ask_text("Add Item", "Item label:")
             if lbl and lbl.strip():
-                self.studio.add_dropdown_item(node, lbl.strip())
+                self.designer.add_dropdown_item(node, lbl.strip())
 
         def rename_item() -> None:
             it = selected_item()
             if it is None:
                 return
             self.flush()
-            lbl = self.studio.ask_text(
+            lbl = self.designer.ask_text(
                 "Rename Item", "New item label:", initialvalue=it.label
             )
             if lbl is not None and lbl.strip():
-                self.studio.apply_node_label(it, lbl.strip())
+                self.designer.apply_node_label(it, lbl.strip())
                 self.refresh(node)
 
         def delete_item() -> None:
             it = selected_item()
             if it is not None:
-                self.studio.delete_specific_node(it, keep_selected=node)
+                self.designer.delete_specific_node(it, keep_selected=node)
 
         btn_add = ttk.Button(btns, text="+ Add", width=7, command=add_item)
         btn_add.pack(fill="x", pady=(0, 2))
@@ -745,7 +745,7 @@ class PropPane(ttk.Frame):
     # ------------------------------------------------------------------ actions
     def _auto_derive_id(self, node: RibbonNode) -> None:
         self.flush()
-        used = self.studio.collect_all_ids(exclude=node)
+        used = self.designer.collect_all_ids(exclude=node)
         source = node.label
         if not source:
             if node.node_type == "menuSeparator":
@@ -756,7 +756,7 @@ class PropPane(ttk.Frame):
                 source = next((ch.label for ch in node.parent.children if ch.label), "")
         new_id = derive_node_id(node.node_type, source or node.node_id, used)
         if new_id and new_id != node.node_id:
-            self.studio.apply_node_id(node, new_id, refresh_inspector=True)
+            self.designer.apply_node_id(node, new_id, refresh_inspector=True)
 
     def _browse_png(self, node: RibbonNode) -> None:
         self.flush()
@@ -781,20 +781,20 @@ class PropPane(ttk.Frame):
         base_id = safe_xml_id(stem, prefix="ico_")
         icon_id = base_id
         suffix = 2
-        while icon_id in self.studio.custom_icons and self.studio.custom_icons[icon_id] != data:
+        while icon_id in self.designer.custom_icons and self.designer.custom_icons[icon_id] != data:
             icon_id = f"{base_id}_{suffix}"
             suffix += 1
-        self.studio.attach_custom_png(node, icon_id, data)
+        self.designer.attach_custom_png(node, icon_id, data)
 
     def _pick_existing_png(self, node: RibbonNode) -> None:
         self.flush()
-        keys = sorted(self.studio.custom_icons.keys())
+        keys = sorted(self.designer.custom_icons.keys())
         if not keys:
             return
         cur_img = node.attributes.get("image", "")
         initial_index = keys.index(cur_img) if cur_img in keys else 0
-        labels = [f"{k} ({max(1, len(self.studio.custom_icons[k]) // 1024)} KB)" for k in keys]
-        idx = self.studio.ask_choice(
+        labels = [f"{k} ({max(1, len(self.designer.custom_icons[k]) // 1024)} KB)" for k in keys]
+        idx = self.designer.ask_choice(
             "Select Embedded PNG",
             "Choose an embedded custom PNG icon:",
             labels,
@@ -806,9 +806,9 @@ class PropPane(ttk.Frame):
         icon_id = keys[idx]
         if node.attributes.get("image") == icon_id and "imageMso" not in node.attributes:
             return
-        data = self.studio.custom_icons[icon_id]
+        data = self.designer.custom_icons[icon_id]
         if self._confirm_png(node, data):
-            self.studio.attach_custom_png(node, icon_id, data)
+            self.designer.attach_custom_png(node, icon_id, data)
 
     def _confirm_png(self, node: RibbonNode, data: bytes) -> bool:
         try:
@@ -859,7 +859,7 @@ class PropPane(ttk.Frame):
             ttk.Label(parent, image=self._png_preview_photo).pack(side="left", padx=(0, 6))
 
     def _builtin_tab_ids(self) -> list[str]:
-        if self.studio.detected_host in (None, "excel"):
+        if self.designer.detected_host in (None, "excel"):
             return [t[0] for t in EXCEL_BUILTIN_RIBBON]
         return [t[0] for t in COMMON_BUILTIN_TABS]
 

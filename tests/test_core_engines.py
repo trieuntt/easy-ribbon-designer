@@ -4,7 +4,7 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from ribbon_studio.constants import (
+from easy_ribbon_designer.constants import (
     CUSTOM_UI_07_PATH,
     CUSTOM_UI_14_PATH,
     OFFICE_2007_EXTENSIBILITY_REL_TYPE,
@@ -12,8 +12,8 @@ from ribbon_studio.constants import (
     OFFICE_2010_NS,
     STARTER_TEMPLATES,
 )
-from ribbon_studio import core as studio_core
-from ribbon_studio.core import (
+from easy_ribbon_designer import core as designer_core
+from easy_ribbon_designer.core import (
     clean_office_package,
     detect_office_host,
     extract_dynamic_callbacks,
@@ -30,7 +30,7 @@ from ribbon_studio.core import (
     validate_ribbon_xml,
     xml_to_model,
 )
-from ribbon_studio.models import RibbonNode
+from easy_ribbon_designer.models import RibbonNode
 from tests import create_default_ribbon_model
 
 
@@ -173,9 +173,9 @@ class TestXmlEngineAndValidator(unittest.TestCase):
         self.assertEqual(issues, [])
 
     def test_find_validation_error_lines_removed(self) -> None:
-        self.assertFalse(hasattr(studio_core, "find_validation_error_lines"))
-        self.assertFalse(hasattr(studio_core, "atomic_copy_file"))
-        self.assertFalse(hasattr(studio_core, "CallbackBinding"))
+        self.assertFalse(hasattr(designer_core, "find_validation_error_lines"))
+        self.assertFalse(hasattr(designer_core, "atomic_copy_file"))
+        self.assertFalse(hasattr(designer_core, "CallbackBinding"))
 
     def test_empty_tabs_omitted_and_non_tab_xml_roundtrips(self) -> None:
         # startFromScratch-only ribbon must not emit schema-invalid <tabs/>

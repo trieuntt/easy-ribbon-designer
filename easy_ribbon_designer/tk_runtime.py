@@ -26,7 +26,7 @@ def prepare_tk_runtime() -> None:
         tk_zip = tcl_dir / tcl_zip.name.replace("libtcl", "libtk", 1)
         if not tk_zip.is_file():
             continue
-        runtime = tempfile.TemporaryDirectory(prefix="ribbon-studio-tk-")
+        runtime = tempfile.TemporaryDirectory(prefix="easy-ribbon-designer-tk-")
         try:
             for archive_path in (tcl_zip, tk_zip):
                 with zipfile.ZipFile(archive_path) as archive:

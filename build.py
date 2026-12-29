@@ -1,7 +1,7 @@
 """
 build.py
 ────────
-Script biên dịch Office Ribbon Studio sang EXE nguyên bản bằng Nuitka,
+Script biên dịch Easy Ribbon Designer sang EXE nguyên bản bằng Nuitka,
 hiển thị chi tiết từng giai đoạn (thời gian, milestone Nuitka, dung lượng và SHA-256).
 Được gọi từ build_exe.bat hoặc chạy trực tiếp: python build.py
 """
@@ -25,12 +25,12 @@ APP_PY = BASE_DIR / "app.py"
 DIST_DIR = BASE_DIR / "dist"
 MAKE_ICON_PY = BASE_DIR / "make_icon.py"
 LOG_FILE = BASE_DIR / "build.log"
-BUILD_WORK_DIR = Path(tempfile.gettempdir()) / "OfficeRibbonStudio_nuitka_build"
+BUILD_WORK_DIR = Path(tempfile.gettempdir()) / "EasyRibbonDesigner_nuitka_build"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from ribbon_studio.config import __app_name__, __description__, __version__
+from easy_ribbon_designer.config import __app_name__, __description__, __version__
 from project_dependencies import ensure_packages
 
 
@@ -140,7 +140,7 @@ def _check_target_writable(target_exe: Path) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build Office Ribbon Studio EXE with Nuitka.")
+    parser = argparse.ArgumentParser(description="Build Easy Ribbon Designer EXE with Nuitka.")
     parser.add_argument(
         "--check",
         action="store_true",
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
 
     total_start = time.monotonic()
     ver_quad = _file_version_quad(__version__)
-    target_exe = DIST_DIR / "OfficeRibbonStudio.exe"
+    target_exe = DIST_DIR / "EasyRibbonDesigner.exe"
 
     if args.check:
         # --check mode: dry-run preflight without clobbering build.log or dist/
@@ -193,8 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         if not APP_PY.exists():
             log(f"    [!] Khong tim thay file khoi dong: {APP_PY}")
             return 1
-        if not (BASE_DIR / "ribbon_studio" / "__init__.py").exists():
-            log("    [!] Khong tim thay package ribbon_studio/")
+        if not (BASE_DIR / "easy_ribbon_designer" / "__init__.py").exists():
+            log("    [!] Khong tim thay package easy_ribbon_designer/")
             return 1
 
         # A check must remain read-only. Normal builds install missing tools.
@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if not _check_target_writable(target_exe):
             log(f"    [!] File dich dang bi khoa (co the dang mo): {target_exe}")
-            log("    [!] Vui long dong OfficeRibbonStudio.exe truoc khi build lai.")
+            log("    [!] Vui long dong EasyRibbonDesigner.exe truoc khi build lai.")
             return 1
         log(f"    [+] Hoan tat kiem tra moi truong ({_fmt_dur(time.monotonic() - t0)})")
 
@@ -267,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             "--windows-console-mode=disable",
             f"--windows-icon-from-ico={ICON_ICO}",
             f"--include-data-dir={ASSETS_DIR}=assets",
-            "--include-package=ribbon_studio",
+            "--include-package=easy_ribbon_designer",
             "--enable-plugin=tk-inter",
             "--nofollow-import-to=PIL",
             "--nofollow-import-to=PyQt5",
@@ -280,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             f"--product-version={ver_quad}",
             f"--file-description={__description__}",
             f"--output-dir={BUILD_WORK_DIR}",
-            "--output-filename=OfficeRibbonStudio.exe",
+            "--output-filename=EasyRibbonDesigner.exe",
         ]
         if sys.platform == "win32":
             cmd.extend([
@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         BUILD_WORK_DIR.mkdir(parents=True, exist_ok=True)
         for sub in ("app.build", "app.dist", "app.onefile-build"):
             _remove_tree_safe(BUILD_WORK_DIR / sub)
-        temp_exe = BUILD_WORK_DIR / "OfficeRibbonStudio.exe"
+        temp_exe = BUILD_WORK_DIR / "EasyRibbonDesigner.exe"
         if temp_exe.exists():
             try:
                 temp_exe.unlink()

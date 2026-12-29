@@ -4,7 +4,7 @@ verifying RibbonX callback signatures, updating signatures in place, and inserti
 missing callback stubs directly into a macro-enabled Office file.
 
 This module is intentionally self-contained and lazy-imports `pywin32` (`win32com`,
-`pythoncom`) so the core Ribbon Studio stays 100% stdlib and works cleanly if this
+`pythoncom`) so the core Easy Ribbon Designer stays 100% stdlib and works cleanly if this
 module or `pywin32` is absent.
 """
 

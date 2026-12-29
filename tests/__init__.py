@@ -1,4 +1,4 @@
-"""Test suite package for Office Ribbon Studio (Tree-First Lite)."""
+"""Test suite package for Easy Ribbon Designer (Tree-First Lite)."""
 
 import atexit
 import os
@@ -10,10 +10,10 @@ PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from ribbon_studio import config as _config  # noqa: E402
-from ribbon_studio.models import RibbonNode  # noqa: E402
+from easy_ribbon_designer import config as _config  # noqa: E402
+from easy_ribbon_designer.models import RibbonNode  # noqa: E402
 
-# Isolate test runs from the user's real %LOCALAPPDATA%/OfficeRibbonStudio data
+# Isolate test runs from the user's real %LOCALAPPDATA%/EasyRibbonDesigner data
 _TEST_APPDATA = tempfile.TemporaryDirectory(prefix="erd_test_appdata_")
 atexit.register(_TEST_APPDATA.cleanup)
 _config._SETTINGS_PATH_OVERRIDE = os.path.join(_TEST_APPDATA.name, "settings.json")

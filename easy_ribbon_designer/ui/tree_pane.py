@@ -44,13 +44,13 @@ class TreePane(ttk.Frame):
     def __init__(
         self,
         master: tk.Misc,
-        studio,
+        designer,
         *,
         on_select: Callable[[RibbonNode | None], None],
         on_select_event: Callable[[RibbonNode, str], None] | None = None,
     ) -> None:
         super().__init__(master, padding=(6, 6, 4, 6))
-        self.studio = studio
+        self.designer = designer
         self._on_select = on_select
         self._on_select_event = on_select_event
 
@@ -137,9 +137,9 @@ class TreePane(ttk.Frame):
         self._bottom_bar = bar
         bar.pack(side="bottom", fill="x", pady=(4, 0))
 
-        ttk.Button(bar, text="+ Tab", width=6, command=self.studio.on_add_tab).pack(side="left", padx=(0, 2))
-        ttk.Button(bar, text="+ Group", width=8, command=self.studio.on_add_group).pack(side="left", padx=(0, 2))
-        ttk.Button(bar, text="+ Button", width=8, command=self.studio.on_add_button).pack(side="left", padx=(0, 2))
+        ttk.Button(bar, text="+ Tab", width=6, command=self.designer.on_add_tab).pack(side="left", padx=(0, 2))
+        ttk.Button(bar, text="+ Group", width=8, command=self.designer.on_add_group).pack(side="left", padx=(0, 2))
+        ttk.Button(bar, text="+ Button", width=8, command=self.designer.on_add_button).pack(side="left", padx=(0, 2))
 
         self.btn_more = ttk.Button(bar, text="+ More ▴", width=8, command=self._open_more_menu)
         self.btn_more.pack(side="left")
@@ -147,27 +147,27 @@ class TreePane(ttk.Frame):
         # Pack right-side buttons inside a sub-frame left-to-right so visual & Tab order match (↑ -> ↓ -> Del)
         right_btns = ttk.Frame(bar)
         right_btns.pack(side="right")
-        self.btn_move_up = ttk.Button(right_btns, text="↑", width=2, command=self.studio.on_move_up)
+        self.btn_move_up = ttk.Button(right_btns, text="↑", width=2, command=self.designer.on_move_up)
         self.btn_move_up.pack(side="left", padx=(0, 2))
-        self.btn_move_down = ttk.Button(right_btns, text="↓", width=2, command=self.studio.on_move_down)
+        self.btn_move_down = ttk.Button(right_btns, text="↓", width=2, command=self.designer.on_move_down)
         self.btn_move_down.pack(side="left", padx=(0, 2))
-        self.btn_delete = ttk.Button(right_btns, text="Del", width=4, command=self.studio.on_delete_node)
+        self.btn_delete = ttk.Button(right_btns, text="Del", width=4, command=self.designer.on_delete_node)
         self.btn_delete.pack(side="left")
 
         self._more_menu = Popup(self)
         for label, ctype in _MORE_CONTROLS:
             self._more_menu.add_command(
                 label=label, icon=ctype,
-                command=lambda t=ctype: self.studio.on_add_control(t),
+                command=lambda t=ctype: self.designer.on_add_control(t),
             )
         self._more_menu.add_separator()
         self._more_menu.add_command(
             icon="builtin", label="Built-in Tab (idMso)...",
-            command=self.studio.on_add_builtin_tab,
+            command=self.designer.on_add_builtin_tab,
         )
         self._more_menu.add_command(
             icon="item", label="Item (for DropDown)",
-            command=lambda: self.studio.on_add_control("item"),
+            command=lambda: self.designer.on_add_control("item"),
         )
         self._more_events = None
 
@@ -290,8 +290,8 @@ class TreePane(ttk.Frame):
             pinned.remove(attr_name)
             if not pinned:
                 self._pinned_events.pop(id(node), None)
-        if hasattr(self.studio, "apply_callback_binding"):
-            self.studio.apply_callback_binding(
+        if hasattr(self.designer, "apply_callback_binding"):
+            self.designer.apply_callback_binding(
                 node, attr_name, "", keep_event_selection=False, refresh_inspector=True
             )
         self.refresh(select_node=node)
@@ -299,16 +299,16 @@ class TreePane(ttk.Frame):
 
     def refresh_event_rows(self) -> None:
         """Update labels and status tags of all displayed virtual Event rows in-place."""
-        if not hasattr(self.studio, "format_event_row"):
+        if not hasattr(self.designer, "format_event_row"):
             return
         for iid, (node, attr_name) in list(self._iid_to_event.items()):
             if not self.tree.exists(iid):
                 continue
-            macro = self.studio.get_node_event_macro(node, attr_name)
+            macro = self.designer.get_node_event_macro(node, attr_name)
             self.tree.item(
                 iid,
-                text=self.studio.format_event_row(node, attr_name, macro),
-                tags=(self.studio.event_row_tag(node, attr_name, macro),),
+                text=self.designer.format_event_row(node, attr_name, macro),
+                tags=(self.designer.event_row_tag(node, attr_name, macro),),
             )
 
     def _matches_filter(self, node: RibbonNode, query: str) -> bool:
@@ -319,8 +319,8 @@ class TreePane(ttk.Frame):
         macro = node.tree_macro()
         if macro and query in macro.lower():
             return True
-        if hasattr(self.studio, "list_node_events"):
-            for attr_name, ev_macro in self.studio.list_node_events(
+        if hasattr(self.designer, "list_node_events"):
+            for attr_name, ev_macro in self.designer.list_node_events(
                 node, self._pinned_events.get(id(node), ())
             ):
                 if query in attr_name.lower() or (ev_macro and query in ev_macro.lower()):
@@ -364,8 +364,8 @@ class TreePane(ttk.Frame):
             new_path = self._node_path_key(node)
             if self._iid_to_path.get(iid) != new_path:
                 self._update_subtree_paths(node, new_path)
-            if hasattr(self.studio, "list_node_events"):
-                desired = self.studio.list_node_events(
+            if hasattr(self.designer, "list_node_events"):
+                desired = self.designer.list_node_events(
                     node, self._pinned_events.get(id(node), ())
                 )
                 current_ev_attrs = [
@@ -376,18 +376,18 @@ class TreePane(ttk.Frame):
                 ]
                 if [a for a, _m in desired] != current_ev_attrs:
                     self.refresh(
-                        select_node=self.studio.selected_node,
-                        select_event=getattr(self.studio, "selected_event", None),
+                        select_node=self.designer.selected_node,
+                        select_event=getattr(self.designer, "selected_event", None),
                     )
                 else:
                     for ch_iid in self.tree.get_children(iid):
                         if ch_iid in self._iid_to_event:
                             ev_node, ev_attr = self._iid_to_event[ch_iid]
-                            macro = self.studio.get_node_event_macro(ev_node, ev_attr)
+                            macro = self.designer.get_node_event_macro(ev_node, ev_attr)
                             self.tree.item(
                                 ch_iid,
-                                text=self.studio.format_event_row(ev_node, ev_attr, macro),
-                                tags=(self.studio.event_row_tag(ev_node, ev_attr, macro),),
+                                text=self.designer.format_event_row(ev_node, ev_attr, macro),
+                                tags=(self.designer.event_row_tag(ev_node, ev_attr, macro),),
                             )
 
     def refresh(
@@ -395,18 +395,18 @@ class TreePane(ttk.Frame):
         select_node: RibbonNode | None = None,
         select_event: tuple[RibbonNode, str] | None = None,
     ) -> None:
-        """Rebuild Treeview rows from `studio.ribbon_model` while preserving open state & selection."""
-        target = select_node if select_node is not None else self.studio.selected_node
+        """Rebuild Treeview rows from `designer.ribbon_model` while preserving open state & selection."""
+        target = select_node if select_node is not None else self.designer.selected_node
         target_ev = select_event
         if target_ev is None and select_node is None:
-            target_ev = getattr(self.studio, "selected_event", None)
+            target_ev = getattr(self.designer, "selected_event", None)
         query = self.filter_var.get().strip().lower()
 
         if query:
             if self._pre_filter_open_state is None:
                 self._pre_filter_open_state = self._snapshot_open_state()
             open_state: dict[tuple[tuple[str, str], ...], bool] = {}
-            matching_ids: set[int] | None = self._collect_matching_ids(self.studio.ribbon_model, query)
+            matching_ids: set[int] | None = self._collect_matching_ids(self.designer.ribbon_model, query)
         else:
             if self._pre_filter_open_state is not None:
                 open_state = self._pre_filter_open_state
@@ -416,7 +416,7 @@ class TreePane(ttk.Frame):
             matching_ids = None
 
         fallback_to_root = False
-        root = self.studio.ribbon_model
+        root = self.designer.ribbon_model
 
         self._suppress_select = True
         try:
@@ -455,7 +455,7 @@ class TreePane(ttk.Frame):
         finally:
             self._suppress_select = False
 
-        if fallback_to_root and self.studio.selected_node is not root:
+        if fallback_to_root and self.designer.selected_node is not root:
             self._on_select(root)
 
     @staticmethod
@@ -498,14 +498,14 @@ class TreePane(ttk.Frame):
                 iid, child, query, matching_ids, open_state, default_open=True, parent_path=node_path
             )
 
-        if hasattr(self.studio, "list_node_events"):
-            ev_list = self.studio.list_node_events(node, self._pinned_events.get(id(node), ()))
+        if hasattr(self.designer, "list_node_events"):
+            ev_list = self.designer.list_node_events(node, self._pinned_events.get(id(node), ()))
             for attr_name, macro_name in ev_list:
                 ev_iid = self.tree.insert(
                     iid,
                     "end",
-                    text=self.studio.format_event_row(node, attr_name, macro_name),
-                    tags=(self.studio.event_row_tag(node, attr_name, macro_name),),
+                    text=self.designer.format_event_row(node, attr_name, macro_name),
+                    tags=(self.designer.event_row_tag(node, attr_name, macro_name),),
                 )
                 self._iid_to_event[ev_iid] = (node, attr_name)
                 self._event_to_iid[(id(node), attr_name)] = ev_iid
@@ -516,7 +516,7 @@ class TreePane(ttk.Frame):
                 self.tree.item(iid, open=True)
 
     def collapse_all(self) -> None:
-        root_iid = self._node_to_iid.get(id(self.studio.ribbon_model))
+        root_iid = self._node_to_iid.get(id(self.designer.ribbon_model))
         for iid in self._iid_to_node:
             if self.tree.exists(iid) and iid != root_iid:
                 self.tree.item(iid, open=False)
@@ -542,15 +542,15 @@ class TreePane(ttk.Frame):
         self._on_select(node)
 
     def _populate_insert_event_menu(self, ev_menu: tk.Menu, node: RibbonNode | None) -> bool:
-        if node is None or not hasattr(self.studio, "allowed_node_events"):
+        if node is None or not hasattr(self.designer, "allowed_node_events"):
             return False
-        events = self.studio.allowed_node_events(node)
+        events = self.designer.allowed_node_events(node)
         if not events:
             return False
         pinned = set(self._pinned_events.get(id(node), ()))
         ev_menu._event_check_vars = []
         for attr in events:
-            macro = self.studio.get_node_event_macro(node, attr)
+            macro = self.designer.get_node_event_macro(node, attr)
             assigned = bool(macro)
             label = f"{attr}  ({macro})" if assigned else (
                 f"{attr}  (unassigned)" if attr in pinned else attr
@@ -576,12 +576,12 @@ class TreePane(ttk.Frame):
         if node and node.node_type not in ("root", "separator", "menuSeparator", "dialogBoxLauncher"):
             # Leaf nodes trigger quick rename on double-click; containers keep native toggle
             if not node.children:
-                self.studio.on_rename_node()
+                self.designer.on_rename_node()
                 return "break"
         return None
 
     def _open_more_menu(self) -> None:
-        item_state = "normal" if self.studio._can_add_item(self.studio.selected_node) else "disabled"
+        item_state = "normal" if self.designer._can_add_item(self.designer.selected_node) else "disabled"
         self._more_menu.entryconfigure("Item (for DropDown)", state=item_state)
 
         if self._more_events is not None:
@@ -590,8 +590,8 @@ class TreePane(ttk.Frame):
             self._more_events.destroy()
             self._more_events = None
 
-        sel_node = self.studio.selected_node
-        if sel_node is not None and hasattr(self.studio, "allowed_node_events"):
+        sel_node = self.designer.selected_node
+        if sel_node is not None and hasattr(self.designer, "allowed_node_events"):
             ev_menu = Popup(self._more_menu)
             if self._populate_insert_event_menu(ev_menu, sel_node):
                 self._more_menu.add_separator()
@@ -637,7 +637,7 @@ class TreePane(ttk.Frame):
         dst_node = self._iid_to_node.get(dst_iid)
         if src_node and dst_node and src_node.parent is not None and src_node.parent is dst_node.parent:
             new_idx = src_node.parent.children.index(dst_node)
-            self.studio.reorder_sibling_node(src_node, new_idx)
+            self.designer.reorder_sibling_node(src_node, new_idx)
 
     # ------------------------------------------------------------------ context menu
     def _show_context_menu(self, event) -> None:
@@ -665,12 +665,12 @@ class TreePane(ttk.Frame):
             self._ctx_menu = menu
             menu.add_command(
                 icon="editBox", label="Control Properties",
-                command=lambda n=ev_node: self.studio.select_control_node(n),
+                command=lambda n=ev_node: self.designer.select_control_node(n),
             )
-            if hasattr(self.studio, "get_node_event_macro") and self.studio.get_node_event_macro(ev_node, attr_name):
+            if hasattr(self.designer, "get_node_event_macro") and self.designer.get_node_event_macro(ev_node, attr_name):
                 menu.add_command(
                     icon="copy", label="Copy VBA Stub",
-                    command=lambda n=ev_node, a=attr_name: self.studio.copy_event_vba_stub(n, a),
+                    command=lambda n=ev_node, a=attr_name: self.designer.copy_event_vba_stub(n, a),
                 )
             menu.add_separator()
             menu.add_command(
@@ -683,7 +683,7 @@ class TreePane(ttk.Frame):
 
         node = self._iid_to_node.get(iid) if iid else None
         if iid and self.tree.exists(iid) and node is not None:
-            if node is not self.studio.selected_node or getattr(self.studio, "selected_event", None) is not None:
+            if node is not self.designer.selected_node or getattr(self.designer, "selected_event", None) is not None:
                 self._suppress_select = True
                 try:
                     self._ignore_select_iid = iid
@@ -693,7 +693,7 @@ class TreePane(ttk.Frame):
                     self._suppress_select = False
                 self._on_select(node)
         else:
-            node = self.studio.selected_node
+            node = self.designer.selected_node
         if node is None:
             return
 
@@ -707,8 +707,8 @@ class TreePane(ttk.Frame):
         ntype = node.node_type
 
         if ntype == "root":
-            menu.add_command(icon="tab", label="+ Add Tab", command=self.studio.on_add_tab)
-            menu.add_command(icon="builtin", label="+ Add Built-in Tab...", command=self.studio.on_add_builtin_tab)
+            menu.add_command(icon="tab", label="+ Add Tab", command=self.designer.on_add_tab)
+            menu.add_command(icon="builtin", label="+ Add Built-in Tab...", command=self.designer.on_add_builtin_tab)
             menu.add_separator()
             ev_menu = Popup(menu)
             if self._populate_insert_event_menu(ev_menu, node):
@@ -717,31 +717,31 @@ class TreePane(ttk.Frame):
             tpl_menu = Popup(menu)
             tpl_menu.add_command(
                 icon="tab", label="Basic & Medium",
-                command=lambda: self.studio.on_apply_template("basic_medium"),
+                command=lambda: self.designer.on_apply_template("basic_medium"),
             )
             tpl_menu.add_command(
                 icon="group", label="Advanced (All Controls)",
-                command=lambda: self.studio.on_apply_template("advanced_all"),
+                command=lambda: self.designer.on_apply_template("advanced_all"),
             )
             menu.add_cascade(icon="tab", label="Load Starter Template", menu=tpl_menu)
         else:
             if ntype == "tab":
-                menu.add_command(icon="group", label="+ Add Group", command=self.studio.on_add_group)
+                menu.add_command(icon="group", label="+ Add Group", command=self.designer.on_add_group)
                 menu.add_separator()
             elif ntype in ("group", "menu", "splitButton", "box", "buttonGroup"):
-                menu.add_command(icon="button", label="+ Add Button", command=self.studio.on_add_button)
+                menu.add_command(icon="button", label="+ Add Button", command=self.designer.on_add_button)
                 sub = Popup(menu)
                 for label, ctype in _MORE_CONTROLS:
                     sub.add_command(
                         label=label, icon=ctype,
-                        command=lambda t=ctype: self.studio.on_add_control(t),
+                        command=lambda t=ctype: self.designer.on_add_control(t),
                     )
                 menu.add_cascade(icon="group", label="+ Add Control", menu=sub)
                 menu.add_separator()
             elif ntype in ("dropDown", "comboBox", "gallery"):
                 menu.add_command(
                     icon="item", label="+ Add Item",
-                    command=lambda: self.studio.on_add_control("item"),
+                    command=lambda: self.designer.on_add_control("item"),
                 )
                 menu.add_separator()
 
@@ -751,22 +751,22 @@ class TreePane(ttk.Frame):
                 menu.add_separator()
 
             if ntype not in ("separator", "menuSeparator", "dialogBoxLauncher") and "idMso" not in node.attributes:
-                menu.add_command(label="Rename (F2)", command=self.studio.on_rename_node,
+                menu.add_command(label="Rename (F2)", command=self.designer.on_rename_node,
                                  icon="rename")
             if node.tree_macro():
-                menu.add_command(icon="copy", label="Copy VBA Stub", command=self.studio.on_copy_selected_vba_stub)
-            menu.add_command(icon="duplicate", label="Duplicate (Ctrl+D)", command=self.studio.on_duplicate_node)
-            menu.add_command(icon="copy", label="Copy (Ctrl+C)", command=self.studio.on_copy_node)
+                menu.add_command(icon="copy", label="Copy VBA Stub", command=self.designer.on_copy_selected_vba_stub)
+            menu.add_command(icon="duplicate", label="Duplicate (Ctrl+D)", command=self.designer.on_duplicate_node)
+            menu.add_command(icon="copy", label="Copy (Ctrl+C)", command=self.designer.on_copy_node)
             menu.add_command(
                 icon="paste", label="Paste (Ctrl+V)",
-                command=self.studio.on_paste_node,
-                state="normal" if self.studio.has_clipboard() else "disabled",
+                command=self.designer.on_paste_node,
+                state="normal" if self.designer.has_clipboard() else "disabled",
             )
             menu.add_separator()
-            menu.add_command(icon="up", label="Move Up (Alt+Up)", command=self.studio.on_move_up)
-            menu.add_command(icon="down", label="Move Down (Alt+Down)", command=self.studio.on_move_down)
+            menu.add_command(icon="up", label="Move Up (Alt+Up)", command=self.designer.on_move_up)
+            menu.add_command(icon="down", label="Move Down (Alt+Down)", command=self.designer.on_move_down)
             menu.add_separator()
-            menu.add_command(label="Delete (Del)", command=self.studio.on_delete_node,
+            menu.add_command(label="Delete (Del)", command=self.designer.on_delete_node,
                              icon="delete")
 
         menu.show(event.x_root, event.y_root)

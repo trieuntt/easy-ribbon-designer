@@ -1,6 +1,10 @@
-# Office Ribbon Studio v5.0 — Lightweight Tree-First Edition
+# Easy Ribbon Designer
 
-A compact, **zero-dependency** (100% Python Standard Library + native Tkinter/ttk) desktop editor for designing and packaging Custom UI Ribbons (`customUI14.xml` / `customUI.xml`) inside Microsoft Office files (`.xlsm`, `.xlsx`, `.xlam`, `.docm`, `.docx`, `.dotm`, `.pptm`, `.pptx`, `.ppam`).
+Design custom Ribbons for Microsoft Office on Windows. Organize tabs, groups, and controls in a visual tree, preview PNG icons, edit Ribbon XML, and connect controls to VBA callbacks.
+
+[Download EasyRibbonDesigner.exe](https://github.com/trieuntt/easy-ribbon-designer/releases/latest/download/EasyRibbonDesigner.exe) | [Release notes](https://github.com/trieuntt/easy-ribbon-designer/releases/latest)
+
+Supported file types: .xlsm, .xlsx, .xlam, .docm, .docx, .dotm, .pptm, .pptx, .ppam.
 
 ## Design Highlights
 - **Tree-First Compact Window (`900×560`)**: Single 2-pane window with a clean native `ttk.Treeview` (`Structure`) on the left and a data-driven property form on the right.
@@ -12,12 +16,12 @@ A compact, **zero-dependency** (100% Python Standard Library + native Tkinter/tt
 ## Project Structure
 
 ```text
-easy_ribbon_designer/
+easy-ribbon-designer/
 ├── app.py                              # Entry point launcher
 ├── build.py                            # Nuitka standalone EXE compiler
 ├── run.bat                             # Windows launcher
 ├── requirements.txt                    # Application dependencies
-├── ribbon_studio/
+├── easy_ribbon_designer/
 │   ├── config.py                       # App metadata, High-DPI, recent files
 │   ├── constants.py                    # Namespaces, built-in tabs, imageMso list, templates
 │   ├── models/

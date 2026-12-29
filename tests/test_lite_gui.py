@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from ribbon_studio.constants import OFFICE_2007_NS, OFFICE_2010_NS
-from ribbon_studio.core import model_to_xml, read_office_package, xml_to_model
-from ribbon_studio.models import RibbonNode
-from ribbon_studio.ui import RibbonDesignerStudio
+from easy_ribbon_designer.constants import OFFICE_2007_NS, OFFICE_2010_NS
+from easy_ribbon_designer.core import model_to_xml, read_office_package, xml_to_model
+from easy_ribbon_designer.models import RibbonNode
+from easy_ribbon_designer.ui import EasyRibbonDesigner
 
 
 def _make_dummy_xlsm(path: str) -> None:
@@ -28,7 +28,7 @@ def _make_dummy_xlsm(path: str) -> None:
 
 class TestLiteGuiEndToEnd(unittest.TestCase):
     def setUp(self) -> None:
-        self.app = RibbonDesignerStudio()
+        self.app = EasyRibbonDesigner()
         self.app.withdraw()
         self.app.update_idletasks()
 
@@ -105,12 +105,12 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.on_paste_node()
         self.assertEqual(len(grp.children), initial_count + 2)
 
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=False) as mock_del:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=False) as mock_del:
             self.app.on_delete_node()
             mock_del.assert_called_once()
         self.assertEqual(len(grp.children), initial_count + 2)
 
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True) as mock_del:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=True) as mock_del:
             self.app.on_delete_node()
             mock_del.assert_called_once()
         self.assertEqual(len(grp.children), initial_count + 1)
@@ -242,8 +242,8 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
     def test_native_dropdown_preserves_command_and_disabled_state(self) -> None:
         import ctypes
         from ctypes import wintypes as w
-        from ribbon_studio.ui.native_menu_icons import MenuInfo
-        from ribbon_studio.ui.native_popup import MenuItemInfo
+        from easy_ribbon_designer.ui.native_menu_icons import MenuInfo
+        from easy_ribbon_designer.ui.native_popup import MenuItemInfo
 
         icons = self.app._menu_icons
         user = ctypes.WinDLL("user32")
@@ -277,7 +277,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.assertEqual(after.wID, before.wID)
 
     def test_dropdown_and_context_menu_icons(self) -> None:
-        from ribbon_studio.ui.native_popup import _LAYERS
+        from easy_ribbon_designer.ui.native_popup import _LAYERS
 
         menubar = self.app.nametowidget(self.app.cget("menu"))
         for name in ("File", "Edit", "Insert", "Tools"):
@@ -294,7 +294,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         iid = self.app.tree_pane._node_to_iid[id(button)]
         event = type("Event", (), {"x_root": 100, "y_root": 100, "y": 0})()
         with patch.object(self.app.tree_pane.tree, "identify_row", return_value=iid), \
-             patch("ribbon_studio.ui.tree_pane.Popup.show"):
+             patch("easy_ribbon_designer.ui.tree_pane.Popup.show"):
             self.app.tree_pane._show_context_menu(event)
         context_menu = self.app.tree_pane._ctx_menu
         for label, icon in (("Rename (F2)", "rename"), ("Delete (Del)", "delete"),
@@ -542,7 +542,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True):
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=True):
             self.app.on_apply_template("advanced_all")
         gallery = next(ch for group in self.app.ribbon_model.children[0].children
                        for ch in group.children if ch.node_type == "gallery")
@@ -599,7 +599,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             captured.append((dlg.winfo_x() + dlg.winfo_width() // 2, dlg.winfo_y() + dlg.winfo_height() // 2))
             dlg.destroy()
 
-        with patch("ribbon_studio.ui.main_window.ask_choice_win32", return_value=(False, None)), patch.object(
+        with patch("easy_ribbon_designer.ui.main_window.ask_choice_win32", return_value=(False, None)), patch.object(
             self.app, "wait_window", side_effect=inspect_and_close
         ):
             self.app.on_add_builtin_tab()
@@ -652,12 +652,12 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         )
         item0 = dd.children[0]
         count_before = len(dd.children)
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=False) as mock_no:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=False) as mock_no:
             self.app.delete_specific_node(item0, keep_selected=dd)
             mock_no.assert_called_once()
         self.assertEqual(len(dd.children), count_before)
 
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True) as mock_yes:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=True) as mock_yes:
             self.app.delete_specific_node(item0, keep_selected=dd)
             mock_yes.assert_called_once()
         self.assertEqual(len(dd.children), count_before - 1)
@@ -671,12 +671,12 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             w for w in self._descendants(icon_dlg) if isinstance(w, ttk.Button) and w.cget("text") == "Delete Selected"
         )
         self.assertEqual(tree.item(tree.selection()[0], "text"), "unused_ico")
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=False) as mock_no:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=False) as mock_no:
             del_btn.invoke()
             mock_no.assert_called_once()
         self.assertIn("unused_ico", self.app.custom_icons)
 
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True) as mock_yes:
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=True) as mock_yes:
             del_btn.invoke()
             mock_yes.assert_called_once()
         self.assertNotIn("unused_ico", self.app.custom_icons)
@@ -710,7 +710,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app.geometry(f"{sum(self.app._pane_min_widths()) + 10}x420")
         self.app.deiconify()
         self.app.update()
-        with patch("ribbon_studio.ui.main_window.messagebox.askyesno", return_value=True):
+        with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesno", return_value=True):
             self.app.on_apply_template("advanced_all")
         gallery = next(ch for group in self.app.ribbon_model.children[0].children
                        for ch in group.children if ch.node_type == "gallery")
@@ -813,9 +813,9 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app._on_tree_select(button)
         pane = self.app.prop_pane
         with tempfile.TemporaryDirectory() as folder, \
-             patch("ribbon_studio.ui.prop_pane.filedialog.askopenfilename") as browse, \
-             patch("ribbon_studio.ui.prop_pane.messagebox.showerror") as error, \
-             patch("ribbon_studio.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
+             patch("easy_ribbon_designer.ui.prop_pane.filedialog.askopenfilename") as browse, \
+             patch("easy_ribbon_designer.ui.prop_pane.messagebox.showerror") as error, \
+             patch("easy_ribbon_designer.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
             path = os.path.join(folder, "sample.png")
             browse.return_value = path
             with open(path, "wb") as stream:
@@ -844,8 +844,8 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         self.app._on_tree_select(button)
         before = dict(button.attributes)
         with patch.object(self.app, "ask_choice", return_value=0), \
-             patch("ribbon_studio.ui.prop_pane.messagebox.showerror") as error, \
-             patch("ribbon_studio.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
+             patch("easy_ribbon_designer.ui.prop_pane.messagebox.showerror") as error, \
+             patch("easy_ribbon_designer.ui.prop_pane.messagebox.askyesno", return_value=False) as confirm:
             self.app.custom_icons["icon"] = b"invalid"
             self.app.prop_pane._pick_existing_png(button)
             error.assert_called_once()
@@ -1103,7 +1103,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
     def test_ctrl_f_filter_escape_open_in_office_and_window_size_persistence(self) -> None:
         from pathlib import Path
-        from ribbon_studio import config as cfg
+        from easy_ribbon_designer import config as cfg
 
         # 1. Ctrl+F focuses & selects filter; Esc clears filter and returns focus to Treeview
         self.app.deiconify()
@@ -1132,21 +1132,21 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             self.assertEqual(self.app._m_file.entrycget("Open in Office", "state"), "normal")
 
             # Clean file opens directly via os.startfile
-            with patch("ribbon_studio.ui.main_window.os.startfile") as mock_start:
+            with patch("easy_ribbon_designer.ui.main_window.os.startfile") as mock_start:
                 self.app.on_open_in_office()
                 mock_start.assert_called_once_with(os.path.abspath(xlsm))
 
             # Dirty file: Cancel aborts launch; Yes saves first then launches
             self.app.on_apply_template("basic_medium")
             self.assertTrue(self.app.is_dirty())
-            with patch("ribbon_studio.ui.main_window.messagebox.askyesnocancel", return_value=None), patch(
-                "ribbon_studio.ui.main_window.os.startfile"
+            with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesnocancel", return_value=None), patch(
+                "easy_ribbon_designer.ui.main_window.os.startfile"
             ) as mock_start:
                 self.app.on_open_in_office()
                 mock_start.assert_not_called()
 
-            with patch("ribbon_studio.ui.main_window.messagebox.askyesnocancel", return_value=True), patch(
-                "ribbon_studio.ui.main_window.os.startfile"
+            with patch("easy_ribbon_designer.ui.main_window.messagebox.askyesnocancel", return_value=True), patch(
+                "easy_ribbon_designer.ui.main_window.os.startfile"
             ) as mock_start:
                 self.app.on_open_in_office()
                 mock_start.assert_called_once_with(os.path.abspath(xlsm))
@@ -1182,7 +1182,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
                 self.assertIsNotNone(saved_ratio)
                 self.assertAlmostEqual(saved_ratio, 440 / 1024, places=2)
 
-                reopened = RibbonDesignerStudio()
+                reopened = EasyRibbonDesigner()
                 try:
                     reopened.update()
                     geom_size = reopened.geometry().split("+", 1)[0]
@@ -1197,7 +1197,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         import ctypes
         from ctypes import wintypes
         import sys
-        from ribbon_studio.ui.native_dialog import (
+        from easy_ribbon_designer.ui.native_dialog import (
             _CB_SETCURSEL,
             _EM_GETRECT,
             _ICON_SMALL,
@@ -1375,7 +1375,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             ok_btn.invoke()
 
         self.app.after(20, accept_dialog)
-        with patch("ribbon_studio.ui.main_window.ask_text_win32", return_value=(False, None)):
+        with patch("easy_ribbon_designer.ui.main_window.ask_text_win32", return_value=(False, None)):
             res = self.app.ask_text("Add Tab", "Tab label:", initialvalue="My Tools")
         self.assertEqual(res, "Custom Tools")
         self.assertEqual(observed["resizable"], (False, False))

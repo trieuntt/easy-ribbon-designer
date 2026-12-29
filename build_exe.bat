@@ -1,11 +1,11 @@
 @echo off
 setlocal EnableDelayedExpansion
-title Office Ribbon Studio - Nuitka Builder
+title Easy Ribbon Designer - Nuitka Builder
 cd /d "%~dp0"
 chcp 65001 >nul
 
 echo ====================================================================
-echo   Office Ribbon Studio - Nuitka Onefile EXE Builder
+echo   Easy Ribbon Designer - Nuitka Onefile EXE Builder
 echo   Theo doi chi tiet 5 buoc bien dich ^& luu log tai build.log
 echo ====================================================================
 echo.
@@ -54,7 +54,7 @@ if not defined PY_EXE (
 
 echo [*] Python su dung : "%PY_EXE%" %PY_ARGS%
 echo [*] Script build   : "%~dp0build.py"
-echo [*] Thu muc dich   : "%~dp0dist\OfficeRibbonStudio.exe"
+echo [*] Thu muc dich   : "%~dp0dist\EasyRibbonDesigner.exe"
 echo.
 
 "%PY_EXE%" %PY_ARGS% "%~dp0build.py" %*

@@ -1,5 +1,5 @@
 """
-Compact Tree-First Office Ribbon Studio main window (`RibbonDesignerStudio`).
+Compact Tree-First Easy Ribbon Designer main window (`EasyRibbonDesigner`).
 
 Pure Python Standard Library (Tkinter / ttk) — no Live Preview, no custom widget engine,
 no COM dependencies. Focused on fast hierarchical editing and safe OpenXML packaging.
@@ -169,7 +169,7 @@ class VbaSettingsDialog(simpledialog.Dialog):
         self.result = self.enabled.get()
 
 
-class RibbonDesignerStudio(tk.Tk):
+class EasyRibbonDesigner(tk.Tk):
     """Lightweight Tree-First Office Ribbon Designer main window."""
 
     def __init__(self, initial_file: str | None = None) -> None:
@@ -862,9 +862,9 @@ class RibbonDesignerStudio(tk.Tk):
     @staticmethod
     def _freeze_value(val):
         if isinstance(val, dict):
-            return tuple((k, RibbonDesignerStudio._freeze_value(v)) for k, v in sorted(val.items()))
+            return tuple((k, EasyRibbonDesigner._freeze_value(v)) for k, v in sorted(val.items()))
         if isinstance(val, list):
-            return tuple(RibbonDesignerStudio._freeze_value(v) for v in val)
+            return tuple(EasyRibbonDesigner._freeze_value(v) for v in val)
         return val
 
     @classmethod

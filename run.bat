@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
 chcp 65001 >nul
-title Office Ribbon Studio v5.0 - Launcher
+title Easy Ribbon Designer v5.1.0 - Launcher
 echo ==================================================
-echo   Office Ribbon Studio v5.0 (Tree-First Lite)
+echo   Easy Ribbon Designer v5.1.0 (Tree-First Lite)
 echo ==================================================
 echo.
 
@@ -46,5 +46,5 @@ if not defined PY_EXE (
 echo [*] Python: "%PY_EXE%" %PY_ARGS%
 "%PY_EXE%" %PY_ARGS% --version
 
-echo [*] Dang khoi dong Office Ribbon Studio...
+echo [*] Dang khoi dong Easy Ribbon Designer...
 start "" "%PY_EXE%" %PY_ARGS% "%~dp0app.py" %*

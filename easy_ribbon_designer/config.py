@@ -11,9 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-__version__ = "5.0"
-__app_name__ = "Office Ribbon Studio"
-__description__ = "Lightweight Tree-First Office Ribbon Designer (customUI / customUI14)"
+__version__ = "5.1.0"
+__app_name__ = "Easy Ribbon Designer"
+__description__ = "Easy Ribbon Designer for Microsoft Office (customUI / customUI14)"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
@@ -27,7 +27,7 @@ def get_settings_path() -> Path:
         return Path(_SETTINGS_PATH_OVERRIDE)
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     root = Path(base) if base else Path.home() / ".config"
-    return root / "OfficeRibbonStudio" / "settings.json"
+    return root / "EasyRibbonDesigner" / "settings.json"
 
 
 def load_user_settings() -> dict[str, Any]:
