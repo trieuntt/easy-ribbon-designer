@@ -703,6 +703,8 @@ class EasyRibbonDesigner(tk.Tk):
             )
         self._recent_menu.add_separator()
         self._recent_menu.add_command(icon="delete", label="Clear Recent Files", command=clear_recent_files)
+        if getattr(self, "_menu_icons", None):
+            self._menu_icons.refresh(self._recent_menu)
 
     def _build_ui(self) -> None:
         # 1. Slim Toolbar

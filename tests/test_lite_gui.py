@@ -267,14 +267,40 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             self.assertTrue(get_item(handle, 3, True, ctypes.byref(info)))
             return info
 
+        import threading
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        pane = self.app.vba_event_pane
+        pane._run_com_task("Scanning VBA", lambda: release.wait(5), lambda _: None, quiet=True)
         before = save_info()
-        # Deliver menu notifications through Tk's event loop so postcommands run.
+        # Enter the native menu loop, where Tk invokes its postcommands.
         post = user.PostMessageW
         post.argtypes = [w.HWND, w.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
-        self.assertTrue(post(owner, 0x116, bar, 0))  # WM_INITMENU
-        self.assertTrue(post(owner, 0x117, handle, 0))  # WM_INITMENUPOPUP
+
+        def open_menu():
+            post(owner, 0x112, 0xF100, 0)  # WM_SYSCOMMAND / SC_KEYMENU
+            time.sleep(0.05)
+            post(owner, 0x100, 40, 0)  # VK_DOWN
+            time.sleep(0.15)
+            post(owner, 0x1F, 0, 0)  # WM_CANCELMODE
+            post(owner, 0x101, 27, 0)  # VK_ESCAPE
+
+        self.app.deiconify()
         self.app.update()
+        notifications = threading.Thread(target=open_menu, daemon=True)
+        notifications.start()
+        while notifications.is_alive():
+            self.app.update()
         after = save_info()
+        self.assertTrue(pane._busy)
+        release.set()
+        deadline = time.monotonic() + 3
+        while pane._busy and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertFalse(pane._busy)
         style = MenuInfo(cbSize=ctypes.sizeof(MenuInfo), fMask=0x10)
         self.assertTrue(icons.get_info(handle, ctypes.byref(style)))
         self.assertTrue(style.dwStyle & 0x04000000)  # MNS_CHECKORBMP
@@ -812,7 +838,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
 
         bar = self.app.tree_pane.btn_more.master
         bar_btn_texts = [w.cget("text") for w in self._descendants(bar) if isinstance(w, ttk.Button)]
-        self.assertEqual(bar_btn_texts, ["+ Tab", "+ Group", "+ Button", "+ More ▴", "↑", "↓", "Del"])
+        self.assertEqual(bar_btn_texts, ["+ Tab", "+ Group", "+ Button", "+ More â–´", "â†‘", "â†“", "Del"])
         self.app.withdraw()
 
     def test_custom_icon_thumbnails_survive_cache_eviction(self) -> None:
@@ -854,7 +880,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
                 image = tk.PhotoImage(master=self.app, width=width, height=height)
                 image.write(path, format="png")
                 pane._browse_png(button)
-                self.assertIn(f"{width} × {height}", confirm.call_args.args[1])
+                self.assertIn(f"{width} Ã— {height}", confirm.call_args.args[1])
                 self.assertEqual("not square" in confirm.call_args.args[1], width != height)
                 self.assertFalse(self.app.custom_icons)
                 self.assertEqual(button.attributes, {**before, "size": size})
@@ -878,7 +904,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             confirm.assert_not_called()
             self.app.custom_icons["icon"] = _png_bytes(tk.PhotoImage(master=self.app, width=16, height=16))
             self.app.prop_pane._pick_existing_png(button)
-            self.assertIn("32 × 32", confirm.call_args.args[1])
+            self.assertIn("32 Ã— 32", confirm.call_args.args[1])
             self.assertEqual(button.attributes, before)
 
     def test_pick_existing_custom_png_from_embedded_icons(self) -> None:
@@ -1295,12 +1321,12 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
                 win32_obs["cancel_focus_cancel_bs"] = u32.GetWindowLongW(h_cancel, -16) & 0xF
                 u32.SendMessageW(hwnd, 0x0028, h_edit, 1)  # WM_NEXTDLGCTL -> Edit
                 win32_obs["edit_focus_ok_bs"] = u32.GetWindowLongW(h_ok, -16) & 0xF
-                u32.SetDlgItemTextW(hwnd, _IDC_EDIT, "Báo Cáo Mới")
+                u32.SetDlgItemTextW(hwnd, _IDC_EDIT, "BÃ¡o CÃ¡o Má»›i")
                 u32.PostMessageW(hwnd, _WM_COMMAND, _IDOK, 0)
 
             handled, val = ask_text_win32(self.app, "Add Tab", "Tab label:", initialvalue="My Tools", _on_init=on_init_ok)
             self.assertTrue(handled)
-            self.assertEqual(val, "Báo Cáo Mới")
+            self.assertEqual(val, "BÃ¡o CÃ¡o Má»›i")
             self.assertGreater(win32_obs["ico_sm"], 0)
             self.assertEqual(win32_obs["has_dlgmodalframe"], 0)
             self.assertEqual(win32_obs["edit_top_pad"], win32_obs["edit_bot_pad"])
