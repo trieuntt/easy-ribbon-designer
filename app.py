@@ -7,6 +7,19 @@ Entry point launcher and top-level public API exports.
 import os
 import sys
 
+if __name__ == "__main__" and "__compiled__" not in globals() and not getattr(sys, "frozen", False):
+    if sys.version_info < (3, 10):
+        sys.exit("[!] Can Python 3.10 tro len.")
+    try:
+        import tkinter
+    except ImportError:
+        sys.exit("[!] Hay cai Python voi thanh phan Tcl/Tk (tkinter).")
+
+    from project_dependencies import ensure_packages, office_packages
+
+    if not ensure_packages(office_packages()):
+        print("[!] Ung dung van mo, nhung VBA COM can pywin32.")
+
 from easy_ribbon_designer.config import (
     __app_name__,
     __description__,

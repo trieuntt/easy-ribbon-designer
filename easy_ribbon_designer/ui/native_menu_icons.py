@@ -76,7 +76,7 @@ class MenuBarIcons:
     def _find(self, handle, menu, target):
         for index in range(self.count(handle)):
             child = self.submenu(handle, index)
-            if not child:
+            if not child or menu.type(index) != "cascade":
                 continue
             model = menu.nametowidget(menu.entrycget(index, "menu"))
             if child == target:

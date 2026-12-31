@@ -594,7 +594,9 @@ class EasyRibbonDesigner(tk.Tk):
                 pass
 
     def _build_menubar(self) -> None:
-        mb = tk.Menu(self)
+        # Windows omits the tearoff entry from the native menu bar. Keep the
+        # Tk and Win32 positions aligned for MenuBarIcons._find.
+        mb = tk.Menu(self, tearoff=False)
 
         # File
         m_file = Popup(mb, postcommand=self._sync_file_menu)

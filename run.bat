@@ -47,4 +47,7 @@ echo [*] Python: "%PY_EXE%" %PY_ARGS%
 "%PY_EXE%" %PY_ARGS% --version
 
 echo [*] Dang khoi dong Easy Ribbon Designer...
-start "" "%PY_EXE%" %PY_ARGS% "%~dp0app.py" %*
+"%PY_EXE%" %PY_ARGS% "%~dp0app.py" %*
+set "APP_CODE=%errorlevel%"
+if not "%APP_CODE%"=="0" pause
+exit /b %APP_CODE%

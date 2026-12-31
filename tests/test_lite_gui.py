@@ -13,6 +13,11 @@ from easy_ribbon_designer.models import RibbonNode
 from easy_ribbon_designer.ui import EasyRibbonDesigner
 
 
+def _png_bytes(image: tk.PhotoImage) -> bytes:
+    """Use Tk directly because Python 3.12 lacks PhotoImage.data()."""
+    return image.tk.call(str(image), "data", "-format", "png")
+
+
 def _make_dummy_xlsm(path: str) -> None:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", "<Types/>")
@@ -251,6 +256,8 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         user.GetAncestor.restype = w.HWND
         owner = user.GetAncestor(self.app.winfo_id(), 2)
         bar = icons.get_menu(owner)
+        self.assertEqual(icons.bar.type(0), "cascade")
+        self.assertEqual(icons.count(bar), icons.bar.index("end") + 1)
         handle = icons.submenu(bar, 0)
         get_item = user.GetMenuItemInfoW
         get_item.argtypes = [w.HMENU, w.UINT, w.BOOL, ctypes.POINTER(MenuItemInfo)]
@@ -296,10 +303,28 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         with patch.object(self.app.tree_pane.tree, "identify_row", return_value=iid), \
              patch("easy_ribbon_designer.ui.tree_pane.Popup.show"):
             self.app.tree_pane._show_context_menu(event)
+            self.app.tree_pane._open_more_menu()
         context_menu = self.app.tree_pane._ctx_menu
         for label, icon in (("Rename (F2)", "rename"), ("Delete (Del)", "delete"),
                             ("Copy (Ctrl+C)", "copy")):
             self.assertEqual(context_menu.icons[context_menu.index(label)], icon)
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes as w
+            from easy_ribbon_designer.ui.native_popup import MenuItemInfo, NativeMenu
+
+            get_item = ctypes.WinDLL("user32").GetMenuItemInfoW
+            get_item.argtypes = [w.HMENU, w.UINT, w.BOOL, ctypes.POINTER(MenuItemInfo)]
+            for menu in (context_menu, self.app.tree_pane._more_menu):
+                with NativeMenu(menu, None) as popup:
+                    self.assertTrue(popup.bitmaps)
+                    for index in range(menu.index("end") + 1):
+                        if menu.type(index) == "separator":
+                            continue
+                        info = MenuItemInfo(cbSize=ctypes.sizeof(MenuItemInfo), fMask=0x80)
+                        self.assertTrue(get_item(popup.handle, index, True, ctypes.byref(info)))
+                        self.assertTrue(info.hbmpItem, menu.entrycget(index, "label"))
 
     def test_properties_show_relevant_fields_without_advanced(self) -> None:
         self.app.on_apply_template("basic_medium")
@@ -794,7 +819,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         for i in range(35):
             image = tk.PhotoImage(master=self.app, width=48, height=32)
             image.put(f"#{i:02x}80ff", to=(0, 0, 48, 32))
-            self.app.custom_icons[f"Icon{i:02d}"] = image.data(format="png")
+            self.app.custom_icons[f"Icon{i:02d}"] = _png_bytes(image)
         self.app.on_manage_icons()
         dialog = next(w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel))
         tree = next(w for w in self._descendants(dialog) if isinstance(w, ttk.Treeview))
@@ -835,7 +860,8 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
                 self.assertEqual(button.attributes, {**before, "size": size})
             confirm.return_value = True
             pane._browse_png(button)
-            self.assertEqual(self.app.custom_icons[button.attributes["image"]], image.data(format="png"))
+            with open(path, "rb") as stream:
+                self.assertEqual(self.app.custom_icons[button.attributes["image"]], stream.read())
 
     def test_embedded_png_checked_against_target_control(self) -> None:
         self.app.on_apply_template("basic_medium")
@@ -850,7 +876,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
             self.app.prop_pane._pick_existing_png(button)
             error.assert_called_once()
             confirm.assert_not_called()
-            self.app.custom_icons["icon"] = tk.PhotoImage(master=self.app, width=16, height=16).data(format="png")
+            self.app.custom_icons["icon"] = _png_bytes(tk.PhotoImage(master=self.app, width=16, height=16))
             self.app.prop_pane._pick_existing_png(button)
             self.assertIn("32 × 32", confirm.call_args.args[1])
             self.assertEqual(button.attributes, before)
@@ -870,7 +896,7 @@ class TestLiteGuiEndToEnd(unittest.TestCase):
         # 2. Embed a PNG on btn1, then select btn2 and pick that embedded PNG via Pick...
         self.app._on_tree_select(btn1)
         size = 32 if btn2.attributes.get("size") == "large" else 16
-        png_bytes = tk.PhotoImage(master=self.app, width=size, height=size).data(format="png")
+        png_bytes = _png_bytes(tk.PhotoImage(master=self.app, width=size, height=size))
         self.app.attach_custom_png(btn1, "ico_shared", png_bytes)
         self.app._on_tree_select(btn2)
         pick_btn = next(

@@ -42,18 +42,16 @@ easy-ribbon-designer/
 
 ### Cài trên máy Windows mới
 
-Cài Python 3.10 trở lên từ python.org, chọn thành phần Tcl/Tk và Python Launcher. Mở PowerShell tại thư mục dự án rồi chạy
+Cài Python 3.10 trở lên từ python.org, chọn Tcl/Tk và Python Launcher. Nhấp đúp `run.bat` hoặc chạy `py -3 app.py`. Trên Windows, ứng dụng tự cài `pywin32` nếu thiếu rồi khởi động lại với cùng tham số. Nếu không tải được gói, bạn vẫn có thể chỉnh sửa Ribbon, nhưng các chức năng VBA qua COM cần `pywin32`.
+
+Để cài thư viện riêng cho dự án, chạy trong PowerShell tại thư mục dự án
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m tkinter
-.\.venv\Scripts\python.exe app.py
+.\run.bat
 ```
 
-Ứng dụng cơ bản dùng thư viện chuẩn Python và Tkinter. Lệnh `-m tkinter` mở cửa sổ kiểm tra Tk. Có thể dùng `run.bat` để mở ứng dụng sau khi tạo `.venv`.
-
-Chỉ cần một file `requirements.txt` để cài thư viện ứng dụng, gồm pywin32 cho VBA trên Windows.
+`run.bat` ưu tiên `.venv`, sau đó đến `venv`. Khi thiếu thư viện, các script dùng `ensurepip` nếu thiếu pip rồi tải gói qua pip. Bạn cũng có thể cài thủ công bằng `py -3 -m pip install -r requirements.txt` khi dùng Python hệ thống.
 
 ### Build và tạo icon
 

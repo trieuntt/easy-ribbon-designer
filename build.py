@@ -31,7 +31,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from easy_ribbon_designer.config import __app_name__, __description__, __version__
-from project_dependencies import ensure_packages
+from project_dependencies import ensure_packages, office_packages
 
 
 def _ts() -> str:
@@ -199,8 +199,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # A check must remain read-only. Normal builds install missing tools.
         build_packages = {"nuitka": "Nuitka", "zstandard": "zstandard"}
-        if sys.platform == "win32":
-            build_packages["win32com"] = "pywin32"
+        build_packages.update(office_packages())
         if not args.check and not ensure_packages(build_packages):
             return 1
 
